@@ -28,5 +28,6 @@ never import from it.
 
 ## Layout
 
+- `docs/decisions.md` — settled choices; read before designing anything.
 - `spikes/` — phase 0 experiments. Each is a standalone project with a README stating the
   question and the answer. They are thrown away, not grown into the real crates.
