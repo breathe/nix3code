@@ -62,5 +62,12 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   load. Anything shared is opted into per account.
 - Accounts are a resource in the trust model: tokens carry the accounts they may use, and an
   agent run's token is narrowed to its thread's account.
-- To verify in phase 1: where Claude Code keeps credentials on macOS with a custom
-  `CLAUDE_CONFIG_DIR` (keychain item per directory, or a file), and each ACP agent's override.
+- Claude Code on macOS (verified with 2.1.331): with `CLAUDE_CONFIG_DIR` set, credentials are a
+  login-keychain item per directory, service `Claude Code-credentials-<first 8 hex of
+  sha256(dir)>`, account `$USER`; a `.credentials.json` in the directory is the plaintext
+  fallback leg. The hash is over the exact string: `/tmp/x`, `/private/tmp/x` and `/private/tmp/x/`
+  are three different logins. So nix-code passes one canonical absolute path per account, always
+  the same, and removing an account runs `claude auth logout` in it before deleting the
+  directory. Sessions live in `<dir>/projects`. A fresh directory reports `loggedIn: false` even
+  when the global login exists. On Linux the file is read (verified on `max-framework`).
+- Still to verify: each ACP agent's override (phase 2).
