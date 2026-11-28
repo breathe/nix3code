@@ -309,7 +309,10 @@ impl Core {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let id = format!("{nanos:x}");
+        // The clock alone isn't unique: two enrollments can start in the same tick.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("{nanos:x}-{n}");
         let dir = self.dir.join("hosts").join(&id);
         let key = self.key.clone();
         let started = on_runtime(async move {
