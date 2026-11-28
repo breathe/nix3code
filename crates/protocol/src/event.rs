@@ -1,0 +1,171 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    ProjectAdded {
+        project_id: String,
+        path: String,
+        name: String,
+    },
+    /// A provider login with its own config directory (see `docs/decisions.md`).
+    AccountAdded {
+        account_id: String,
+        provider: String,
+        label: String,
+        config_dir: String,
+    },
+    ThreadCreated {
+        thread_id: String,
+        project_id: String,
+        account_id: String,
+        title: String,
+        model: String,
+        /// The provider's session id, chosen up front so a crash before the first reply can
+        /// still be resumed.
+        provider_session_id: String,
+    },
+    TurnStarted {
+        thread_id: String,
+        turn_id: String,
+    },
+    ItemStarted {
+        thread_id: String,
+        turn_id: String,
+        item_id: String,
+        kind: ItemKind,
+        text: String,
+        tool: Option<ToolCall>,
+    },
+    /// Streamed text, persisted in batches.
+    ItemTextAppended {
+        thread_id: String,
+        item_id: String,
+        text: String,
+    },
+    /// The item's final content. `text` and `tool_input`, when present, replace what streamed.
+    ItemFinished {
+        thread_id: String,
+        item_id: String,
+        text: Option<String>,
+        tool_input: Option<Value>,
+        aborted: bool,
+    },
+    ToolResultRecorded {
+        thread_id: String,
+        item_id: String,
+        content: Value,
+        is_error: bool,
+    },
+    /// An approval the agent is waiting on.
+    RequestOpened {
+        thread_id: String,
+        turn_id: String,
+        request_id: String,
+        /// The tool-call item it is about, when known.
+        item_id: Option<String>,
+        tool_name: String,
+        input: Value,
+        description: Option<String>,
+    },
+    RequestResolved {
+        thread_id: String,
+        request_id: String,
+        resolution: Resolution,
+    },
+    TurnEnded {
+        thread_id: String,
+        turn_id: String,
+        outcome: Outcome,
+        /// Why it ended this way when the agent didn't say, such as `server_restart`.
+        cause: Option<String>,
+        error: Option<String>,
+        cost_usd: Option<f64>,
+    },
+}
+
+impl Event {
+    /// The thread this event belongs to, if any.
+    pub fn thread_id(&self) -> Option<&str> {
+        use Event::*;
+        match self {
+            ProjectAdded { .. } | AccountAdded { .. } => None,
+            ThreadCreated { thread_id, .. }
+            | TurnStarted { thread_id, .. }
+            | ItemStarted { thread_id, .. }
+            | ItemTextAppended { thread_id, .. }
+            | ItemFinished { thread_id, .. }
+            | ToolResultRecorded { thread_id, .. }
+            | RequestOpened { thread_id, .. }
+            | RequestResolved { thread_id, .. }
+            | TurnEnded { thread_id, .. } => Some(thread_id),
+        }
+    }
+
+    /// The snake_case name stored in the log's `type` column.
+    pub fn kind(&self) -> &'static str {
+        use Event::*;
+        match self {
+            ProjectAdded { .. } => "project_added",
+            AccountAdded { .. } => "account_added",
+            ThreadCreated { .. } => "thread_created",
+            TurnStarted { .. } => "turn_started",
+            ItemStarted { .. } => "item_started",
+            ItemTextAppended { .. } => "item_text_appended",
+            ItemFinished { .. } => "item_finished",
+            ToolResultRecorded { .. } => "tool_result_recorded",
+            RequestOpened { .. } => "request_opened",
+            RequestResolved { .. } => "request_resolved",
+            TurnEnded { .. } => "turn_ended",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    UserText,
+    AssistantText,
+    Thinking,
+    ToolCall,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub tool_use_id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    Allowed,
+    Denied,
+    /// The agent withdrew it, or its process went away.
+    Expired,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_matches_the_serde_tag() {
+        let e = Event::TurnStarted {
+            thread_id: "t".into(),
+            turn_id: "u".into(),
+        };
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["type"], e.kind());
+    }
+}

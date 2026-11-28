@@ -89,6 +89,9 @@
             };
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
+            # nixpkgs' cargo hook forces the system SQLite; use the bundled one, as dev builds do,
+            # so the server binary carries its own.
+            preBuild = "export LIBSQLITE3_SYS_USE_PKG_CONFIG=0";
             postCheck = ''
               cargo clippy --workspace --all-targets --offline -- -D warnings
               cargo fmt --all --check

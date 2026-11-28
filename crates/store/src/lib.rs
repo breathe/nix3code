@@ -1,0 +1,563 @@
+//! The event log and its projections, in one SQLite database.
+//!
+//! [`Store::append`] writes events and updates the projections in one transaction, and checks
+//! the invariants the projections rely on (a turn starts only on an idle thread, text is only
+//! appended to a streaming item, …). A violation rolls the whole batch back. Ending a turn
+//! settles everything it left open: pending requests expire and streaming items are aborted.
+
+use std::path::Path;
+
+use nc_protocol::{
+    Account, Event, Item, ItemKind, ItemStatus, Project, Request, RequestStatus, Resolution, Shell,
+    Stored, Thread, ThreadDetail, ToolCall, Turn, TurnStatus,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+const MIGRATIONS: &[&str] = &[include_str!("migrations/001_init.sql")];
+
+#[derive(Debug)]
+pub enum Error {
+    Sqlite(rusqlite::Error),
+    Json(serde_json::Error),
+    /// The events don't fit the current state; nothing was written.
+    Invariant(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Sqlite(e) => write!(f, "sqlite: {e}"),
+            Error::Json(e) => write!(f, "json: {e}"),
+            Error::Invariant(e) => write!(f, "invariant: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Sqlite(e)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Error::Json(e)
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn invariant<T>(msg: impl Into<String>) -> Result<T> {
+    Err(Error::Invariant(msg.into()))
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Store> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Store> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Store> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        )?;
+        let mut store = Store { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        let version: usize = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > MIGRATIONS.len() {
+            return invariant(format!(
+                "database is at schema {version}, newer than this build ({})",
+                MIGRATIONS.len()
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", i + 1)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Append events written at `at` (unix ms). Returns the seq of the last one.
+    pub fn append(&mut self, at: i64, events: &[Event]) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let mut seq = 0;
+        for e in events {
+            tx.execute(
+                "INSERT INTO events (at, thread_id, type, data) VALUES (?1, ?2, ?3, ?4)",
+                params![at, e.thread_id(), e.kind(), serde_json::to_string(e)?],
+            )?;
+            seq = tx.last_insert_rowid() as u64;
+            apply(&tx, seq, at, e)?;
+        }
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    /// Drop every projection and replay the whole log into it.
+    pub fn rebuild(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("DELETE FROM requests; DELETE FROM items; DELETE FROM turns; DELETE FROM threads; DELETE FROM accounts; DELETE FROM projects;")?;
+        let log: Vec<(u64, i64, String)> = tx
+            .prepare("SELECT seq, at, data FROM events ORDER BY seq")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (seq, at, data) in log {
+            apply(&tx, seq, at, &serde_json::from_str(&data)?)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn last_seq(&self) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
+    }
+
+    /// Events after `seq`, oldest first, optionally only one thread's.
+    pub fn events_after(
+        &self,
+        seq: u64,
+        thread_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Stored>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at, data FROM events WHERE seq > ?1 AND (?2 IS NULL OR thread_id = ?2) ORDER BY seq LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![seq, thread_id, limit as i64], |r| {
+            Ok((
+                r.get::<_, u64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.map(|r| {
+            let (seq, at, data) = r?;
+            Ok(Stored {
+                seq,
+                at,
+                event: serde_json::from_str(&data)?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn shell(&self) -> Result<Shell> {
+        let projects = self
+            .conn
+            .prepare("SELECT id, path, name FROM projects ORDER BY created_at, id")?
+            .query_map([], |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    name: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let accounts = self
+            .conn
+            .prepare(
+                "SELECT id, provider, label, config_dir FROM accounts ORDER BY created_at, id",
+            )?
+            .query_map([], |r| {
+                Ok(Account {
+                    id: r.get(0)?,
+                    provider: r.get(1)?,
+                    label: r.get(2)?,
+                    config_dir: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let threads = self.threads("1 = 1 ORDER BY updated_at DESC, id", [])?;
+        Ok(Shell {
+            seq: self.last_seq()?,
+            projects,
+            accounts,
+            threads,
+        })
+    }
+
+    pub fn thread(&self, id: &str) -> Result<Option<ThreadDetail>> {
+        let Some(thread) = self.threads("id = ?1", [id])?.pop() else {
+            return Ok(None);
+        };
+        let turns = self
+            .conn
+            .prepare("SELECT id, ordinal, status, cause, error, cost_usd, started_at, ended_at FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
+            .query_map([id], |r| {
+                Ok(Turn {
+                    id: r.get(0)?,
+                    ordinal: r.get(1)?,
+                    status: dec_col(r, 2)?,
+                    cause: r.get(3)?,
+                    error: r.get(4)?,
+                    cost_usd: r.get(5)?,
+                    started_at: r.get(6)?,
+                    ended_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let items = self
+            .conn
+            .prepare("SELECT id, turn_id, ordinal, kind, status, text, tool, result, is_error FROM items WHERE thread_id = ?1 ORDER BY ordinal")?
+            .query_map([id], |r| {
+                Ok(Item {
+                    id: r.get(0)?,
+                    turn_id: r.get(1)?,
+                    ordinal: r.get(2)?,
+                    kind: dec_col(r, 3)?,
+                    status: dec_col(r, 4)?,
+                    text: r.get(5)?,
+                    tool: json_col(r, 6)?,
+                    result: json_col(r, 7)?,
+                    is_error: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let requests = self
+            .conn
+            .prepare("SELECT id, turn_id, item_id, tool_name, input, description, status FROM requests WHERE thread_id = ?1 ORDER BY rowid")?
+            .query_map([id], |r| {
+                Ok(Request {
+                    id: r.get(0)?,
+                    turn_id: r.get(1)?,
+                    item_id: r.get(2)?,
+                    tool_name: r.get(3)?,
+                    input: json_col(r, 4)?.unwrap_or_default(),
+                    description: r.get(5)?,
+                    status: dec_col(r, 6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(ThreadDetail {
+            thread,
+            turns,
+            items,
+            requests,
+        }))
+    }
+
+    /// Threads with a turn still marked running: after a restart, the ones to recover.
+    pub fn running_threads(&self) -> Result<Vec<Thread>> {
+        self.threads("active_turn_id IS NOT NULL ORDER BY updated_at, id", [])
+    }
+
+    fn threads<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Thread>> {
+        let sql = format!(
+            "SELECT id, project_id, account_id, title, model, provider_session_id, status, active_turn_id, last_seq, created_at, updated_at FROM threads WHERE {filter}"
+        );
+        Ok(self
+            .conn
+            .prepare(&sql)?
+            .query_map(p, |r| {
+                Ok(Thread {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    title: r.get(3)?,
+                    model: r.get(4)?,
+                    provider_session_id: r.get(5)?,
+                    status: dec_col(r, 6)?,
+                    active_turn_id: r.get(7)?,
+                    last_seq: r.get(8)?,
+                    created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Fold one event into the projections.
+fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
+    if let Some(thread_id) = e.thread_id()
+        && !matches!(e, Event::ThreadCreated { .. })
+    {
+        let n = tx.execute(
+            "UPDATE threads SET last_seq = ?2, updated_at = ?3 WHERE id = ?1",
+            params![thread_id, seq, at],
+        )?;
+        if n == 0 {
+            return invariant(format!("{}: no thread {thread_id}", e.kind()));
+        }
+    }
+    match e {
+        Event::ProjectAdded {
+            project_id,
+            path,
+            name,
+        } => {
+            tx.execute(
+                "INSERT INTO projects (id, path, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![project_id, path, name, at],
+            )?;
+        }
+        Event::AccountAdded {
+            account_id,
+            provider,
+            label,
+            config_dir,
+        } => {
+            tx.execute(
+                "INSERT INTO accounts (id, provider, label, config_dir, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![account_id, provider, label, config_dir, at],
+            )?;
+        }
+        Event::ThreadCreated {
+            thread_id,
+            project_id,
+            account_id,
+            title,
+            model,
+            provider_session_id,
+        } => {
+            tx.execute(
+                "INSERT INTO threads (id, project_id, account_id, title, model, provider_session_id, status, last_seq, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?8, ?8)",
+                params![thread_id, project_id, account_id, title, model, provider_session_id, seq, at],
+            )?;
+        }
+        Event::TurnStarted { thread_id, turn_id } => {
+            let active: Option<String> = tx.query_row(
+                "SELECT active_turn_id FROM threads WHERE id = ?1",
+                [thread_id],
+                |r| r.get(0),
+            )?;
+            if let Some(active) = active {
+                return invariant(format!(
+                    "turn {turn_id}: thread {thread_id} is already running turn {active}"
+                ));
+            }
+            tx.execute(
+                "INSERT INTO turns (id, thread_id, ordinal, status, started_at)
+                 VALUES (?1, ?2, (SELECT COUNT(*) + 1 FROM turns WHERE thread_id = ?2), 'running', ?3)",
+                params![turn_id, thread_id, at],
+            )?;
+            tx.execute(
+                "UPDATE threads SET status = 'running', active_turn_id = ?2 WHERE id = ?1",
+                params![thread_id, turn_id],
+            )?;
+        }
+        Event::ItemStarted {
+            thread_id,
+            turn_id,
+            item_id,
+            kind,
+            text,
+            tool,
+        } => {
+            running_turn(tx, thread_id, turn_id)?;
+            if *kind == ItemKind::ToolCall && tool.is_none() {
+                return invariant(format!("item {item_id}: a tool call needs its tool"));
+            }
+            tx.execute(
+                "INSERT INTO items (id, thread_id, turn_id, ordinal, kind, status, text, tool)
+                 VALUES (?1, ?2, ?3, (SELECT COUNT(*) + 1 FROM items WHERE thread_id = ?2), ?4, 'streaming', ?5, ?6)",
+                params![item_id, thread_id, turn_id, enc(kind)?, text, tool.as_ref().map(serde_json::to_string).transpose()?],
+            )?;
+        }
+        Event::ItemTextAppended {
+            thread_id,
+            item_id,
+            text,
+        } => {
+            let n = tx.execute(
+                "UPDATE items SET text = text || ?3 WHERE id = ?1 AND thread_id = ?2 AND status = 'streaming'",
+                params![item_id, thread_id, text],
+            )?;
+            if n == 0 {
+                return invariant(format!(
+                    "item {item_id}: not streaming in thread {thread_id}"
+                ));
+            }
+        }
+        Event::ItemFinished {
+            thread_id,
+            item_id,
+            text,
+            tool_input,
+            aborted,
+        } => {
+            let tool: Option<Option<String>> = tx
+                .query_row("SELECT tool FROM items WHERE id = ?1 AND thread_id = ?2 AND status = 'streaming'", params![item_id, thread_id], |r| r.get(0))
+                .optional()?;
+            let Some(tool) = tool else {
+                return invariant(format!(
+                    "item {item_id}: not streaming in thread {thread_id}"
+                ));
+            };
+            let tool = match (tool, tool_input) {
+                (Some(t), Some(input)) => {
+                    let mut t: ToolCall = serde_json::from_str(&t)?;
+                    t.input = input.clone();
+                    Some(serde_json::to_string(&t)?)
+                }
+                (t, _) => t,
+            };
+            let status = if *aborted {
+                ItemStatus::Aborted
+            } else {
+                ItemStatus::Done
+            };
+            tx.execute(
+                "UPDATE items SET status = ?2, text = COALESCE(?3, text), tool = ?4 WHERE id = ?1",
+                params![item_id, enc(&status)?, text, tool],
+            )?;
+        }
+        Event::ToolResultRecorded {
+            thread_id,
+            item_id,
+            content,
+            is_error,
+        } => {
+            let n = tx.execute(
+                "UPDATE items SET result = ?3, is_error = ?4 WHERE id = ?1 AND thread_id = ?2 AND kind = 'tool_call'",
+                params![item_id, thread_id, serde_json::to_string(content)?, is_error],
+            )?;
+            if n == 0 {
+                return invariant(format!(
+                    "item {item_id}: no tool call in thread {thread_id}"
+                ));
+            }
+        }
+        Event::RequestOpened {
+            thread_id,
+            turn_id,
+            request_id,
+            item_id,
+            tool_name,
+            input,
+            description,
+        } => {
+            running_turn(tx, thread_id, turn_id)?;
+            tx.execute(
+                "INSERT INTO requests (id, thread_id, turn_id, item_id, tool_name, input, description, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending')",
+                params![request_id, thread_id, turn_id, item_id, tool_name, serde_json::to_string(input)?, description],
+            )?;
+            tx.execute(
+                "UPDATE threads SET status = 'waiting' WHERE id = ?1",
+                [thread_id],
+            )?;
+        }
+        Event::RequestResolved {
+            thread_id,
+            request_id,
+            resolution,
+        } => {
+            let status = match resolution {
+                Resolution::Allowed => RequestStatus::Allowed,
+                Resolution::Denied => RequestStatus::Denied,
+                Resolution::Expired => RequestStatus::Expired,
+            };
+            let n = tx.execute(
+                "UPDATE requests SET status = ?3 WHERE id = ?1 AND thread_id = ?2 AND status = 'pending'",
+                params![request_id, thread_id, enc(&status)?],
+            )?;
+            if n == 0 {
+                return invariant(format!(
+                    "request {request_id}: not pending in thread {thread_id}"
+                ));
+            }
+            refresh_status(tx, thread_id)?;
+        }
+        Event::TurnEnded {
+            thread_id,
+            turn_id,
+            outcome,
+            cause,
+            error,
+            cost_usd,
+        } => {
+            running_turn(tx, thread_id, turn_id)?;
+            tx.execute(
+                "UPDATE turns SET status = ?2, cause = ?3, error = ?4, cost_usd = ?5, ended_at = ?6 WHERE id = ?1",
+                params![turn_id, enc(&TurnStatus::from(*outcome))?, cause, error, cost_usd, at],
+            )?;
+            // Settle what the turn left open.
+            tx.execute(
+                "UPDATE requests SET status = 'expired' WHERE turn_id = ?1 AND status = 'pending'",
+                [turn_id],
+            )?;
+            tx.execute(
+                "UPDATE items SET status = 'aborted' WHERE turn_id = ?1 AND status = 'streaming'",
+                [turn_id],
+            )?;
+            tx.execute(
+                "UPDATE threads SET status = 'idle', active_turn_id = NULL WHERE id = ?1",
+                [thread_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless `turn_id` is the thread's running turn.
+fn running_turn(tx: &Transaction, thread_id: &str, turn_id: &str) -> Result<()> {
+    let active: Option<String> = tx.query_row(
+        "SELECT active_turn_id FROM threads WHERE id = ?1",
+        [thread_id],
+        |r| r.get(0),
+    )?;
+    if active.as_deref() != Some(turn_id) {
+        return invariant(format!(
+            "turn {turn_id} is not running in thread {thread_id} (active: {active:?})"
+        ));
+    }
+    Ok(())
+}
+
+fn refresh_status(tx: &Transaction, thread_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE threads SET status = CASE
+           WHEN active_turn_id IS NULL THEN 'idle'
+           WHEN EXISTS (SELECT 1 FROM requests WHERE thread_id = ?1 AND status = 'pending') THEN 'waiting'
+           ELSE 'running' END
+         WHERE id = ?1",
+        [thread_id],
+    )?;
+    Ok(())
+}
+
+/// A unit enum as its serde name.
+fn enc<T: Serialize>(v: &T) -> Result<String> {
+    match serde_json::to_value(v)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => invariant(format!("not a unit enum: {other}")),
+    }
+}
+
+fn dec_col<T: DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
+    let s: String = r.get(i)?;
+    serde_json::from_value(serde_json::Value::String(s)).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn json_col<T: DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Option<T>> {
+    let s: Option<String> = r.get(i)?;
+    s.map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(e))
+        })
+}

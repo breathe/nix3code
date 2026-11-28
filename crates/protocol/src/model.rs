@@ -1,0 +1,138 @@
+//! What clients see: the folds of the event log, as the store's projections hold them.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::event::{ItemKind, Outcome, ToolCall};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub config_dir: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Idle,
+    Running,
+    /// Running, and an approval is open.
+    Waiting,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub project_id: String,
+    pub account_id: String,
+    pub title: String,
+    pub model: String,
+    pub provider_session_id: String,
+    pub status: ThreadStatus,
+    pub active_turn_id: Option<String>,
+    /// The seq of the last event in this thread.
+    pub last_seq: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// The sidebar: everything except thread contents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shell {
+    pub seq: u64,
+    pub projects: Vec<Project>,
+    pub accounts: Vec<Account>,
+    /// Most recently updated first.
+    pub threads: Vec<Thread>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+impl From<Outcome> for TurnStatus {
+    fn from(o: Outcome) -> Self {
+        match o {
+            Outcome::Completed => TurnStatus::Completed,
+            Outcome::Interrupted => TurnStatus::Interrupted,
+            Outcome::Failed => TurnStatus::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    pub id: String,
+    pub ordinal: u32,
+    pub status: TurnStatus,
+    pub cause: Option<String>,
+    pub error: Option<String>,
+    pub cost_usd: Option<f64>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    Streaming,
+    Done,
+    Aborted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub id: String,
+    pub turn_id: String,
+    /// Position in the thread, from 1.
+    pub ordinal: u32,
+    pub kind: ItemKind,
+    pub status: ItemStatus,
+    pub text: String,
+    pub tool: Option<ToolCall>,
+    pub result: Option<Value>,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestStatus {
+    Pending,
+    Allowed,
+    Denied,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub id: String,
+    pub turn_id: String,
+    pub item_id: Option<String>,
+    pub tool_name: String,
+    pub input: Value,
+    pub description: Option<String>,
+    pub status: RequestStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadDetail {
+    pub thread: Thread,
+    pub turns: Vec<Turn>,
+    /// In thread order.
+    pub items: Vec<Item>,
+    pub requests: Vec<Request>,
+}
