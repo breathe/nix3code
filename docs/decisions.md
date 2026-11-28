@@ -97,6 +97,12 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   orchestration as a module until Codex arrives), `client` + `ffi`. Home is `~/.nix-code`.
 - On macOS the server is a launchd user agent (`dev.nix-code.server`), running as the user
   outside the App Sandbox; in development it runs in the foreground with the agent stopped.
+- Install: the flake's `nix-code` package is the server binary with the pinned `claude`'s store
+  path compiled in (no wrapper, so the binary launchd runs is the one that knows its agent).
+  `nix-code service install` writes the launchd plist pointing at that binary, starts it, and
+  is run again after an upgrade; `service uninstall` removes it and keeps the state. Logs go to
+  `~/.nix-code/logs/server.log`. Linux gets a systemd unit when a Linux server is set up for
+  real.
 - Wire: one WebSocket on the tailnet, JSON frames. The upgrade and every client→server command
   are signed; commands carry their body as a string so the signature covers the exact bytes.
   Clients subscribe to `shell` and `thread <id> after <seq>` and get a snapshot then ordered

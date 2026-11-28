@@ -59,11 +59,9 @@
         pkgs.mold
         pkgs.clang
       ];
-    in
-    {
-      packages = forAllSystems agents;
 
-      checks = forAllSystems (
+      # What every Nix build of the workspace shares.
+      workspaceFor =
         pkgs:
         let
           rust = toolchainFor pkgs;
@@ -72,10 +70,9 @@
             rustc = rust;
           };
         in
-        {
-          # The whole workspace: build, test, clippy (warnings are errors) and rustfmt.
-          workspace = platform.buildRustPackage {
-            pname = "nix-code-workspace";
+        args:
+        platform.buildRustPackage (
+          {
             version = "0.1.0";
             src = pkgs.lib.fileset.toSource {
               root = ./.;
@@ -92,6 +89,44 @@
             # nixpkgs' cargo hook forces the system SQLite; use the bundled one, as dev builds do,
             # so the server binary carries its own.
             preBuild = "export LIBSQLITE3_SYS_USE_PKG_CONFIG=0";
+          }
+          // args
+        );
+
+      # The `nix-code` binary, with the pinned agent's store path compiled in: installing it
+      # brings its own `claude`, and nothing on the host's PATH is ever used.
+      server =
+        pkgs:
+        workspaceFor pkgs {
+          pname = "nix-code";
+          cargoBuildFlags = [
+            "-p"
+            "nc-server"
+            "--bin"
+            "nix-code"
+          ];
+          NIX_CODE_PINNED_CLAUDE = "${(agents pkgs).claude}/bin/claude";
+          # `nix flake check` runs the tests.
+          doCheck = false;
+          meta.mainProgram = "nix-code";
+        };
+    in
+    {
+      packages = forAllSystems (
+        pkgs:
+        agents pkgs
+        // rec {
+          nix-code = server pkgs;
+          default = nix-code;
+        }
+      );
+
+      checks = forAllSystems (
+        pkgs:
+        {
+          # The whole workspace: build, test, clippy (warnings are errors) and rustfmt.
+          workspace = workspaceFor pkgs {
+            pname = "nix-code-workspace";
             # The listener's tests bind 127.0.0.1.
             __darwinAllowLocalNetworking = true;
             postCheck = ''
@@ -100,6 +135,7 @@
             '';
             installPhase = "touch $out";
           };
+          nix-code = server pkgs;
         }
         // agents pkgs
       );

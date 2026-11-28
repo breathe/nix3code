@@ -6,9 +6,12 @@
 //!   nix-code devices list
 //!   nix-code devices approve <code>    approve the device showing this code
 //!   nix-code devices revoke <key>      revoke a device by (a prefix of) its key
+//!   nix-code service install           run the server as a launchd user agent (macOS)
+//!   nix-code service uninstall
 //!
-//! State lives in `$NIX_CODE_HOME` (default `~/.nix-code`). The agent binary comes from
-//! `NIX_CODE_CLAUDE`, an absolute store path set by the Nix package or the dev shell.
+//! State lives in `$NIX_CODE_HOME` (default `~/.nix-code`). The agent binary is the pinned
+//! `claude` whose store path the Nix package compiles in; `NIX_CODE_CLAUDE` (set by the dev
+//! shell) names another absolute path.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -21,6 +24,8 @@ use nc_server::{Config, Engine, ProcessLauncher};
 use nc_store::Store;
 use nc_trust::{Authority, Verifier, unix_now};
 
+mod service;
+
 const DEFAULT_PORT: u16 = 7341;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -28,6 +33,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -39,9 +45,11 @@ async fn main() {
         ["devices", "list"] => devices_list(),
         ["devices", "approve", code] => devices_approve(code),
         ["devices", "revoke", key] => devices_revoke(key),
+        ["service", "install"] => service_install(),
+        ["service", "uninstall"] => service::uninstall(),
         _ => {
             eprintln!(
-                "usage: nix-code serve [--port N] | devices list | devices approve <code> | devices revoke <key>"
+                "usage: nix-code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | service install | service uninstall"
             );
             std::process::exit(2);
         }
@@ -57,6 +65,35 @@ fn home() -> PathBuf {
         Some(h) => PathBuf::from(h),
         None => PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".nix-code"),
     }
+}
+
+/// The store path of the pinned `claude`, compiled in by the Nix package.
+const PINNED_CLAUDE: Option<&str> = option_env!("NIX_CODE_PINNED_CLAUDE");
+
+/// The agent binary: always an absolute path, never a PATH lookup.
+fn claude() -> Result<PathBuf, Error> {
+    let path = match std::env::var("NIX_CODE_CLAUDE") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => PathBuf::from(PINNED_CLAUDE.ok_or(
+            "no agent binary: this build has no pinned claude and NIX_CODE_CLAUDE is not set \
+             (use the Nix package or the dev shell)",
+        )?),
+    };
+    if !path.is_absolute() {
+        return Err("NIX_CODE_CLAUDE must be an absolute path".into());
+    }
+    Ok(path)
+}
+
+fn service_install() -> Result<(), Error> {
+    let claude = claude()?;
+    // Only a build without a pinned agent needs the path written into the agent's plist.
+    let explicit = (PINNED_CLAUDE.map(Path::new) != Some(claude.as_path())).then_some(claude);
+    service::install(
+        &home(),
+        explicit.as_deref(),
+        std::env::var_os("NIX_CODE_HOME").is_some(),
+    )
 }
 
 fn now_ms() -> i64 {
@@ -76,13 +113,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     }
     let home = home();
     std::fs::create_dir_all(&home)?;
-    let claude = PathBuf::from(
-        std::env::var("NIX_CODE_CLAUDE")
-            .map_err(|_| "NIX_CODE_CLAUDE is not set (the Nix package or dev shell sets it)")?,
-    );
-    if !claude.is_absolute() {
-        return Err("NIX_CODE_CLAUDE must be an absolute path".into());
-    }
+    let claude = claude()?;
 
     let tailnet = Arc::new(LocalApi::default());
     let me = tailnet
