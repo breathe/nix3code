@@ -71,3 +71,24 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   directory. Sessions live in `<dir>/projects`. A fresh directory reports `loggedIn: false` even
   when the global login exists. On Linux the file is read (verified on `max-framework`).
 - Still to verify: each ACP agent's override (phase 2).
+
+## Phase 1
+
+- Crates: `protocol`, `trust`, `store`, `claude`, `server` (the `nix-code` binary, with
+  orchestration as a module until Codex arrives), `client` + `ffi`. Home is `~/.nix-code`.
+- On macOS the server is a launchd user agent (`dev.nix-code.server`), running as the user
+  outside the App Sandbox; in development it runs in the foreground with the agent stopped.
+- Wire: one WebSocket on the tailnet, JSON frames. The upgrade and every client→server command
+  are signed; commands carry their body as a string so the signature covers the exact bytes.
+  Clients subscribe to `shell` and `thread <id> after <seq>` and get a snapshot then ordered
+  events; text deltas are ephemeral frames, persisted in batches.
+- Projections are the source of truth for recovery; no effect outbox yet.
+- Restart mid-turn: the turn is marked interrupted, the Claude session is resumed and sent a
+  continuation prompt, capped at 3 continuations in 5 minutes. A pending approval expires and
+  the model asks again. Keeping `claude` alive across server restarts (a per-session holder
+  process) is deferred.
+- Enrolment: a device whose Tailscale login matches the server node's owner shows a short code;
+  it is enrolled once `nix-code devices approve <code>` runs on the server host (a local write
+  to the store, not a network auth path). Tagged nodes can't enrol as users.
+- A thread's own agent archiving or settling its thread takes effect when its turn ends. T3 Code
+  defers settle this way but not archive, which kills the agent mid-call.
