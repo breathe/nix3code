@@ -104,7 +104,17 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   process) is deferred.
 - Enrolment: a device whose Tailscale login matches the server node's owner shows a short code;
   it is enrolled once `nix-code devices approve <code>` runs on the server host (a local write
-  to the store, not a network auth path). Tagged nodes can't enrol as users.
+  to the store, not a network auth path). Tagged nodes can't enrol as users. Enrolment runs on
+  the same WebSocket: without a token, the upgrade checks only the device's proof and that the
+  peer is the owner, and the connection may send only `enrol.start` and `enrol.poll`.
+- The owner is the login of the server node's own Tailscale user (LocalAPI `status`), and the
+  server binds only that node's tailnet IPv4 (port 7341). Request signatures made before the
+  server started are refused, since the replay memory doesn't survive a restart.
+- Subscribers get logged events and streamed deltas on one ordered channel, so a client never
+  sees a turn end before the text that preceded it.
+- `max-framework` is a tagged node (`tag:server`): it can't enrol as a user, and the tailnet
+  doesn't let it open connections to user devices. Cross-machine checks run with the server
+  there and the Mac as the client.
 - A thread's own agent archiving or settling its thread takes effect when its turn ends. T3 Code
   defers settle this way but not archive, which kills the agent mid-call.
 
