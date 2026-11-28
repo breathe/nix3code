@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Build the Rust client core for the Apple apps: the static library, its Swift bindings, and
+# the XCFramework Xcode links. Xcode never runs cargo, so a Swift edit never rebuilds Rust.
+#
+#   nix develop -c scripts/build-apple [debug|release]
+#
+# Writes apple/build/NixCodeCore.xcframework and apple/NixCode/Generated/nc_ffi.swift (both
+# ignored by git). Outputs are replaced only when their content changes, and the XCFramework
+# is recreated only when the C header changes: otherwise the .a is swapped in place, so a
+# Rust-internal edit costs Xcode a relink, not a Swift recompile.
+set -euo pipefail
+
+profile="${1:-debug}"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+out="$root/apple/build"
+xcf="$out/NixCodeCore.xcframework"
+headers="$out/headers/nc_ffiFFI"           # per-module subdirectory: no module.modulemap clashes
+swift_dst="$root/apple/NixCode/Generated/nc_ffi.swift"
+# Phase 1 is macOS only; add aarch64-apple-ios(-sim) here (and a slice below) for iOS.
+targets=(aarch64-apple-darwin)
+slices=(macos-arm64)
+
+cargo_profile="$profile"
+[[ "$profile" == debug ]] && cargo_profile=dev
+cd "$root"
+
+target_args=()
+for t in "${targets[@]}"; do target_args+=(--target "$t"); done
+cargo build -q -p nc-ffi --lib --profile "$cargo_profile" "${target_args[@]}"
+libs=()
+for t in "${targets[@]}"; do libs+=("$root/target/$t/$profile/libnc_ffi.a"); done
+
+# The bindings come from the metadata in the library itself (library mode: no UDL).
+gen="$(mktemp -d)"
+trap 'rm -rf "$gen"' EXIT
+cargo run -q -p nc-ffi --features bindgen --bin uniffi-bindgen -- \
+  generate --library "${libs[0]}" --language swift --out-dir "$gen" >/dev/null
+
+replace_if_changed() { cmp -s "$1" "$2" || { mkdir -p "$(dirname "$2")"; cp "$1" "$2"; }; }
+replace_if_changed "$gen/nc_ffiFFI.h" "$headers/nc_ffiFFI.h"
+replace_if_changed "$gen/nc_ffiFFI.modulemap" "$headers/module.modulemap"
+replace_if_changed "$gen/nc_ffi.swift" "$swift_dst"
+
+if [[ -d "$xcf" ]] && diff -rq "$out/headers" "$xcf/${slices[0]}/Headers" >/dev/null; then
+  for i in "${!libs[@]}"; do replace_if_changed "${libs[$i]}" "$xcf/${slices[$i]}/libnc_ffi.a"; done
+  exit 0
+fi
+rm -rf "$xcf"
+xcf_args=()
+for lib in "${libs[@]}"; do xcf_args+=(-library "$lib" -headers "$out/headers"); done
+xcodebuild -create-xcframework "${xcf_args[@]}" -output "$xcf" >/dev/null
+echo "wrote $xcf"
