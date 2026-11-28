@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,7 +49,12 @@ pub struct Config {
     /// The environment agents run with (the user's login-shell environment).
     pub env: Vec<(String, String)>,
     pub permission_mode: String,
+    /// How long an interrupt may go unanswered before the session is killed (10 s in use).
+    pub interrupt_grace: Duration,
 }
+
+/// Written by a graceful shutdown; a restart without it was a crash.
+const CLEAN_SHUTDOWN: &str = "clean-shutdown";
 
 #[derive(Debug)]
 pub enum Error {
@@ -104,6 +110,8 @@ struct Inner {
     deltas: broadcast::Sender<Delta>,
     /// Live provider sessions, by thread.
     runs: Mutex<HashMap<String, Arc<Session>>>,
+    /// Set by a graceful shutdown: provider exits are expected, not failures.
+    shutting_down: AtomicBool,
 }
 
 fn now_ms() -> i64 {
@@ -130,12 +138,20 @@ impl Engine {
                 events: broadcast::channel(4096).0,
                 deltas: broadcast::channel(4096).0,
                 runs: Mutex::default(),
+                shutting_down: AtomicBool::new(false),
             }),
         })
     }
 
     /// End the turns a previous process left running, and continue them where allowed.
     pub async fn recover(&self) -> Result<()> {
+        // A graceful shutdown (an update, a dev restart) doesn't count toward the crash cap.
+        let marker = self.inner.cfg.home.join(CLEAN_SHUTDOWN);
+        let cause = if std::fs::remove_file(&marker).is_ok() {
+            "server_shutdown"
+        } else {
+            "server_restart"
+        };
         let running = self.inner.store.lock().unwrap().running_threads()?;
         for thread in running {
             let Some(turn_id) = thread.active_turn_id.clone() else {
@@ -145,7 +161,7 @@ impl Engine {
                 thread_id: thread.id.clone(),
                 turn_id: turn_id.clone(),
                 outcome: Outcome::Interrupted,
-                cause: Some("server_restart".into()),
+                cause: Some(cause.into()),
                 error: None,
                 cost_usd: None,
             }])?;
@@ -167,8 +183,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Close every provider session, letting each process exit.
+    /// A graceful stop: close every provider session and leave running turns as they are, for
+    /// the next start to continue without counting it as a crash.
     pub async fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
+        if let Err(e) = std::fs::write(self.inner.cfg.home.join(CLEAN_SHUTDOWN), b"") {
+            tracing::warn!(error = %e, "could not mark the shutdown as clean");
+        }
         let runs: Vec<_> = self
             .inner
             .runs
@@ -282,11 +303,22 @@ impl Engine {
         };
         let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
         match session {
-            // The turn ends when the provider says so; the pump records it.
-            Some(s) => s
-                .interrupt()
-                .await
-                .map_err(|e| Error::Provider(e.to_string())),
+            // The turn ends when the provider says so, and the pump records it. If it doesn't
+            // within the grace period, the watchdog kills the session and ends the turn.
+            Some(s) => {
+                let grace = self.inner.cfg.interrupt_grace;
+                tokio::spawn(interrupt_watchdog(
+                    Arc::downgrade(&self.inner),
+                    thread_id.to_owned(),
+                    turn_id,
+                    Arc::downgrade(&s),
+                    grace,
+                ));
+                match tokio::time::timeout(grace, s.interrupt()).await {
+                    Ok(r) => r.map_err(|e| Error::Provider(e.to_string())),
+                    Err(_) => Ok(()), // the watchdog takes it from here
+                }
+            }
             // Nothing is running it: end it here.
             None => {
                 self.inner.append(vec![Event::TurnEnded {
@@ -476,20 +508,59 @@ impl Engine {
     }
 }
 
-/// Whether the turn just cut short may be continued: not if it is itself the end of a chain
-/// of `MAX_CONTINUATIONS` continuations started within the window.
+/// After `grace`, if the interrupted turn is still running on the same session, kill the
+/// session and end the turn.
+async fn interrupt_watchdog(
+    inner: Weak<Inner>,
+    thread_id: String,
+    turn_id: String,
+    session: Weak<Session>,
+    grace: Duration,
+) {
+    tokio::time::sleep(grace).await;
+    let Some(inner) = inner.upgrade() else { return };
+    if inner.active_turn(&thread_id).as_deref() != Some(turn_id.as_str()) {
+        return;
+    }
+    tracing::warn!(thread = %thread_id, "interrupt unanswered; killing the provider session");
+    let dead = {
+        let mut runs = inner.runs.lock().unwrap();
+        match (runs.get(&thread_id), session.upgrade()) {
+            (Some(s), Some(me)) if Arc::ptr_eq(s, &me) => runs.remove(&thread_id),
+            _ => None,
+        }
+    };
+    drop(dead); // the last strong handle: the process is killed
+    record(
+        &inner,
+        vec![Event::TurnEnded {
+            thread_id,
+            turn_id,
+            outcome: Outcome::Interrupted,
+            cause: Some("interrupt_unanswered".into()),
+            error: None,
+            cost_usd: None,
+        }],
+    );
+}
+
+/// Whether the turn just cut short may be continued: not if crashes have already cut short
+/// `MAX_CONTINUATIONS` continuations in a row within the window. Turns cut by a graceful
+/// shutdown are part of the chain but don't count toward it.
 pub(crate) fn continuation_allowed(detail: &ThreadDetail, now: i64) -> bool {
-    let mut chain = 0;
+    let mut crashes = 0;
     let mut turn = detail.turns.last();
     while let Some(t) = turn {
         let Some(prev) = &t.continues else { break };
         if now - t.started_at > CONTINUATION_WINDOW_MS {
             break;
         }
-        chain += 1;
+        if t.cause.as_deref() != Some("server_shutdown") {
+            crashes += 1;
+        }
         turn = detail.turns.iter().find(|x| &x.id == prev);
     }
-    chain < MAX_CONTINUATIONS
+    crashes < MAX_CONTINUATIONS
 }
 
 impl Inner {
@@ -530,6 +601,8 @@ struct TurnState {
     tools: HashMap<String, String>,
     /// Streamed text not yet in the log, in arrival order.
     pending: Vec<(String, String)>,
+    /// Thinking items not yet in the log: they appear once they have text, never empty.
+    unstarted: HashSet<String>,
 }
 
 /// Turn one session's adapter events into store events until the process exits.
@@ -613,6 +686,12 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
             if st.finished.contains(&item_id) {
                 return;
             }
+            if st.unstarted.contains(&item_id) {
+                if text.trim().is_empty() {
+                    return;
+                }
+                materialize(inner, thread_id, st, &item_id);
+            }
             let _ = inner.deltas.send(Delta {
                 thread_id: tid(),
                 item_id: item_id.clone(),
@@ -638,6 +717,14 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
             };
             if !st.finished.insert(item_id.clone()) {
                 return;
+            }
+            if st.unstarted.contains(&item_id) {
+                // A thinking block: shown only if it ended up with text.
+                if matches!(&block, Block::Thinking { text } if text.trim().is_empty()) {
+                    st.unstarted.remove(&item_id);
+                    return;
+                }
+                materialize(inner, thread_id, st, &item_id);
             }
             let (text, tool_input) = match block {
                 Block::Text { text } | Block::Thinking { text } => (Some(text), None),
@@ -724,6 +811,9 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
         }
         A::Exited { code, stderr_tail } => {
             flush(inner, thread_id, st);
+            if inner.shutting_down.load(Ordering::SeqCst) {
+                return; // leave the turn running, for the next start to continue
+            }
             if let Some(turn_id) = st.turn_id.take().or_else(|| inner.active_turn(thread_id)) {
                 record(
                     inner,
@@ -767,6 +857,10 @@ fn start_item(inner: &Inner, thread_id: &str, st: &mut TurnState, key: BlockKey,
         st.tools.insert(t.tool_use_id.clone(), item_id.clone());
     }
     st.items.insert(key, item_id.clone());
+    if kind == ItemKind::Thinking && text.trim().is_empty() {
+        st.unstarted.insert(item_id);
+        return;
+    }
     record(
         inner,
         vec![Event::ItemStarted {
@@ -776,6 +870,25 @@ fn start_item(inner: &Inner, thread_id: &str, st: &mut TurnState, key: BlockKey,
             kind,
             text,
             tool,
+        }],
+    );
+}
+
+/// Record a deferred thinking item's start, now that it has text.
+fn materialize(inner: &Inner, thread_id: &str, st: &mut TurnState, item_id: &str) {
+    st.unstarted.remove(item_id);
+    let Some(turn_id) = st.turn_id.clone() else {
+        return;
+    };
+    record(
+        inner,
+        vec![Event::ItemStarted {
+            thread_id: thread_id.to_owned(),
+            turn_id,
+            item_id: item_id.to_owned(),
+            kind: ItemKind::Thinking,
+            text: String::new(),
+            tool: None,
         }],
     );
 }
@@ -839,6 +952,12 @@ mod tests {
             (Some("t2"), recent),
         ];
         assert!(!continuation_allowed(&detail(&three), now));
+        // Continuations cut by graceful shutdowns don't count.
+        let mut d = detail(&three);
+        for t in &mut d.turns {
+            t.cause = Some("server_shutdown".into());
+        }
+        assert!(continuation_allowed(&d, now));
         // The same chain, but the older continuations fell out of the window.
         let old = now - CONTINUATION_WINDOW_MS - 1;
         let spread = [

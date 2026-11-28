@@ -27,6 +27,7 @@ async fn main() {
                 .into(),
             env: std::env::vars().collect(),
             permission_mode: "default".into(),
+            interrupt_grace: Duration::from_secs(10),
         };
         Engine::open(cfg, Arc::new(ProcessLauncher)).unwrap()
     };

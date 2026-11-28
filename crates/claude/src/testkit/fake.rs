@@ -25,6 +25,10 @@ pub enum Step {
     Fail(String),
     /// The process dies here, mid-turn.
     Exit,
+    /// Like `Hang`, but interrupts are never answered: only closing stdin ends it.
+    Deaf(String),
+    /// A thinking block (Claude sometimes sends empty ones).
+    Think(String),
 }
 
 pub type Script = Vec<Step>;
@@ -165,6 +169,24 @@ impl Proc {
             let msg = self.id("msg");
             match step {
                 Step::Exit => return false,
+                Step::Deaf(text) => {
+                    self.text_block(&sid, &msg, &text, true).await;
+                    loop {
+                        if let Input::Closed = self.wait().await {
+                            return false;
+                        }
+                    }
+                }
+                Step::Think(text) => {
+                    let _ = self.stream(&sid, &msg, json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})).await;
+                    if !text.is_empty() {
+                        let _ = self.stream(&sid, &msg, json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":text}})).await;
+                    }
+                    let _ = self.write(json!({"type":"assistant","message":{"id":msg,"content":[{"type":"thinking","thinking":text,"signature":"sig"}]},"session_id":sid})).await;
+                    let _ = self
+                        .stream(&sid, &msg, json!({"type":"content_block_stop","index":0}))
+                        .await;
+                }
                 Step::Text(text) => self.text_block(&sid, &msg, &text, false).await,
                 Step::Fail(error) => {
                     let _ = self.write(json!({"type":"result","subtype":"success","is_error":true,"result":error,"session_id":sid})).await;

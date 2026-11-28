@@ -44,6 +44,7 @@ impl World {
             claude: "/nix/store/fake-claude/bin/claude".into(),
             env: vec![],
             permission_mode: "default".into(),
+            interrupt_grace: Duration::from_millis(200),
         };
         Engine::open(cfg, Arc::new(FakeLauncher(fake.clone()))).unwrap()
     }
@@ -376,4 +377,112 @@ async fn commands_are_refused_when_they_dont_fit() {
         Err(nc_server::Error::NotFound(_))
     ));
     e.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_interrupt_claude_never_answers_kills_the_session() {
+    let w = World::new("deaf");
+    let fake = Fake::default();
+    fake.script(vec![Step::Deaf("stuck".into())]);
+    fake.script(vec![Step::Text("fine now".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let (mut rx, _) = e.subscribe();
+    e.send(&t, "go").await.unwrap();
+    until(&mut rx, "assistant text", |e| {
+        matches!(
+            e,
+            Event::ItemStarted {
+                kind: ItemKind::AssistantText,
+                ..
+            }
+        )
+    })
+    .await;
+    e.interrupt(&t).await.unwrap();
+    let end = until(&mut rx, "turn end", turn_ended).await;
+    assert!(
+        matches!(end, Event::TurnEnded { cause: Some(ref c), .. } if c == "interrupt_unanswered"),
+        "{end:?}"
+    );
+
+    e.send(&t, "again").await.unwrap();
+    until(&mut rx, "turn end", turn_ended).await;
+    let d = e.thread(&t).unwrap().unwrap();
+    assert_eq!(d.turns[1].status, TurnStatus::Completed);
+    assert!(
+        matches!(fake.starts().last(), Some(Start::Resume { .. })),
+        "a new process resumed"
+    );
+}
+
+#[tokio::test]
+async fn empty_thinking_blocks_are_not_shown() {
+    let w = World::new("thinking");
+    let fake = Fake::default();
+    fake.script(vec![
+        Step::Think(String::new()),
+        Step::Think("pondering".into()),
+        Step::Text("hi".into()),
+    ]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let (mut rx, _) = e.subscribe();
+    e.send(&t, "think").await.unwrap();
+    until(&mut rx, "turn end", turn_ended).await;
+    let d = e.thread(&t).unwrap().unwrap();
+    let items: Vec<_> = d.items.iter().map(|i| (i.kind, i.text.as_str())).collect();
+    assert_eq!(
+        items,
+        [
+            (ItemKind::UserText, "think"),
+            (ItemKind::Thinking, "pondering"),
+            (ItemKind::AssistantText, "hi")
+        ]
+    );
+}
+
+/// A graceful stop (an update, a dev restart) leaves the turn running for the next start,
+/// which continues it without counting a crash.
+#[tokio::test]
+async fn a_graceful_shutdown_mid_turn_is_continued_and_not_counted_as_a_crash() {
+    let w = World::new("graceful");
+    let fake = Fake::default();
+    fake.script(vec![Step::Hang("Working".into())]);
+    fake.script(vec![Step::Text("Continuing".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let (mut rx, _) = e.subscribe();
+    e.send(&t, "go").await.unwrap();
+    until(&mut rx, "streamed text", |e| {
+        matches!(e, Event::ItemTextAppended { .. })
+    })
+    .await;
+    e.shutdown().await;
+    assert_eq!(
+        e.thread(&t).unwrap().unwrap().turns[0].status,
+        TurnStatus::Running,
+        "not failed by the exit"
+    );
+    drop((rx, e));
+
+    let e = w.engine(&fake);
+    let (mut rx, _) = e.subscribe();
+    e.recover().await.unwrap();
+    until(&mut rx, "continuation end", |e| {
+        matches!(e, Event::TurnEnded { cause: None, .. })
+    })
+    .await;
+    let d = e.thread(&t).unwrap().unwrap();
+    assert_eq!(d.turns[0].cause.as_deref(), Some("server_shutdown"));
+    assert_eq!(d.turns[1].status, TurnStatus::Completed);
+
+    // The next start, after a crash this time, says so.
+    drop((rx, e));
+    let e = w.engine(&fake);
+    e.recover().await.unwrap();
+    assert!(
+        !w.home.join("clean-shutdown").exists(),
+        "the marker is used once"
+    );
 }

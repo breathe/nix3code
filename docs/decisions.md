@@ -107,3 +107,21 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   to the store, not a network auth path). Tagged nodes can't enrol as users.
 - A thread's own agent archiving or settling its thread takes effect when its turn ends. T3 Code
   defers settle this way but not archive, which kills the agent mid-call.
+
+## Checked against T3 Code's tests (phase 1)
+
+T3 Code's tests for the Claude adapter, run lifecycle, approvals and restart recovery were swept
+for required behaviour (`apps/server/src/orchestration-v2/`, mainly `ClaudeAdapterV2.test.ts`,
+`RestartContinuation.test.ts`, `ProviderRuntimeRecoveryService.test.ts`).
+
+- **Matched:** an `is_error` result fails the turn whatever its subtype; a process exit mid-turn
+  fails it; a withdrawn approval is closed before the turn ends; a resume the CLI can't find
+  falls back to a new session; the continuation prompt and the 3-in-5-minutes chain cap; an
+  interrupt Claude never answers is ended after a grace period (10 s) by killing the session;
+  empty thinking blocks are never shown; a graceful shutdown doesn't count toward the cap.
+- **Different on purpose:** T3 Code blocks a continuation when an approval was pending on the
+  cut turn; nix-code continues and lets the model ask again (chosen at the start of phase 1).
+- **Deferred:** error classification (auth expiry with a `claude auth login` hint, usage limits,
+  API overload codes), rate-limit notices that keep the turn open, steering and queued messages,
+  subagent threads, AskUserQuestion and MCP elicitation, "always allow" suggestions, plan mode,
+  retrying a continuation the provider never took, restart notes for unawaited background work.
