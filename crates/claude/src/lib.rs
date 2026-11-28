@@ -2,5 +2,16 @@
 //! stream-json control protocol. See `spikes/claude-stream/README.md` for the protocol as
 //! observed, and `docs/decisions.md` for the choices.
 
-/// The `claude` version this adapter is tested against; `nix/claude-manifest.json` pins it.
+mod assemble;
+pub mod events;
+mod session;
+mod spawn;
+pub mod testkit;
+pub mod wire;
+
+pub use events::{Block, BlockKey, DeltaKind, Event, Outcome, PermissionRequest, TurnEnd};
+pub use session::{Decision, Dir, Error, Session, Tap, Transport};
+pub use spawn::{SpawnConfig, Start, child_env};
+
+/// The `claude` version this adapter is tested against; `nix/agents/claude/manifest.json` pins it.
 pub const PINNED_VERSION: &str = "2.1.331";
