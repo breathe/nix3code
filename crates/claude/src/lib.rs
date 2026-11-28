@@ -14,7 +14,7 @@ pub use session::{Decision, Dir, Error, Session, Tap, Transport};
 pub use spawn::{SpawnConfig, Start, child_env};
 
 /// The `claude` version this adapter is tested against; `nix/agents/claude/manifest.json` pins it.
-pub const PINNED_VERSION: &str = "2.1.331";
+pub const PINNED_VERSION: &str = "2.1.332";
 
 #[cfg(test)]
 mod tests {
