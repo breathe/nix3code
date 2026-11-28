@@ -12,6 +12,15 @@ pub use model::{
     ThreadStatus, Turn, TurnStatus,
 };
 
+/// Streamed text that is not yet in the log: it reaches the log in batches as
+/// `ItemTextAppended`. Clients show it right away and drop it once the log catches up.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Delta {
+    pub thread_id: String,
+    pub item_id: String,
+    pub text: String,
+}
+
 /// An event as stored: its position in the log and when it was written (unix ms).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stored {

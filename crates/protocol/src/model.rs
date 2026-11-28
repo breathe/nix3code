@@ -79,6 +79,8 @@ pub struct Turn {
     pub id: String,
     pub ordinal: u32,
     pub status: TurnStatus,
+    /// The turn this one continues after a restart.
+    pub continues: Option<String>,
     pub cause: Option<String>,
     pub error: Option<String>,
     pub cost_usd: Option<f64>,

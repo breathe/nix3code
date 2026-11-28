@@ -87,7 +87,7 @@ pub enum Decision {
 
 pub struct Session {
     inner: Arc<Inner>,
-    reader: JoinHandle<()>,
+    reader: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct Inner {
@@ -120,7 +120,10 @@ impl Session {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let reader = tokio::spawn(read_loop(inner.clone(), t.stdout, t.child, tail, tx));
-        let session = Session { inner, reader };
+        let session = Session {
+            inner,
+            reader: Mutex::new(Some(reader)),
+        };
         let init = session
             .request(json!({ "subtype": "initialize", "hooks": {} }))
             .await?;
@@ -173,12 +176,13 @@ impl Session {
 
     /// Close stdin, so the CLI exits after its current work, and wait for the reader to see
     /// the exit. If it lingers, the process is killed (it is the reader's `kill_on_drop` child).
-    pub async fn close(self) {
+    pub async fn close(&self) {
         drop(self.inner.stdin.lock().await.take());
-        let mut reader = self.reader;
-        if tokio::time::timeout(EXIT_GRACE * 2, &mut reader)
-            .await
-            .is_err()
+        let reader = self.reader.lock().unwrap().take();
+        if let Some(mut reader) = reader
+            && tokio::time::timeout(EXIT_GRACE * 2, &mut reader)
+                .await
+                .is_err()
         {
             reader.abort();
         }
@@ -207,6 +211,16 @@ impl Session {
             Ok(resp.response.unwrap_or(Value::Null))
         } else {
             Err(Error::Refused(resp.error.unwrap_or(resp.subtype)))
+        }
+    }
+}
+
+/// Dropping a session without closing it kills the process: the reader task owns the child
+/// (`kill_on_drop`) and is aborted, and the last handle on stdin goes with the session.
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.lock().unwrap().take() {
+            reader.abort();
         }
     }
 }

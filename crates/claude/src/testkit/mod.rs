@@ -1,6 +1,7 @@
 //! Scenarios that run the same way against the real CLI (to record fixtures) and against a
 //! replayed fixture (in tests). Each one checks its own outcome from the events alone.
 
+pub mod fake;
 pub mod fixture;
 pub mod replay;
 

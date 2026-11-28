@@ -43,6 +43,7 @@ CREATE TABLE turns (
   thread_id  TEXT NOT NULL REFERENCES threads (id),
   ordinal    INTEGER NOT NULL,
   status     TEXT NOT NULL,            -- running | completed | interrupted | failed
+  continues  TEXT,                     -- the turn a restart cut short, for continuations
   cause      TEXT,
   error      TEXT,
   cost_usd   REAL,

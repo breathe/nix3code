@@ -1,0 +1,852 @@
+//! Orchestration: commands become events in the store, and each thread with a live provider
+//! process has a pump that turns the adapter's events into more of them.
+//!
+//! The store is the source of truth. A restart finds the turns still marked running, ends them
+//! as interrupted by the restart, and continues each one in a new turn that resumes the
+//! provider session, at most three times in a row within five minutes.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use nc_claude::{Block, BlockKey, Decision, DeltaKind, Session, SpawnConfig, Start, Transport};
+use nc_protocol::{
+    Delta, Event, ItemKind, Outcome, Resolution, Shell, Stored, ThreadDetail, ToolCall,
+};
+use nc_store::Store;
+use tokio::sync::{broadcast, mpsc};
+
+/// Sent as the user message of a turn that continues one cut short by a restart.
+pub const CONTINUE_PROMPT: &str = "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
+
+/// At most this many continuations in a row...
+const MAX_CONTINUATIONS: usize = 3;
+/// ...counting only those started within this window.
+const CONTINUATION_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// How often streamed text is written to the log.
+const FLUSH_EVERY: Duration = Duration::from_millis(100);
+
+/// Starts provider processes. Tests pass a fake.
+pub trait Launcher: Send + Sync + 'static {
+    fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport>;
+}
+
+pub struct ProcessLauncher;
+
+impl Launcher for ProcessLauncher {
+    fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
+        cfg.spawn()
+    }
+}
+
+pub struct Config {
+    /// nix-code's home: the database and the account directories live here.
+    pub home: PathBuf,
+    /// The pinned `claude`, by absolute path.
+    pub claude: PathBuf,
+    /// The environment agents run with (the user's login-shell environment).
+    pub env: Vec<(String, String)>,
+    pub permission_mode: String,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Store(nc_store::Error),
+    NotFound(String),
+    /// The thread already has a running turn.
+    Busy(String),
+    /// The thread has no running turn, or no such open request.
+    NotRunning(String),
+    Provider(String),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Store(e) => write!(f, "{e}"),
+            Error::NotFound(what) => write!(f, "not found: {what}"),
+            Error::Busy(t) => write!(f, "thread {t} is already running a turn"),
+            Error::NotRunning(what) => write!(f, "not running: {what}"),
+            Error::Provider(e) => write!(f, "provider: {e}"),
+            Error::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<nc_store::Error> for Error {
+    fn from(e: nc_store::Error) -> Self {
+        Error::Store(e)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    cfg: Config,
+    launcher: Arc<dyn Launcher>,
+    store: Mutex<Store>,
+    events: broadcast::Sender<Stored>,
+    deltas: broadcast::Sender<Delta>,
+    /// Live provider sessions, by thread.
+    runs: Mutex<HashMap<String, Arc<Session>>>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+impl Engine {
+    /// Open the store under `cfg.home`. Call [`Engine::recover`] next.
+    pub fn open(cfg: Config, launcher: Arc<dyn Launcher>) -> Result<Engine> {
+        std::fs::create_dir_all(&cfg.home)?;
+        let store = Store::open(&cfg.home.join("state.sqlite"))?;
+        Ok(Engine {
+            inner: Arc::new(Inner {
+                cfg,
+                launcher,
+                store: Mutex::new(store),
+                events: broadcast::channel(4096).0,
+                deltas: broadcast::channel(4096).0,
+                runs: Mutex::default(),
+            }),
+        })
+    }
+
+    /// End the turns a previous process left running, and continue them where allowed.
+    pub async fn recover(&self) -> Result<()> {
+        let running = self.inner.store.lock().unwrap().running_threads()?;
+        for thread in running {
+            let Some(turn_id) = thread.active_turn_id.clone() else {
+                continue;
+            };
+            self.inner.append(vec![Event::TurnEnded {
+                thread_id: thread.id.clone(),
+                turn_id: turn_id.clone(),
+                outcome: Outcome::Interrupted,
+                cause: Some("server_restart".into()),
+                error: None,
+                cost_usd: None,
+            }])?;
+            let detail = self
+                .thread(&thread.id)?
+                .ok_or_else(|| Error::NotFound(thread.id.clone()))?;
+            if continuation_allowed(&detail, now_ms()) {
+                tracing::info!(thread = %thread.id, turn = %turn_id, "continuing a turn cut short by the restart");
+                if let Err(e) = self
+                    .start_turn(&thread.id, CONTINUE_PROMPT, Some(turn_id))
+                    .await
+                {
+                    tracing::warn!(thread = %thread.id, error = %e, "could not continue");
+                }
+            } else {
+                tracing::warn!(thread = %thread.id, "not continuing: too many restarts in a row");
+            }
+        }
+        Ok(())
+    }
+
+    /// Close every provider session, letting each process exit.
+    pub async fn shutdown(&self) {
+        let runs: Vec<_> = self
+            .inner
+            .runs
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for s in runs {
+            s.close().await;
+        }
+    }
+
+    pub fn subscribe(&self) -> (broadcast::Receiver<Stored>, broadcast::Receiver<Delta>) {
+        (self.inner.events.subscribe(), self.inner.deltas.subscribe())
+    }
+
+    pub fn shell(&self) -> Result<Shell> {
+        Ok(self.inner.store.lock().unwrap().shell()?)
+    }
+
+    pub fn thread(&self, id: &str) -> Result<Option<ThreadDetail>> {
+        Ok(self.inner.store.lock().unwrap().thread(id)?)
+    }
+
+    pub fn events_after(
+        &self,
+        seq: u64,
+        thread_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Stored>> {
+        Ok(self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .events_after(seq, thread_id, limit)?)
+    }
+
+    pub fn add_project(&self, path: &Path, name: &str) -> Result<String> {
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(Error::NotFound(format!("directory {}", path.display())));
+        }
+        let id = new_id();
+        self.inner.append(vec![Event::ProjectAdded {
+            project_id: id.clone(),
+            path: path.to_string_lossy().into_owned(),
+            name: name.to_owned(),
+        }])?;
+        Ok(id)
+    }
+
+    /// Add a Claude account. Its directory defaults to `<home>/accounts/<id>`; an existing one
+    /// (already signed in) can be adopted instead.
+    pub fn add_account(&self, label: &str, config_dir: Option<PathBuf>) -> Result<String> {
+        let id = new_id();
+        let dir = config_dir.unwrap_or_else(|| self.inner.cfg.home.join("accounts").join(&id));
+        if !dir.is_absolute() {
+            return Err(Error::NotFound(format!(
+                "absolute directory, got {}",
+                dir.display()
+            )));
+        }
+        std::fs::create_dir_all(&dir)?;
+        self.inner.append(vec![Event::AccountAdded {
+            account_id: id.clone(),
+            provider: "claude".into(),
+            label: label.to_owned(),
+            config_dir: dir.to_string_lossy().into_owned(),
+        }])?;
+        Ok(id)
+    }
+
+    pub fn create_thread(
+        &self,
+        project_id: &str,
+        account_id: &str,
+        title: &str,
+        model: &str,
+    ) -> Result<String> {
+        let shell = self.shell()?;
+        if !shell.projects.iter().any(|p| p.id == project_id) {
+            return Err(Error::NotFound(format!("project {project_id}")));
+        }
+        if !shell.accounts.iter().any(|a| a.id == account_id) {
+            return Err(Error::NotFound(format!("account {account_id}")));
+        }
+        let id = new_id();
+        self.inner.append(vec![Event::ThreadCreated {
+            thread_id: id.clone(),
+            project_id: project_id.to_owned(),
+            account_id: account_id.to_owned(),
+            title: title.to_owned(),
+            model: model.to_owned(),
+            provider_session_id: new_id(),
+        }])?;
+        Ok(id)
+    }
+
+    /// Start a turn with a user message. Returns the turn id.
+    pub async fn send(&self, thread_id: &str, text: &str) -> Result<String> {
+        self.start_turn(thread_id, text, None).await
+    }
+
+    pub async fn interrupt(&self, thread_id: &str) -> Result<()> {
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        let Some(turn_id) = detail.thread.active_turn_id else {
+            return Err(Error::NotRunning(format!("thread {thread_id}")));
+        };
+        let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
+        match session {
+            // The turn ends when the provider says so; the pump records it.
+            Some(s) => s
+                .interrupt()
+                .await
+                .map_err(|e| Error::Provider(e.to_string())),
+            // Nothing is running it: end it here.
+            None => {
+                self.inner.append(vec![Event::TurnEnded {
+                    thread_id: thread_id.to_owned(),
+                    turn_id,
+                    outcome: Outcome::Interrupted,
+                    cause: Some("no_provider".into()),
+                    error: None,
+                    cost_usd: None,
+                }])?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Answer an open approval.
+    pub async fn respond(&self, thread_id: &str, request_id: &str, allow: bool) -> Result<()> {
+        let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
+        let decision = if allow {
+            Decision::Allow {
+                updated_input: None,
+            }
+        } else {
+            Decision::Deny {
+                message: "The user denied this tool call.".into(),
+                interrupt: false,
+            }
+        };
+        let (resolution, result) = match session {
+            None => (
+                Resolution::Expired,
+                Err(Error::NotRunning(format!("request {request_id}"))),
+            ),
+            Some(s) => match s.respond(request_id, decision).await {
+                Ok(()) => (
+                    if allow {
+                        Resolution::Allowed
+                    } else {
+                        Resolution::Denied
+                    },
+                    Ok(()),
+                ),
+                Err(nc_claude::Error::UnknownRequest(_)) => (
+                    Resolution::Expired,
+                    Err(Error::NotRunning(format!("request {request_id}"))),
+                ),
+                Err(e) => return Err(Error::Provider(e.to_string())),
+            },
+        };
+        // Record it unless the request is already settled (then the store refuses; that's fine).
+        let _ = self.inner.append(vec![Event::RequestResolved {
+            thread_id: thread_id.to_owned(),
+            request_id: request_id.to_owned(),
+            resolution,
+        }]);
+        result
+    }
+
+    async fn start_turn(
+        &self,
+        thread_id: &str,
+        text: &str,
+        continues: Option<String>,
+    ) -> Result<String> {
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if detail.thread.active_turn_id.is_some() {
+            return Err(Error::Busy(thread_id.to_owned()));
+        }
+        let turn_id = new_id();
+        let user_item = format!("{turn_id}/user");
+        self.inner.append(vec![
+            Event::TurnStarted {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.clone(),
+                continues,
+            },
+            Event::ItemStarted {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.clone(),
+                item_id: user_item.clone(),
+                kind: ItemKind::UserText,
+                text: text.to_owned(),
+                tool: None,
+            },
+            Event::ItemFinished {
+                thread_id: thread_id.to_owned(),
+                item_id: user_item,
+                text: None,
+                tool_input: None,
+                aborted: false,
+            },
+        ])?;
+        let sent = async {
+            let session = self.ensure_session(&detail).await?;
+            session
+                .send(text)
+                .await
+                .map_err(|e| Error::Provider(e.to_string()))
+        }
+        .await;
+        if let Err(e) = sent {
+            self.inner.append(vec![Event::TurnEnded {
+                thread_id: thread_id.to_owned(),
+                turn_id,
+                outcome: Outcome::Failed,
+                cause: Some("provider_start".into()),
+                error: Some(e.to_string()),
+                cost_usd: None,
+            }])?;
+            return Err(e);
+        }
+        Ok(turn_id)
+    }
+
+    /// The thread's live session, starting (or resuming) one if needed.
+    async fn ensure_session(&self, detail: &ThreadDetail) -> Result<Arc<Session>> {
+        let thread = &detail.thread;
+        if let Some(s) = self.inner.runs.lock().unwrap().get(&thread.id) {
+            return Ok(s.clone());
+        }
+        let shell = self.shell()?;
+        let project = shell
+            .projects
+            .iter()
+            .find(|p| p.id == thread.project_id)
+            .ok_or_else(|| Error::NotFound(format!("project {}", thread.project_id)))?;
+        let account = shell
+            .accounts
+            .iter()
+            .find(|a| a.id == thread.account_id)
+            .ok_or_else(|| Error::NotFound(format!("account {}", thread.account_id)))?;
+        let sid = thread.provider_session_id.clone();
+        let mut cfg = SpawnConfig {
+            claude: self.inner.cfg.claude.clone(),
+            cwd: PathBuf::from(&project.path),
+            config_dir: PathBuf::from(&account.config_dir),
+            model: thread.model.clone(),
+            permission_mode: self.inner.cfg.permission_mode.clone(),
+            // `detail` was read before this turn started, so any turn in it reached the provider.
+            start: if detail.turns.is_empty() {
+                Start::New {
+                    session_id: sid.clone(),
+                }
+            } else {
+                Start::Resume {
+                    session_id: sid.clone(),
+                }
+            },
+            env: self.inner.cfg.env.clone(),
+        };
+        let started = match self.start_session(&cfg).await {
+            Err(e) if matches!(cfg.start, Start::Resume { .. }) => {
+                // The provider never saved the session (it died before the first reply).
+                tracing::warn!(thread = %thread.id, error = %e, "resume failed; starting the session afresh");
+                cfg.start = Start::New { session_id: sid };
+                self.start_session(&cfg).await
+            }
+            r => r,
+        };
+        let (session, events) = started?;
+        let session = Arc::new(session);
+        self.inner
+            .runs
+            .lock()
+            .unwrap()
+            .insert(thread.id.clone(), session.clone());
+        tokio::spawn(pump(
+            Arc::downgrade(&self.inner),
+            thread.id.clone(),
+            session.clone(),
+            events,
+        ));
+        Ok(session)
+    }
+
+    async fn start_session(
+        &self,
+        cfg: &SpawnConfig,
+    ) -> Result<(Session, mpsc::UnboundedReceiver<nc_claude::Event>)> {
+        let t = self.inner.launcher.launch(cfg)?;
+        let (session, events, _init) = Session::start(t, None)
+            .await
+            .map_err(|e| Error::Provider(e.to_string()))?;
+        Ok((session, events))
+    }
+}
+
+/// Whether the turn just cut short may be continued: not if it is itself the end of a chain
+/// of `MAX_CONTINUATIONS` continuations started within the window.
+pub(crate) fn continuation_allowed(detail: &ThreadDetail, now: i64) -> bool {
+    let mut chain = 0;
+    let mut turn = detail.turns.last();
+    while let Some(t) = turn {
+        let Some(prev) = &t.continues else { break };
+        if now - t.started_at > CONTINUATION_WINDOW_MS {
+            break;
+        }
+        chain += 1;
+        turn = detail.turns.iter().find(|x| &x.id == prev);
+    }
+    chain < MAX_CONTINUATIONS
+}
+
+impl Inner {
+    /// Append and publish, in log order.
+    fn append(&self, events: Vec<Event>) -> Result<u64> {
+        let at = now_ms();
+        let mut store = self.store.lock().unwrap();
+        let last = store.append(at, &events)?;
+        let first = last + 1 - events.len() as u64;
+        for (i, event) in events.into_iter().enumerate() {
+            let _ = self.events.send(Stored {
+                seq: first + i as u64,
+                at,
+                event,
+            });
+        }
+        Ok(last)
+    }
+
+    fn active_turn(&self, thread_id: &str) -> Option<String> {
+        self.store
+            .lock()
+            .unwrap()
+            .thread(thread_id)
+            .ok()
+            .flatten()
+            .and_then(|d| d.thread.active_turn_id)
+    }
+}
+
+/// What the pump knows about the current turn.
+#[derive(Default)]
+struct TurnState {
+    turn_id: Option<String>,
+    items: HashMap<BlockKey, String>,
+    finished: HashSet<String>,
+    /// tool_use_id → item id.
+    tools: HashMap<String, String>,
+    /// Streamed text not yet in the log, in arrival order.
+    pending: Vec<(String, String)>,
+}
+
+/// Turn one session's adapter events into store events until the process exits.
+async fn pump(
+    inner: Weak<Inner>,
+    thread_id: String,
+    session: Arc<Session>,
+    mut events: mpsc::UnboundedReceiver<nc_claude::Event>,
+) {
+    // Only a weak handle on the session, so dropping the engine still kills the process.
+    let session = Arc::downgrade(&session);
+    let mut st = TurnState::default();
+    let mut tick = tokio::time::interval(FLUSH_EVERY);
+    loop {
+        tokio::select! {
+            ev = events.recv() => {
+                let Some(ev) = ev else { break };
+                let Some(inner) = inner.upgrade() else { break };
+                let exited = matches!(ev, nc_claude::Event::Exited { .. });
+                handle(&inner, &thread_id, &mut st, ev);
+                if exited {
+                    let mut runs = inner.runs.lock().unwrap();
+                    // Only forget the session if it is still this one.
+                    if let Some(me) = session.upgrade()
+                        && runs.get(&thread_id).is_some_and(|s| Arc::ptr_eq(s, &me))
+                    {
+                        runs.remove(&thread_id);
+                    }
+                    break;
+                }
+            }
+            _ = tick.tick() => {
+                let Some(inner) = inner.upgrade() else { break };
+                flush(&inner, &thread_id, &mut st);
+            }
+        }
+    }
+}
+
+fn record(inner: &Inner, events: Vec<Event>) {
+    if let Err(e) = inner.append(events) {
+        tracing::warn!(error = %e, "provider event not recorded");
+    }
+}
+
+fn flush(inner: &Inner, thread_id: &str, st: &mut TurnState) {
+    if st.pending.is_empty() {
+        return;
+    }
+    let events = st
+        .pending
+        .drain(..)
+        .map(|(item_id, text)| Event::ItemTextAppended {
+            thread_id: thread_id.to_owned(),
+            item_id,
+            text,
+        })
+        .collect();
+    record(inner, events);
+}
+
+fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Event) {
+    use nc_claude::Event as A;
+    let tid = || thread_id.to_owned();
+    if st.turn_id.is_none() && !matches!(ev, A::Exited { .. }) {
+        st.turn_id = inner.active_turn(thread_id);
+    }
+    match ev {
+        A::Init { .. } => {}
+        A::BlockStarted { key, block, .. } => {
+            flush(inner, thread_id, st);
+            start_item(inner, thread_id, st, key, &block);
+        }
+        A::Delta { key, kind, text } => {
+            if kind == DeltaKind::ToolInput {
+                return; // the final input comes with the finished block
+            }
+            let Some(item_id) = st.items.get(&key).cloned() else {
+                return;
+            };
+            if st.finished.contains(&item_id) {
+                return;
+            }
+            let _ = inner.deltas.send(Delta {
+                thread_id: tid(),
+                item_id: item_id.clone(),
+                text: text.clone(),
+            });
+            match st.pending.last_mut() {
+                Some((id, t)) if *id == item_id => t.push_str(&text),
+                _ => st.pending.push((item_id, text)),
+            }
+        }
+        A::BlockDone {
+            key,
+            block,
+            aborted,
+            ..
+        } => {
+            flush(inner, thread_id, st);
+            if !st.items.contains_key(&key) {
+                start_item(inner, thread_id, st, key.clone(), &block);
+            }
+            let Some(item_id) = st.items.get(&key).cloned() else {
+                return;
+            };
+            if !st.finished.insert(item_id.clone()) {
+                return;
+            }
+            let (text, tool_input) = match block {
+                Block::Text { text } | Block::Thinking { text } => (Some(text), None),
+                Block::ToolUse { input, .. } => (None, Some(input)),
+                Block::Other { .. } => (None, None),
+            };
+            record(
+                inner,
+                vec![Event::ItemFinished {
+                    thread_id: tid(),
+                    item_id,
+                    text,
+                    tool_input,
+                    aborted,
+                }],
+            );
+        }
+        A::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } => {
+            if let Some(item_id) = st.tools.get(&tool_use_id).cloned() {
+                record(
+                    inner,
+                    vec![Event::ToolResultRecorded {
+                        thread_id: tid(),
+                        item_id,
+                        content,
+                        is_error,
+                    }],
+                );
+            }
+        }
+        A::PermissionRequest(req) => {
+            flush(inner, thread_id, st);
+            let Some(turn_id) = st.turn_id.clone() else {
+                return;
+            };
+            record(
+                inner,
+                vec![Event::RequestOpened {
+                    thread_id: tid(),
+                    turn_id,
+                    request_id: req.id,
+                    item_id: req.tool_use_id.and_then(|t| st.tools.get(&t).cloned()),
+                    tool_name: req.tool_name,
+                    input: req.input,
+                    description: req.description,
+                }],
+            );
+        }
+        A::PermissionWithdrawn { id } => {
+            let _ = inner.append(vec![Event::RequestResolved {
+                thread_id: tid(),
+                request_id: id,
+                resolution: Resolution::Expired,
+            }]);
+        }
+        A::TurnEnded(end) => {
+            flush(inner, thread_id, st);
+            if let Some(turn_id) = st.turn_id.take() {
+                let outcome = match end.outcome {
+                    nc_claude::Outcome::Completed => Outcome::Completed,
+                    nc_claude::Outcome::Interrupted => Outcome::Interrupted,
+                    nc_claude::Outcome::Failed => Outcome::Failed,
+                };
+                let error = (outcome == Outcome::Failed)
+                    .then(|| end.result.clone().unwrap_or_else(|| end.errors.join("; ")));
+                record(
+                    inner,
+                    vec![Event::TurnEnded {
+                        thread_id: tid(),
+                        turn_id,
+                        outcome,
+                        cause: None,
+                        error,
+                        cost_usd: end.cost_usd,
+                    }],
+                );
+            }
+            *st = TurnState::default();
+        }
+        A::Exited { code, stderr_tail } => {
+            flush(inner, thread_id, st);
+            if let Some(turn_id) = st.turn_id.take().or_else(|| inner.active_turn(thread_id)) {
+                record(
+                    inner,
+                    vec![Event::TurnEnded {
+                        thread_id: tid(),
+                        turn_id,
+                        outcome: Outcome::Failed,
+                        cause: Some("provider_exited".into()),
+                        error: Some(format!(
+                            "claude exited ({code:?}): {}",
+                            stderr_tail.join("\n")
+                        )),
+                        cost_usd: None,
+                    }],
+                );
+            }
+        }
+    }
+}
+
+fn start_item(inner: &Inner, thread_id: &str, st: &mut TurnState, key: BlockKey, block: &Block) {
+    let Some(turn_id) = st.turn_id.clone() else {
+        return;
+    };
+    let (kind, text, tool) = match block {
+        Block::Text { text } => (ItemKind::AssistantText, text.clone(), None),
+        Block::Thinking { text } => (ItemKind::Thinking, text.clone(), None),
+        Block::ToolUse { id, name, input } => (
+            ItemKind::ToolCall,
+            String::new(),
+            Some(ToolCall {
+                tool_use_id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+            }),
+        ),
+        Block::Other { .. } => return,
+    };
+    let item_id = format!("{turn_id}/{}/{}", key.message_id, key.index);
+    if let Some(t) = &tool {
+        st.tools.insert(t.tool_use_id.clone(), item_id.clone());
+    }
+    st.items.insert(key, item_id.clone());
+    record(
+        inner,
+        vec![Event::ItemStarted {
+            thread_id: thread_id.to_owned(),
+            turn_id,
+            item_id,
+            kind,
+            text,
+            tool,
+        }],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nc_protocol::{Thread, ThreadStatus, Turn, TurnStatus};
+
+    fn detail(turns: &[(Option<&str>, i64)]) -> ThreadDetail {
+        let turns = turns
+            .iter()
+            .enumerate()
+            .map(|(i, (continues, started_at))| Turn {
+                id: format!("t{i}"),
+                ordinal: i as u32 + 1,
+                status: TurnStatus::Interrupted,
+                continues: continues.map(str::to_owned),
+                cause: Some("server_restart".into()),
+                error: None,
+                cost_usd: None,
+                started_at: *started_at,
+                ended_at: None,
+            })
+            .collect();
+        let thread = Thread {
+            id: "th".into(),
+            project_id: "p".into(),
+            account_id: "a".into(),
+            title: String::new(),
+            model: "haiku".into(),
+            provider_session_id: "s".into(),
+            status: ThreadStatus::Idle,
+            active_turn_id: None,
+            last_seq: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        ThreadDetail {
+            thread,
+            turns,
+            items: vec![],
+            requests: vec![],
+        }
+    }
+
+    #[test]
+    fn continuations_are_capped_within_the_window() {
+        let now = 10 * 60 * 1000;
+        let recent = now - 1000;
+        assert!(continuation_allowed(&detail(&[(None, recent)]), now));
+        assert!(continuation_allowed(
+            &detail(&[(None, recent), (Some("t0"), recent), (Some("t1"), recent)]),
+            now
+        ));
+        // Three continuations in a row: stop.
+        let three = [
+            (None, recent),
+            (Some("t0"), recent),
+            (Some("t1"), recent),
+            (Some("t2"), recent),
+        ];
+        assert!(!continuation_allowed(&detail(&three), now));
+        // The same chain, but the older continuations fell out of the window.
+        let old = now - CONTINUATION_WINDOW_MS - 1;
+        let spread = [
+            (None, old),
+            (Some("t0"), old),
+            (Some("t1"), recent),
+            (Some("t2"), recent),
+        ];
+        assert!(continuation_allowed(&detail(&spread), now));
+    }
+}

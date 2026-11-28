@@ -225,6 +225,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nc-server"
+version = "0.1.0"
+dependencies = [
+ "nc-claude",
+ "nc-protocol",
+ "nc-store",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "nc-store"
 version = "0.1.0"
 dependencies = [

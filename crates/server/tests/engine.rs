@@ -1,0 +1,379 @@
+//! The engine against the scriptable fake `claude`: turns, approvals, interrupts, a provider
+//! that dies, and a server that dies mid-turn and picks up where it left off.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nc_claude::testkit::fake::{Fake, Step};
+use nc_claude::{SpawnConfig, Start, Transport};
+use nc_protocol::{Event, ItemKind, ItemStatus, RequestStatus, Stored, ThreadStatus, TurnStatus};
+use nc_server::engine::CONTINUE_PROMPT;
+use nc_server::{Config, Engine, Launcher};
+use serde_json::json;
+use tokio::sync::broadcast;
+
+struct FakeLauncher(Fake);
+
+impl Launcher for FakeLauncher {
+    fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
+        Ok(self.0.launch(&cfg.start))
+    }
+}
+
+struct World {
+    home: PathBuf,
+    project: PathBuf,
+}
+
+impl World {
+    fn new(name: &str) -> World {
+        let base = std::env::temp_dir().join(format!("nc-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        World {
+            home: base.join("home"),
+            project,
+        }
+    }
+
+    fn engine(&self, fake: &Fake) -> Engine {
+        let cfg = Config {
+            home: self.home.clone(),
+            claude: "/nix/store/fake-claude/bin/claude".into(),
+            env: vec![],
+            permission_mode: "default".into(),
+        };
+        Engine::open(cfg, Arc::new(FakeLauncher(fake.clone()))).unwrap()
+    }
+
+    /// A project, an account and a thread.
+    fn thread(&self, e: &Engine) -> String {
+        let p = e.add_project(&self.project, "project").unwrap();
+        let a = e.add_account("Personal", None).unwrap();
+        e.create_thread(&p, &a, "A thread", "haiku").unwrap()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.home.parent().unwrap());
+    }
+}
+
+async fn until(
+    rx: &mut broadcast::Receiver<Stored>,
+    what: &str,
+    pred: impl Fn(&Event) -> bool,
+) -> Event {
+    let wait = async {
+        loop {
+            let e = rx.recv().await.expect("event stream").event;
+            if pred(&e) {
+                return e;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+fn turn_ended(e: &Event) -> bool {
+    matches!(e, Event::TurnEnded { .. })
+}
+
+#[tokio::test]
+async fn a_turn_streams_text_into_the_log() {
+    let w = World::new("text");
+    let fake = Fake::default();
+    fake.script(vec![Step::Text("Hello there, friend".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let (mut rx, mut deltas) = e.subscribe();
+
+    e.send(&t, "hi").await.unwrap();
+    until(&mut rx, "turn end", turn_ended).await;
+
+    let d = e.thread(&t).unwrap().unwrap();
+    assert_eq!(d.thread.status, ThreadStatus::Idle);
+    assert_eq!(d.turns[0].status, TurnStatus::Completed);
+    let items: Vec<_> = d
+        .items
+        .iter()
+        .map(|i| (i.kind, i.status, i.text.as_str()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            (ItemKind::UserText, ItemStatus::Done, "hi"),
+            (
+                ItemKind::AssistantText,
+                ItemStatus::Done,
+                "Hello there, friend"
+            )
+        ]
+    );
+    assert_eq!(
+        fake.starts(),
+        [Start::New {
+            session_id: d.thread.provider_session_id.clone()
+        }]
+    );
+    assert_eq!(
+        deltas.recv().await.unwrap().text,
+        "Hello ",
+        "deltas are published live"
+    );
+}
+
+#[tokio::test]
+async fn approvals_allow_and_deny() {
+    let w = World::new("approve");
+    let fake = Fake::default();
+    let write = || Step::Tool {
+        name: "Write".into(),
+        input: json!({"file_path": "a.txt", "content": "hi"}),
+    };
+    fake.script(vec![write(), Step::Text("done".into())]);
+    fake.script(vec![write(), Step::Text("ok, not writing".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let (mut rx, _) = e.subscribe();
+
+    for allow in [true, false] {
+        e.send(&t, "write a.txt").await.unwrap();
+        let Event::RequestOpened {
+            request_id,
+            item_id,
+            tool_name,
+            ..
+        } = until(&mut rx, "approval", |e| {
+            matches!(e, Event::RequestOpened { .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(tool_name, "Write");
+        assert!(item_id.is_some(), "the request points at its tool call");
+        assert_eq!(
+            e.thread(&t).unwrap().unwrap().thread.status,
+            ThreadStatus::Waiting
+        );
+        e.respond(&t, &request_id, allow).await.unwrap();
+        until(&mut rx, "turn end", turn_ended).await;
+    }
+
+    let d = e.thread(&t).unwrap().unwrap();
+    let statuses: Vec<_> = d.requests.iter().map(|r| r.status).collect();
+    assert_eq!(statuses, [RequestStatus::Allowed, RequestStatus::Denied]);
+    let results: Vec<_> = d
+        .items
+        .iter()
+        .filter(|i| i.kind == ItemKind::ToolCall)
+        .map(|i| i.is_error)
+        .collect();
+    assert_eq!(results, [false, true]);
+    assert!(d.turns.iter().all(|t| t.status == TurnStatus::Completed));
+    assert_eq!(fake.starts().len(), 1, "both turns ran in one process");
+    assert!(matches!(fake.starts()[0], Start::New { .. }));
+}
+
+#[tokio::test]
+async fn interrupt_keeps_the_partial_text() {
+    let w = World::new("interrupt");
+    let fake = Fake::default();
+    fake.script(vec![Step::Hang("Once upon a time".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let (mut rx, _) = e.subscribe();
+
+    e.send(&t, "tell me a story").await.unwrap();
+    until(&mut rx, "assistant text", |e| {
+        matches!(
+            e,
+            Event::ItemStarted {
+                kind: ItemKind::AssistantText,
+                ..
+            }
+        )
+    })
+    .await;
+    e.interrupt(&t).await.unwrap();
+    until(&mut rx, "turn end", turn_ended).await;
+
+    let d = e.thread(&t).unwrap().unwrap();
+    assert_eq!(d.turns[0].status, TurnStatus::Interrupted);
+    let reply = &d.items[1];
+    assert_eq!(
+        (reply.status, reply.text.as_str()),
+        (ItemStatus::Aborted, "Once upon a time")
+    );
+}
+
+#[tokio::test]
+async fn a_provider_that_dies_fails_the_turn_and_the_next_one_resumes() {
+    let w = World::new("provider-exit");
+    let fake = Fake::default();
+    fake.script(vec![Step::Text("about to".into()), Step::Exit]);
+    fake.script(vec![Step::Text("back".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let (mut rx, _) = e.subscribe();
+
+    e.send(&t, "go").await.unwrap();
+    until(&mut rx, "turn end", turn_ended).await;
+    let d = e.thread(&t).unwrap().unwrap();
+    assert_eq!(d.turns[0].status, TurnStatus::Failed);
+    assert_eq!(d.turns[0].cause.as_deref(), Some("provider_exited"));
+
+    // The pump forgets the dead session; give it a moment.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    e.send(&t, "again").await.unwrap();
+    until(&mut rx, "turn end", turn_ended).await;
+    let d = e.thread(&t).unwrap().unwrap();
+    assert_eq!(d.turns[1].status, TurnStatus::Completed);
+    let sid = d.thread.provider_session_id;
+    assert_eq!(
+        fake.starts(),
+        [
+            Start::New {
+                session_id: sid.clone()
+            },
+            Start::Resume { session_id: sid }
+        ]
+    );
+}
+
+/// Phase 1's done criterion, in miniature: the server dies mid-turn, a new one starts on the
+/// same home, ends the cut-short turn, resumes the provider session and continues.
+#[tokio::test]
+async fn a_server_restart_mid_turn_picks_up_where_it_left_off() {
+    let w = World::new("restart");
+    let fake = Fake::default();
+    fake.script(vec![Step::Hang("Working on it".into())]);
+    fake.script(vec![Step::Text("Picked up again".into())]);
+
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let (mut rx, _) = e.subscribe();
+    let first = e.send(&t, "do the thing").await.unwrap();
+    // Wait for streamed text to reach the log (it is written in batches every 100 ms; a crash
+    // loses at most the last batch).
+    until(&mut rx, "streamed text in the log", |e| {
+        matches!(e, Event::ItemTextAppended { .. })
+    })
+    .await;
+    drop(rx);
+    drop(e); // the server dies: nothing is settled, nothing is closed gracefully
+
+    let e = w.engine(&fake);
+    let (mut rx, _) = e.subscribe();
+    e.recover().await.unwrap();
+    until(&mut rx, "continuation end", |e| {
+        matches!(e, Event::TurnEnded { cause: None, .. })
+    })
+    .await;
+
+    let d = e.thread(&t).unwrap().unwrap();
+    assert_eq!(d.turns.len(), 2);
+    assert_eq!(d.turns[0].id, first);
+    assert_eq!(
+        (d.turns[0].status, d.turns[0].cause.as_deref()),
+        (TurnStatus::Interrupted, Some("server_restart"))
+    );
+    assert_eq!(d.turns[1].continues.as_deref(), Some(first.as_str()));
+    assert_eq!(d.turns[1].status, TurnStatus::Completed);
+    assert_eq!(d.thread.status, ThreadStatus::Idle);
+    let sid = d.thread.provider_session_id.clone();
+    assert_eq!(
+        fake.starts().last(),
+        Some(&Start::Resume { session_id: sid })
+    );
+    assert_eq!(
+        fake.prompts().last().map(String::as_str),
+        Some(CONTINUE_PROMPT)
+    );
+    let texts: Vec<_> = d.items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "do the thing",
+            "Working on it",
+            CONTINUE_PROMPT,
+            "Picked up again"
+        ]
+    );
+    assert_eq!(
+        d.items[1].status,
+        ItemStatus::Aborted,
+        "the cut-short reply is kept, marked aborted"
+    );
+}
+
+#[tokio::test]
+async fn a_session_the_provider_never_saved_starts_afresh_under_the_same_id() {
+    let w = World::new("unsaved");
+    let fake = Fake::default();
+    fake.script(vec![Step::Hang("Working".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let (mut rx, _) = e.subscribe();
+    e.send(&t, "go").await.unwrap();
+    until(&mut rx, "assistant text", |e| matches!(e, Event::ItemStarted { .. } if !matches!(e, Event::ItemStarted { kind: ItemKind::UserText, .. }))).await;
+    drop((rx, e));
+
+    // A fresh fake knows no sessions, as if the provider died before saving this one.
+    let fresh = Fake::default();
+    fresh.script(vec![Step::Text("starting over".into())]);
+    let e = w.engine(&fresh);
+    let (mut rx, _) = e.subscribe();
+    e.recover().await.unwrap();
+    until(&mut rx, "continuation end", |e| {
+        matches!(e, Event::TurnEnded { cause: None, .. })
+    })
+    .await;
+    let sid = e.thread(&t).unwrap().unwrap().thread.provider_session_id;
+    assert_eq!(
+        fresh.starts(),
+        [
+            Start::Resume {
+                session_id: sid.clone()
+            },
+            Start::New { session_id: sid }
+        ]
+    );
+    assert_eq!(
+        e.thread(&t).unwrap().unwrap().turns[1].status,
+        TurnStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn commands_are_refused_when_they_dont_fit() {
+    let w = World::new("refuse");
+    let fake = Fake::default();
+    fake.script(vec![Step::Hang("busy".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    assert!(matches!(
+        e.interrupt(&t).await,
+        Err(nc_server::Error::NotRunning(_))
+    ));
+    e.send(&t, "one").await.unwrap();
+    assert!(matches!(
+        e.send(&t, "two").await,
+        Err(nc_server::Error::Busy(_))
+    ));
+    assert!(matches!(
+        e.respond(&t, "no-such-request", true).await,
+        Err(nc_server::Error::NotRunning(_))
+    ));
+    assert!(matches!(
+        e.send("no-thread", "x").await,
+        Err(nc_server::Error::NotFound(_))
+    ));
+    e.shutdown().await;
+}

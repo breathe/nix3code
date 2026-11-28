@@ -29,6 +29,8 @@ pub enum Event {
     TurnStarted {
         thread_id: String,
         turn_id: String,
+        /// Set when the server started this turn to continue one a restart cut short.
+        continues: Option<String>,
     },
     ItemStarted {
         thread_id: String,
@@ -164,6 +166,7 @@ mod tests {
         let e = Event::TurnStarted {
             thread_id: "t".into(),
             turn_id: "u".into(),
+            continues: None,
         };
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["type"], e.kind());

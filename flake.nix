@@ -123,6 +123,8 @@
             ++ pkgs.lib.optionals isLinux (linuxLinker pkgs ++ [ pkgs.pkg-config ]);
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
+            # The pinned agent the dev server runs, by store path (never a PATH lookup).
+            NIX_CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
           };
         }
       );

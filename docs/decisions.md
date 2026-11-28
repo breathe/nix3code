@@ -97,7 +97,10 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - Projections are the source of truth for recovery; no effect outbox yet.
 - Restart mid-turn: the turn is marked interrupted, the Claude session is resumed and sent a
   continuation prompt, capped at 3 continuations in 5 minutes. A pending approval expires and
-  the model asks again. Keeping `claude` alive across server restarts (a per-session holder
+  the model asks again. If the resume fails (the CLI never saved the session: "No conversation
+  found", exit without answering `initialize`), a new session starts under the same id.
+  Streamed text reaches the log in 100 ms batches, so a crash loses at most the last batch;
+  the CLI doesn't keep a cut-short reply either, so the continuation redoes that part. Keeping `claude` alive across server restarts (a per-session holder
   process) is deferred.
 - Enrolment: a device whose Tailscale login matches the server node's owner shows a short code;
   it is enrolled once `nix-code devices approve <code>` runs on the server host (a local write

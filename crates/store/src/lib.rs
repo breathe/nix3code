@@ -202,17 +202,18 @@ impl Store {
         };
         let turns = self
             .conn
-            .prepare("SELECT id, ordinal, status, cause, error, cost_usd, started_at, ended_at FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
+            .prepare("SELECT id, ordinal, status, continues, cause, error, cost_usd, started_at, ended_at FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
             .query_map([id], |r| {
                 Ok(Turn {
                     id: r.get(0)?,
                     ordinal: r.get(1)?,
                     status: dec_col(r, 2)?,
-                    cause: r.get(3)?,
-                    error: r.get(4)?,
-                    cost_usd: r.get(5)?,
-                    started_at: r.get(6)?,
-                    ended_at: r.get(7)?,
+                    continues: r.get(3)?,
+                    cause: r.get(4)?,
+                    error: r.get(5)?,
+                    cost_usd: r.get(6)?,
+                    started_at: r.get(7)?,
+                    ended_at: r.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -336,7 +337,11 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
                 params![thread_id, project_id, account_id, title, model, provider_session_id, seq, at],
             )?;
         }
-        Event::TurnStarted { thread_id, turn_id } => {
+        Event::TurnStarted {
+            thread_id,
+            turn_id,
+            continues,
+        } => {
             let active: Option<String> = tx.query_row(
                 "SELECT active_turn_id FROM threads WHERE id = ?1",
                 [thread_id],
@@ -348,9 +353,9 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
                 ));
             }
             tx.execute(
-                "INSERT INTO turns (id, thread_id, ordinal, status, started_at)
-                 VALUES (?1, ?2, (SELECT COUNT(*) + 1 FROM turns WHERE thread_id = ?2), 'running', ?3)",
-                params![turn_id, thread_id, at],
+                "INSERT INTO turns (id, thread_id, ordinal, status, continues, started_at)
+                 VALUES (?1, ?2, (SELECT COUNT(*) + 1 FROM turns WHERE thread_id = ?2), 'running', ?3, ?4)",
+                params![turn_id, thread_id, continues, at],
             )?;
             tx.execute(
                 "UPDATE threads SET status = 'running', active_turn_id = ?2 WHERE id = ?1",
