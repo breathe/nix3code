@@ -16,27 +16,93 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # The agent CLIs are unfree; allow exactly those.
+      unfree = [ "claude-code" ];
+      forAllSystems =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) unfree;
+            }
+          )
+        );
+
+      # Agent CLIs pinned by nix-code, each in nix/agents/<name> with an `update` script.
+      agents = pkgs: {
+        claude = pkgs.callPackage ./nix/agents/claude/package.nix { };
+      };
+
+      toolchainFor =
+        pkgs:
+        let
+          inherit (pkgs.stdenv.hostPlatform) isDarwin system;
+          toolchain = fenix.packages.${system};
+        in
+        toolchain.combine (
+          [
+            toolchain.stable.cargo
+            toolchain.stable.rustc
+            toolchain.stable.clippy
+            toolchain.stable.rustfmt
+            toolchain.stable.rust-src
+          ]
+          ++ pkgs.lib.optionals isDarwin [
+            toolchain.targets.aarch64-apple-ios.stable.rust-std
+            toolchain.targets.aarch64-apple-ios-sim.stable.rust-std
+          ]
+        );
+
+      linuxLinker = pkgs: [
+        pkgs.mold
+        pkgs.clang
+      ];
     in
     {
+      packages = forAllSystems agents;
+
+      checks = forAllSystems (
+        pkgs:
+        let
+          rust = toolchainFor pkgs;
+          platform = pkgs.makeRustPlatform {
+            cargo = rust;
+            rustc = rust;
+          };
+        in
+        {
+          # The whole workspace: build, test, clippy (warnings are errors) and rustfmt.
+          workspace = platform.buildRustPackage {
+            pname = "nix-code-workspace";
+            version = "0.1.0";
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./.cargo
+                ./crates
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
+            postCheck = ''
+              cargo clippy --workspace --all-targets --offline -- -D warnings
+              cargo fmt --all --check
+            '';
+            installPhase = "touch $out";
+          };
+        }
+        // agents pkgs
+      );
+
       devShells = forAllSystems (
         pkgs:
         let
-          inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux system;
-          toolchain = fenix.packages.${system};
-          rust = toolchain.combine (
-            [
-              toolchain.stable.cargo
-              toolchain.stable.rustc
-              toolchain.stable.clippy
-              toolchain.stable.rustfmt
-              toolchain.stable.rust-src
-            ]
-            ++ pkgs.lib.optionals isDarwin [
-              toolchain.targets.aarch64-apple-ios.stable.rust-std
-              toolchain.targets.aarch64-apple-ios-sim.stable.rust-std
-            ]
-          );
+          inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
+          rust = toolchainFor pkgs;
         in
         {
           # On macOS, Xcode supplies the C toolchain, linker and SDK (also needed for Swift and
@@ -49,11 +115,8 @@
               pkgs.sqlite
               pkgs.nixfmt
             ]
-            ++ pkgs.lib.optionals isLinux [
-              pkgs.mold
-              pkgs.clang
-              pkgs.pkg-config
-            ];
+            ++ builtins.attrValues (agents pkgs)
+            ++ pkgs.lib.optionals isLinux (linuxLinker pkgs ++ [ pkgs.pkg-config ]);
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
           };

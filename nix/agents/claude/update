@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Pin Claude Code to a release (default: the latest). Prints the old and new version.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+base=https://downloads.claude.ai/claude-code-releases
+version=${1:-$(curl -fsSL "$base/latest")}
+old=$(sed -n 's/^ *"version": "\(.*\)",$/\1/p' manifest.json | head -1)
+curl -fsSL "$base/$version/manifest.zst.json" -o manifest.json.new
+mv manifest.json.new manifest.json
+echo "claude $old -> $version"
