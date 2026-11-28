@@ -568,8 +568,13 @@ fn the_catalog_and_directory_listing() {
         w.project.parent().and_then(|p| p.to_str())
     );
     assert!(e.list_dir(Some(std::path::Path::new("relative"))).is_err());
-    assert!(e.list_dir(None).is_ok());
-    assert_eq!(e.list_dir(Some(std::path::Path::new("~"))).unwrap().path, e.list_dir(None).unwrap().path);
+    // The home directory, when there is one (the Nix build sandbox has none).
+    if let Ok(home) = e.list_dir(None) {
+        assert_eq!(
+            e.list_dir(Some(std::path::Path::new("~"))).unwrap().path,
+            home.path
+        );
+    }
 }
 
 /// The provider numbers its requests per process, so two threads reuse the same ids.
