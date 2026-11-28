@@ -268,6 +268,34 @@ impl Client {
             .await
     }
 
+    /// Start a thread with its first message, in a directory on the server.
+    pub async fn start_thread(
+        &self,
+        path: &str,
+        add_dirs: &[String],
+        account_id: &str,
+        model: &str,
+        text: &str,
+    ) -> Result<ops::Started> {
+        decode(
+            self.call(
+                "thread.start",
+                json!({ "path": path, "add_dirs": add_dirs, "account_id": account_id, "model": model, "text": text }),
+            )
+            .await?,
+        )
+    }
+
+    /// The providers and models the server can run.
+    pub async fn catalog(&self) -> Result<ops::CatalogReply> {
+        decode(self.call("catalog", json!({})).await?)
+    }
+
+    /// The directories inside a directory on the server (`None`: its home directory).
+    pub async fn list_dir(&self, path: Option<&str>) -> Result<ops::DirListing> {
+        decode(self.call("fs.list", json!({ "path": path })).await?)
+    }
+
     /// Start a turn. Returns its id.
     pub async fn send(&self, thread_id: &str, text: &str) -> Result<String> {
         self.created(

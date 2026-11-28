@@ -11,6 +11,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nc_client::{Client, Connection, DeviceKey};
+use nc_protocol::wire::ops;
 use nc_protocol::{ItemKind, ItemStatus, RequestStatus, ThreadStatus, TurnStatus};
 use serde_json::Value;
 
@@ -106,6 +107,8 @@ type Result<T> = std::result::Result<T, CoreError>;
 #[derive(uniffi::Object)]
 pub struct Core {
     client: Client,
+    /// The last catalog fetched, for naming models in views.
+    catalog: Mutex<Option<ops::CatalogReply>>,
 }
 
 #[uniffi::export]
@@ -116,6 +119,7 @@ impl Core {
         let _rt = runtime().enter();
         Arc::new(Core {
             client: Client::new(state_dir.into(), Arc::new(Signer(signer))),
+            catalog: Mutex::default(),
         })
     }
 
@@ -166,11 +170,78 @@ impl Core {
     }
 
     pub fn shell(&self) -> Option<ShellView> {
-        self.client.shell().map(shell_view)
+        let catalog = self.catalog.lock().unwrap();
+        self.client
+            .shell()
+            .map(|s| shell_view(&s, catalog.as_ref()))
     }
 
     pub fn thread(&self, id: String) -> Option<ThreadView> {
-        self.client.thread(&id).map(thread_view)
+        let catalog = self.catalog.lock().unwrap();
+        let shell = self.client.shell();
+        self.client
+            .thread(&id)
+            .map(|d| thread_view(d, shell.as_ref(), catalog.as_ref()))
+    }
+
+    /// The providers and models the server can run. Fetch once connected.
+    pub async fn catalog(&self) -> Result<CatalogView> {
+        let c = self.client.clone();
+        let reply = on_runtime(async move { c.catalog().await }).await?;
+        let view = CatalogView {
+            host: reply.host.clone(),
+            providers: reply
+                .providers
+                .iter()
+                .map(|p| ProviderView {
+                    kind: p.kind.clone(),
+                    name: p.name.clone(),
+                    default_model: p.default_model.clone(),
+                    models: p
+                        .models
+                        .iter()
+                        .map(|m| ModelView {
+                            id: m.id.clone(),
+                            name: m.name.clone(),
+                            description: m.description.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        *self.catalog.lock().unwrap() = Some(reply);
+        Ok(view)
+    }
+
+    /// The directories inside a directory on the server (`None`: its home directory).
+    pub async fn list_dir(&self, path: Option<String>) -> Result<DirListingView> {
+        let c = self.client.clone();
+        let l = on_runtime(async move { c.list_dir(path.as_deref()).await }).await?;
+        Ok(DirListingView {
+            display: tilde(&l.path, &l.home),
+            path: l.path,
+            parent: l.parent,
+            home: l.home,
+            dirs: l.dirs,
+        })
+    }
+
+    /// Start a thread with its first message. Returns the thread's id.
+    pub async fn start_thread(
+        &self,
+        path: String,
+        add_dirs: Vec<String>,
+        account_id: String,
+        model: String,
+        text: String,
+    ) -> Result<String> {
+        let c = self.client.clone();
+        Ok(on_runtime(async move {
+            c.start_thread(&path, &add_dirs, &account_id, &model, &text)
+                .await
+        })
+        .await?
+        .thread_id)
     }
 
     pub async fn open_thread(&self, id: String) -> Result<()> {
@@ -307,7 +378,58 @@ pub struct ProjectView {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct AccountView {
     pub id: String,
+    /// The provider kind, as in the catalog: "claude".
+    pub provider: String,
+    /// The login's name: "work".
     pub label: String,
+    /// "Claude (work)".
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CatalogView {
+    /// The server's host name.
+    pub host: String,
+    pub providers: Vec<ProviderView>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ProviderView {
+    pub kind: String,
+    pub name: String,
+    pub default_model: String,
+    pub models: Vec<ModelView>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ModelView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct DirListingView {
+    pub path: String,
+    /// The path with the home directory as `~`.
+    pub display: String,
+    pub parent: Option<String>,
+    pub home: String,
+    pub dirs: Vec<String>,
+}
+
+/// Where and with what a thread runs, in words.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ThreadInfo {
+    pub project_name: String,
+    pub project_path: String,
+    pub add_dirs: Vec<String>,
+    pub account_id: String,
+    /// "Claude (work)".
+    pub account_name: String,
+    pub model: String,
+    /// "Haiku 5.5", or the model's id when the catalog doesn't know it.
+    pub model_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -322,7 +444,7 @@ pub enum ThreadState {
 pub struct ThreadRow {
     pub id: String,
     pub title: String,
-    pub project_name: String,
+    pub info: ThreadInfo,
     pub state: ThreadState,
     pub pending_requests: u32,
     /// Unix ms.
@@ -346,6 +468,10 @@ pub struct TurnView {
     pub is_continuation: bool,
     /// What ended it, in words, when it didn't simply complete.
     pub note: Option<String>,
+    /// Unix ms.
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -405,6 +531,7 @@ pub struct RequestView {
 pub struct ThreadView {
     pub id: String,
     pub title: String,
+    pub info: ThreadInfo,
     pub state: ThreadState,
     pub turns: Vec<TurnView>,
     pub items: Vec<ItemView>,
@@ -419,14 +546,57 @@ fn thread_state(s: ThreadStatus) -> ThreadState {
     }
 }
 
-fn shell_view(s: nc_protocol::Shell) -> ShellView {
-    let project_name = |id: &str| {
-        s.projects
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.name.clone())
-            .unwrap_or_default()
-    };
+fn tilde(path: &str, home: &str) -> String {
+    match path.strip_prefix(home) {
+        Some("") => "~".into(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
+fn provider_name(kind: &str, catalog: Option<&ops::CatalogReply>) -> String {
+    catalog
+        .and_then(|c| c.providers.iter().find(|p| p.kind == kind))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| {
+            let mut c = kind.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        })
+}
+
+fn account_name(a: &nc_protocol::Account, catalog: Option<&ops::CatalogReply>) -> String {
+    format!("{} ({})", provider_name(&a.provider, catalog), a.label)
+}
+
+fn thread_info(
+    t: &nc_protocol::Thread,
+    shell: Option<&nc_protocol::Shell>,
+    catalog: Option<&ops::CatalogReply>,
+) -> ThreadInfo {
+    let project = shell.and_then(|s| s.projects.iter().find(|p| p.id == t.project_id));
+    let account = shell.and_then(|s| s.accounts.iter().find(|a| a.id == t.account_id));
+    let model_name = catalog
+        .zip(account)
+        .and_then(|(c, a)| c.providers.iter().find(|p| p.kind == a.provider))
+        .and_then(|p| p.models.iter().find(|m| m.id == t.model))
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| t.model.clone());
+    ThreadInfo {
+        project_name: project.map(|p| p.name.clone()).unwrap_or_default(),
+        project_path: project.map(|p| p.path.clone()).unwrap_or_default(),
+        add_dirs: t.add_dirs.clone(),
+        account_id: t.account_id.clone(),
+        account_name: account
+            .map(|a| account_name(a, catalog))
+            .unwrap_or_default(),
+        model: t.model.clone(),
+        model_name,
+    }
+}
+
+fn shell_view(s: &nc_protocol::Shell, catalog: Option<&ops::CatalogReply>) -> ShellView {
     ShellView {
         threads: s
             .threads
@@ -434,7 +604,7 @@ fn shell_view(s: nc_protocol::Shell) -> ShellView {
             .map(|t| ThreadRow {
                 id: t.id.clone(),
                 title: t.title.clone(),
-                project_name: project_name(&t.project_id),
+                info: thread_info(t, Some(s), catalog),
                 state: thread_state(t.status),
                 pending_requests: t.pending_requests,
                 updated_at: t.updated_at,
@@ -454,7 +624,9 @@ fn shell_view(s: nc_protocol::Shell) -> ShellView {
             .iter()
             .map(|a| AccountView {
                 id: a.id.clone(),
+                provider: a.provider.clone(),
                 label: a.label.clone(),
+                name: account_name(a, catalog),
             })
             .collect(),
     }
@@ -477,10 +649,15 @@ fn turn_note(t: &nc_protocol::Turn) -> Option<String> {
     }
 }
 
-fn thread_view(d: nc_protocol::ThreadDetail) -> ThreadView {
+fn thread_view(
+    d: nc_protocol::ThreadDetail,
+    shell: Option<&nc_protocol::Shell>,
+    catalog: Option<&ops::CatalogReply>,
+) -> ThreadView {
     ThreadView {
         id: d.thread.id.clone(),
         title: d.thread.title.clone(),
+        info: thread_info(&d.thread, shell, catalog),
         state: thread_state(d.thread.status),
         turns: d
             .turns
@@ -496,6 +673,9 @@ fn thread_view(d: nc_protocol::ThreadDetail) -> ThreadView {
                 },
                 is_continuation: t.continues.is_some(),
                 note: turn_note(t),
+                started_at: t.started_at,
+                ended_at: t.ended_at,
+                cost_usd: t.cost_usd,
             })
             .collect(),
         items: d

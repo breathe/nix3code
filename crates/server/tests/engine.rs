@@ -570,3 +570,44 @@ fn the_catalog_and_directory_listing() {
     assert!(e.list_dir(Some(std::path::Path::new("relative"))).is_err());
     assert!(e.list_dir(None).is_ok());
 }
+
+/// The provider numbers its requests per process, so two threads reuse the same ids.
+#[tokio::test]
+async fn approvals_in_two_threads_do_not_collide() {
+    let w = World::new("two-approvals");
+    let fake = Fake::default();
+    let write = || Step::Tool {
+        name: "Write".into(),
+        input: json!({"file_path": "a.txt"}),
+    };
+    fake.script(vec![write()]);
+    fake.script(vec![write()]);
+    let e = w.engine(&fake);
+    let mut rx = e.subscribe();
+    let a = e.add_account("work", None).unwrap();
+    let mut threads = vec![];
+    for text in ["one", "two"] {
+        let (t, _) = e
+            .start_thread(&w.project, &[], &a, "haiku", text)
+            .await
+            .unwrap();
+        until(&mut rx, "an approval", |ev| {
+            matches!(ev, Event::RequestOpened { .. })
+        })
+        .await;
+        threads.push(t);
+    }
+    for t in &threads {
+        let d = e.thread(t).unwrap().unwrap();
+        assert_eq!(d.requests.len(), 1);
+        assert_eq!(d.requests[0].status, RequestStatus::Pending);
+        e.respond(t, &d.requests[0].id, true).await.unwrap();
+    }
+    for _ in &threads {
+        until(&mut rx, "a turn's end", turn_ended).await;
+    }
+    for t in &threads {
+        let d = e.thread(t).unwrap().unwrap();
+        assert_eq!(d.requests[0].status, RequestStatus::Allowed);
+    }
+}

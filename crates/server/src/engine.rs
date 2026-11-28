@@ -481,7 +481,7 @@ impl Engine {
                 Resolution::Expired,
                 Err(Error::NotRunning(format!("request {request_id}"))),
             ),
-            Some(s) => match s.respond(request_id, decision).await {
+            Some(s) => match s.respond(provider_request_id(request_id), decision).await {
                 Ok(()) => (
                     if allow {
                         Resolution::Allowed
@@ -772,6 +772,16 @@ async fn pump(
     }
 }
 
+/// A request's id in the log. The provider's ids are only unique within one process, so the
+/// turn's id goes in front.
+fn request_id(turn_id: &str, provider_id: &str) -> String {
+    format!("{turn_id}/{provider_id}")
+}
+
+fn provider_request_id(logged: &str) -> &str {
+    logged.rsplit_once('/').map_or(logged, |(_, id)| id)
+}
+
 fn record(inner: &Inner, events: Vec<Event>) {
     if let Err(e) = inner.append(events) {
         tracing::warn!(error = %e, "provider event not recorded");
@@ -899,8 +909,8 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
                 inner,
                 vec![Event::RequestOpened {
                     thread_id: tid(),
-                    turn_id,
-                    request_id: req.id,
+                    turn_id: turn_id.clone(),
+                    request_id: request_id(&turn_id, &req.id),
                     item_id: req.tool_use_id.and_then(|t| st.tools.get(&t).cloned()),
                     tool_name: req.tool_name,
                     input: req.input,
@@ -909,9 +919,10 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
             );
         }
         A::PermissionWithdrawn { id } => {
+            let Some(turn_id) = &st.turn_id else { return };
             let _ = inner.append(vec![Event::RequestResolved {
                 thread_id: tid(),
-                request_id: id,
+                request_id: request_id(turn_id, &id),
                 resolution: Resolution::Expired,
             }]);
         }

@@ -86,6 +86,18 @@ impl Store {
         Ok(Some(e))
     }
 
+    /// Enrolments still waiting for approval, oldest first.
+    pub fn pending_enrolments(&self, now: i64) -> Result<Vec<Enrolment>> {
+        Ok(self
+            .conn
+            .prepare(&format!(
+                "SELECT {ENROLMENT_COLS} FROM enrolments
+                 WHERE approved_at IS NULL AND created_at > ?1 ORDER BY created_at"
+            ))?
+            .query_map([now - ENROLMENT_TTL_MS], enrolment)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Record the token issued for an approved enrolment, and the device it enrols.
     pub fn complete_enrolment(
         &self,

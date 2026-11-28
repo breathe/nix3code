@@ -1,0 +1,347 @@
+//! A server full of canned threads, for looking at the apps without a real Claude.
+//!
+//!   fixture <home> <port>
+//!
+//! Serves on 127.0.0.1:<port> with the scriptable fake `claude`, approves every enrolment by
+//! itself, and fills the log with threads in each state: finished, failed, interrupted,
+//! running, and waiting on an approval. Prints `ready` once the threads exist.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nc_claude::testkit::fake::{Fake, Step};
+use nc_claude::{SpawnConfig, Transport};
+use nc_protocol::{RequestStatus, ThreadStatus};
+use nc_server::listener::{self, Server};
+use nc_server::tailnet::{BoxFuture, Identify};
+use nc_server::{Config, Engine, Launcher};
+use nc_trust::{Authority, Peer, Verifier, unix_now};
+use serde_json::json;
+
+const OWNER: &str = "fixture@example.com";
+
+struct FakeLauncher(Fake);
+impl Launcher for FakeLauncher {
+    fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
+        Ok(self.0.launch(&cfg.start))
+    }
+}
+
+struct Me;
+impl Identify for Me {
+    fn whois(&self, _: SocketAddr) -> BoxFuture<'_, Result<Peer, nc_server::tailnet::Error>> {
+        Box::pin(async {
+            Ok(Peer {
+                node: "fixture.".into(),
+                user: Some(OWNER.into()),
+                tags: vec![],
+            })
+        })
+    }
+}
+
+const EXPLAIN: &str = r#"## How the event store works
+
+Every change is an **event** appended to one log; the tables you query are *projections* of it, updated in the same transaction. Three things follow:
+
+1. A crash can never leave a projection ahead of the log.
+2. Clients fold the same events, so they agree with the server.
+3. `rebuild` replays the log into empty tables.
+
+### Appending
+
+```rust
+pub fn append(&mut self, events: &[Event]) -> Result<u64> {
+    let tx = self.conn.transaction()?;
+    for e in events {
+        tx.execute("INSERT INTO events (at, type, data) VALUES (?1, ?2, ?3)", params![now(), e.kind(), json(e)])?;
+        project(&tx, e)?;
+    }
+    tx.commit()
+}
+```
+
+| Table | Holds | Keyed by |
+|---|---|---|
+| `events` | the log | `seq` |
+| `threads` | one row per thread | `id` |
+| `items` | messages and tool calls | `id` |
+
+> Streamed text is flushed every 100 ms, so a crash loses at most that much.
+
+- Reads never touch the log.
+  - Except `events_after`, which is how clients catch up.
+- See [the decisions](https://example.com/decisions) for why SQLite.
+
+---
+
+That's the whole of it; ask if you want the invariants spelled out."#;
+
+struct World {
+    engine: Engine,
+    fake: Fake,
+}
+
+impl World {
+    async fn idle(&self, thread: &str) {
+        self.until(thread, |s, _| s == ThreadStatus::Idle).await;
+    }
+
+    async fn until(&self, thread: &str, done: impl Fn(ThreadStatus, u32) -> bool) {
+        for _ in 0..1500 {
+            let t = self.engine.thread(thread).unwrap().unwrap().thread;
+            if done(t.status, t.pending_requests) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("fixture thread {thread} never settled");
+    }
+
+    /// Start a thread and let its first turn run, allowing every tool call.
+    async fn finished(
+        &self,
+        dir: &Path,
+        account: &str,
+        model: &str,
+        text: &str,
+        script: Vec<Step>,
+    ) -> String {
+        let id = self.begin(dir, &[], account, model, text, script).await;
+        self.allow_all(&id).await;
+        id
+    }
+
+    async fn begin(
+        &self,
+        dir: &Path,
+        add_dirs: &[String],
+        account: &str,
+        model: &str,
+        text: &str,
+        script: Vec<Step>,
+    ) -> String {
+        self.fake.script(script);
+        let (id, _) = self
+            .engine
+            .start_thread(dir, add_dirs, account, model, text)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn turn(&self, thread: &str, text: &str, script: Vec<Step>) {
+        self.fake.script(script);
+        self.engine.send(thread, text).await.unwrap();
+    }
+
+    async fn allow_all(&self, thread: &str) {
+        loop {
+            self.until(thread, |s, pending| s == ThreadStatus::Idle || pending > 0)
+                .await;
+            let d = self.engine.thread(thread).unwrap().unwrap();
+            let Some(r) = d
+                .requests
+                .iter()
+                .find(|r| r.status == RequestStatus::Pending)
+            else {
+                return;
+            };
+            self.engine.respond(thread, &r.id, true).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn tool(name: &str, input: serde_json::Value) -> Step {
+    Step::Tool {
+        name: name.into(),
+        input,
+    }
+}
+
+async fn populate(w: &World, src: &Path) {
+    let dir = |name: &str| {
+        let d = src.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    let (nix_code, website, notes) = (dir("nix-code"), dir("website"), dir("notes"));
+    for sub in ["crates", "apple", "docs", "scripts"] {
+        std::fs::create_dir_all(nix_code.join(sub)).unwrap();
+    }
+    let work = w.engine.add_account("work", None).unwrap();
+    let home = w.engine.add_account("home", None).unwrap();
+
+    for (d, a, text) in [
+        (&notes, &home, "Summarise this week's notes"),
+        (&website, &home, "Why is the build slow on CI?"),
+        (&website, &work, "Update the pricing page copy"),
+        (&nix_code, &work, "Bump claude to the latest release"),
+    ] {
+        let id = w
+            .finished(
+                d,
+                a,
+                "sonnet",
+                text,
+                vec![Step::Text("Done. Nothing else needed changing.".into())],
+            )
+            .await;
+        w.idle(&id).await;
+    }
+
+    // A long, rich reply.
+    let t = w
+        .finished(
+            &nix_code,
+            &work,
+            "opus",
+            "Explain how the event store works",
+            vec![
+                Step::Think("The user wants the shape of the store: the log, the projections, and what a crash can lose.".into()),
+                Step::Text(EXPLAIN.into()),
+            ],
+        )
+        .await;
+    w.idle(&t).await;
+
+    // Tool calls, a second turn, and a failure.
+    let t = w
+        .finished(
+            &nix_code,
+            &work,
+            "haiku",
+            "Fix the flaky enrolment test",
+            vec![
+                Step::Text("I'll look at the test first.".into()),
+                tool("Read", json!({"file_path": "crates/server/tests/wire.rs"})),
+                tool("Grep", json!({"pattern": "enrol_poll", "path": "crates"})),
+                Step::Text("The poll races the approval. Waiting on the approval event fixes it.".into()),
+                tool("Edit", json!({"file_path": "crates/server/tests/wire.rs", "old_string": "sleep(50)", "new_string": "approved.notified().await"})),
+                tool("Bash", json!({"command": "cargo nextest run -p nc-server wire", "description": "Run the wire tests"})),
+                Step::Text("All three wire tests pass now, **20 runs in a row**.".into()),
+            ],
+        )
+        .await;
+    w.idle(&t).await;
+    w.turn(
+        &t,
+        "Now run the whole suite",
+        vec![Step::Fail("API Error: 529 Overloaded".into())],
+    )
+    .await;
+    w.idle(&t).await;
+
+    // Interrupted.
+    let t = w
+        .begin(
+            &website,
+            &[],
+            &home,
+            "sonnet",
+            "Rewrite the README from scratch",
+            vec![Step::Hang(
+                "# Website\n\nThis project is the source of".into(),
+            )],
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    w.engine.interrupt(&t).await.unwrap();
+    w.idle(&t).await;
+
+    // Waiting on an approval, with a second directory.
+    let extra = nix_code.join("docs").to_string_lossy().into_owned();
+    let t = w
+        .begin(
+            &nix_code,
+            &[extra],
+            &work,
+            "fable",
+            "Install the server as a launchd service",
+            vec![
+                Step::Text("The plist is written. Loading it needs your say-so.".into()),
+                tool("Bash", json!({"command": "launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.nix-code.server.plist", "description": "Load the launchd agent"})),
+                Step::Text("Loaded.".into()),
+            ],
+        )
+        .await;
+    w.until(&t, |_, pending| pending > 0).await;
+
+    // Still running.
+    w.begin(
+        &nix_code,
+        &[],
+        &home,
+        "opus",
+        "Refactor the markdown parser into smaller functions",
+        vec![
+            tool("Read", json!({"file_path": "crates/client/src/markdown.rs"})),
+            Step::Hang("The parser is one long `match`. I'll split it into block handling and inline handling, starting with".into()),
+        ],
+    )
+    .await;
+    let running = w.engine.shell().unwrap().threads[0].id.clone();
+    w.until(&running, |_, pending| pending > 0).await;
+    let d = w.engine.thread(&running).unwrap().unwrap();
+    w.engine
+        .respond(&running, &d.requests[0].id, true)
+        .await
+        .unwrap();
+}
+
+#[tokio::main]
+async fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let (home, port): (std::path::PathBuf, u16) = (a[0].clone().into(), a[1].parse().unwrap());
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    // Directory listings start from $HOME; point it at the fixture's own tree.
+    // SAFETY: nothing else is running yet.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("HOME", &home);
+    }
+    let fake = Fake::default();
+    let cfg = Config {
+        home: home.join("state"),
+        claude: "/nix/store/fake/bin/claude".into(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let engine = Engine::open(cfg, Arc::new(FakeLauncher(fake.clone()))).unwrap();
+    let authority = Authority::generate();
+    let verifier = Verifier::new(authority.public(), unix_now() - 5);
+    let server = Arc::new(Server::new(
+        engine.clone(),
+        authority,
+        verifier,
+        OWNER.into(),
+        Arc::new(Me),
+    ));
+    let socket = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+
+    let approver = engine.clone();
+    tokio::spawn(async move {
+        loop {
+            let now = (unix_now() * 1000) as i64;
+            approver.with_store(|s| {
+                for e in s.pending_enrolments(now).unwrap() {
+                    s.approve_enrolment(&e.code, now).unwrap();
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let serving = tokio::spawn(listener::serve(socket, server, std::future::pending()));
+
+    let w = World { engine, fake };
+    populate(&w, &home.join("src")).await;
+    println!("ready");
+    serving.await.unwrap().unwrap();
+}
