@@ -43,7 +43,10 @@ enum Endpoint {
     Unix(PathBuf),
     /// macOS GUI variants: 127.0.0.1:<port>, with the token as Basic auth's password.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Tcp { port: u16, token: String },
+    Tcp {
+        port: u16,
+        token: String,
+    },
 }
 
 /// The system daemon's LocalAPI.
