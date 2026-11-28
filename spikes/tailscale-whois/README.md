@@ -112,3 +112,11 @@ we need the server to be its own tailnet node.
 
 One thing still to check on a real Linux box: dial the server from a second tailnet device with
 `listen`, and confirm the whois from an unprivileged system user.
+
+## Linux, verified
+
+On a NixOS x86_64 machine on the same tailnet: built and tested with the repo's dev shell, then
+`listen 47123` ran as the normal login user (not root) and a connection from a Mac on the
+tailnet was identified correctly (login, node FQDN, no tags) over
+`/var/run/tailscale/tailscaled.sock` (mode `0666`). On Linux, clippy warns that `Endpoint`'s
+macOS-only fields are unused; harmless for a spike.

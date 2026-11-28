@@ -46,5 +46,21 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   process.
 - The `claude` version is pinned in Nix; a version mismatch warns. Fixtures are re-recorded with
   cheap Haiku scenarios on every bump. The spike transcripts are the first fixtures.
-- Open: whether the child uses the user's own `~/.claude` config (agents, skills, plugins load)
-  or an isolated config directory (cleaner, but auth moves).
+
+## Provider accounts
+
+- nix-code owns every provider login and never uses the global one (`~/.claude`, `~/.codex`,
+  …). A **provider account** is a record (id, provider, label) with its own config directory
+  under nix-code's home, passed to the child (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or the ACP
+  agent's equivalent). Credentials, sessions and settings for that login live only there.
+- A thread is bound to one account when it starts. Resuming a provider session needs the same
+  account (sessions are stored in its config directory), so moving a thread to another account
+  is a provider switch with context handoff, not a resume.
+- Sign-in runs the provider's own login inside that account's directory, with the URL or device
+  code shown in whichever client started it.
+- The account directory starts empty: none of the user's global agents, skills, plugins or hooks
+  load. Anything shared is opted into per account.
+- Accounts are a resource in the trust model: tokens carry the accounts they may use, and an
+  agent run's token is narrowed to its thread's account.
+- To verify in phase 1: where Claude Code keeps credentials on macOS with a custom
+  `CLAUDE_CONFIG_DIR` (keychain item per directory, or a file), and each ACP agent's override.
