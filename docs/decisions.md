@@ -47,6 +47,17 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - The `claude` version is pinned in Nix; a version mismatch warns. Fixtures are re-recorded with
   cheap Haiku scenarios on every bump. The spike transcripts are the first fixtures.
 
+## Agent CLIs
+
+- nix-code packages every agent CLI it runs (`claude` now; `codex` and Antigravity with their
+  adapters). Each lives in `nix/agents/<name>/`: a pinned release manifest, a `package.nix`, and
+  an `update` script that pins the latest (or a given) release. They are flake packages, so
+  they install with `nix profile install` or home-manager, and they are in the dev shell.
+- The server runs the agent binary by the absolute store path it was built with, never a
+  `PATH` lookup, so a user's own install is never picked up by accident.
+- Kept current by an updater that bumps, re-records the fixtures, runs `nix flake check`, and
+  commits only when it passes; otherwise it reports the drift.
+
 ## Provider accounts
 
 - nix-code owns every provider login and never uses the global one (`~/.claude`, `~/.codex`,
