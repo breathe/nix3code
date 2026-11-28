@@ -39,7 +39,33 @@ private struct BlockView: View {
             }
         case .rule:
             Divider()
+        case .table(let columns):
+            TableView(cells: block.cells, columns: max(Int(columns), 1))
         }
+    }
+}
+
+/// A table sized to its content: the header row in bold, hairlines between rows.
+private struct TableView: View {
+    let cells: [[MdSpan]]
+    let columns: Int
+
+    var body: some View {
+        let rows = stride(from: 0, to: cells.count, by: columns).map { Array(cells[$0..<min($0 + columns, cells.count)]) }
+        Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                if index > 0 { Divider() }
+                GridRow {
+                    ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                        Text(attributed(cell))
+                            .fontWeight(index == 0 ? .semibold : .regular)
+                            .padding(.vertical, 5)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
     }
 }
 

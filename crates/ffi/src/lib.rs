@@ -931,10 +931,20 @@ fn thread_view(
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum MdKind {
     Paragraph,
-    Heading { level: u8 },
-    Code { language: Option<String> },
-    ListItem { marker: String },
+    Heading {
+        level: u8,
+    },
+    Code {
+        language: Option<String>,
+    },
+    ListItem {
+        marker: String,
+    },
     Rule,
+    /// The cells are in `cells`, row by row, the header row first.
+    Table {
+        columns: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -946,6 +956,8 @@ pub struct MdBlock {
     pub spans: Vec<MdSpan>,
     /// A code block's text.
     pub code: String,
+    /// A table's cells.
+    pub cells: Vec<Vec<MdSpan>>,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -959,7 +971,20 @@ pub struct MdSpan {
 }
 
 fn markdown(text: &str) -> Vec<MdBlock> {
-    use nc_client::markdown::{BlockKind, parse};
+    use nc_client::markdown::{BlockKind, Span, parse};
+    let spans = |spans: Vec<Span>| -> Vec<MdSpan> {
+        spans
+            .into_iter()
+            .map(|s| MdSpan {
+                text: s.text,
+                bold: s.bold,
+                italic: s.italic,
+                code: s.code,
+                strike: s.strike,
+                link: s.link,
+            })
+            .collect()
+    };
     parse(text)
         .into_iter()
         .map(|b| MdBlock {
@@ -969,22 +994,13 @@ fn markdown(text: &str) -> Vec<MdBlock> {
                 BlockKind::Code { language } => MdKind::Code { language },
                 BlockKind::ListItem { marker } => MdKind::ListItem { marker },
                 BlockKind::Rule => MdKind::Rule,
+                BlockKind::Table { columns } => MdKind::Table { columns },
             },
             depth: b.depth,
             quoted: b.quoted,
-            spans: b
-                .spans
-                .into_iter()
-                .map(|s| MdSpan {
-                    text: s.text,
-                    bold: s.bold,
-                    italic: s.italic,
-                    code: s.code,
-                    strike: s.strike,
-                    link: s.link,
-                })
-                .collect(),
+            spans: spans(b.spans),
             code: b.code,
+            cells: b.cells.into_iter().map(spans).collect(),
         })
         .collect()
 }

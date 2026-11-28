@@ -20,6 +20,10 @@ pub enum BlockKind {
         marker: String,
     },
     Rule,
+    /// The cells are in `cells`, row by row, the header row first.
+    Table {
+        columns: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +37,8 @@ pub struct Block {
     pub spans: Vec<Span>,
     /// The text of a code block.
     pub code: String,
+    /// A table's cells.
+    pub cells: Vec<Vec<Span>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -71,11 +77,13 @@ pub fn parse(text: &str) -> Vec<Block> {
         quoted: quotes > 0,
         spans: vec![],
         code: String::new(),
+        cells: vec![],
     };
     let flush = |open: &mut Option<Block>, out: &mut Vec<Block>| {
         if let Some(b) = open.take()
             && (!b.spans.is_empty()
                 || !b.code.is_empty()
+                || !b.cells.is_empty()
                 || matches!(b.kind, BlockKind::Rule | BlockKind::Code { .. }))
         {
             out.push(b);
@@ -168,21 +176,17 @@ pub fn parse(text: &str) -> Vec<Block> {
                 quotes = quotes.saturating_sub(1);
             }
             Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) => flush(&mut open, &mut out),
-            // A table becomes one paragraph per row, cells separated by " | ".
-            Event::Start(Tag::TableRow | Tag::TableHead) => {
+            Event::Start(Tag::Table(alignments)) => {
                 flush(&mut open, &mut out);
-                open = Some(new_block(BlockKind::Paragraph, &lists, quotes));
+                let columns = alignments.len() as u32;
+                open = Some(new_block(BlockKind::Table { columns }, &lists, quotes));
             }
-            Event::End(TagEnd::TableCell) => push(&mut open, &style, "  |  ", false),
-            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
-                // Drop the separator after the last cell.
-                if let Some(last) = open.as_mut().and_then(|b| b.spans.last_mut())
-                    && let Some(t) = last.text.strip_suffix("  |  ")
-                {
-                    last.text = t.to_owned();
+            Event::Start(Tag::TableCell) => {
+                if let Some(b) = &mut open {
+                    b.cells.push(vec![]);
                 }
-                flush(&mut open, &mut out);
             }
+            Event::End(TagEnd::Table) => flush(&mut open, &mut out),
             Event::Start(Tag::Strong) => style.bold += 1,
             Event::End(TagEnd::Strong) => style.bold -= 1,
             Event::Start(Tag::Emphasis) => style.italic += 1,
@@ -239,7 +243,12 @@ fn push(open: &mut Option<Block>, style: &Style, text: &str, code: bool) {
         strike: style.strike > 0,
         link: style.link.last().cloned(),
     };
-    match b.spans.last_mut() {
+    // In a table, text belongs to the cell being read.
+    let spans = match b.cells.last_mut() {
+        Some(cell) => cell,
+        None => &mut b.spans,
+    };
+    match spans.last_mut() {
         Some(last)
             if Span {
                 text: String::new(),
@@ -251,7 +260,7 @@ fn push(open: &mut Option<Block>, style: &Style, text: &str, code: bool) {
         {
             last.text.push_str(text)
         }
-        _ => b.spans.push(span),
+        _ => spans.push(span),
     }
 }
 
@@ -332,10 +341,21 @@ mod tests {
 
     #[test]
     fn quotes_rules_and_tables() {
-        let b = parse("> quoted\n\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+        let b = parse("> quoted\n\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nafter");
         assert!(b[0].quoted);
         assert_eq!(b[1].kind, BlockKind::Rule);
-        assert_eq!(texts(&b[2]), "a  |  b");
-        assert_eq!(texts(&b[3]), "1  |  2");
+        assert_eq!(b[2].kind, BlockKind::Table { columns: 2 });
+        let cells: Vec<String> = b[2]
+            .cells
+            .iter()
+            .map(|c| c.iter().map(|s| s.text.as_str()).collect())
+            .collect();
+        assert_eq!(cells, ["a", "b", "1", "2"]);
+        assert_eq!(
+            texts(&b[3]),
+            "after",
+            "text after a table is not part of it"
+        );
+        assert_eq!(b.len(), 4);
     }
 }
