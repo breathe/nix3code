@@ -438,12 +438,12 @@ fn the_root_key_round_trips() {
 }
 
 #[test]
-fn enrolment_proofs_have_no_token() {
+fn enrollment_proofs_have_no_token() {
     let c = case();
-    let p = prove(&c.device, None, "CMD", "enrol.start", b"{}", NOW).unwrap();
+    let p = prove(&c.device, None, "CMD", "enroll.start", b"{}", NOW).unwrap();
     assert!(
         c.verifier
-            .check_proof(&p, "CMD", "enrol.start", b"{}", &[], NOW)
+            .check_proof(&p, "CMD", "enroll.start", b"{}", &[], NOW)
             .is_ok()
     );
     // The same proof can't be bound to a token after the fact.

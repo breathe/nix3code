@@ -1,4 +1,4 @@
-//! The listener end to end: a WebSocket client enrols, is approved through the store (as
+//! The listener end to end: a WebSocket client enrolls, is approved through the store (as
 //! `nix-code devices approve` does), reconnects with its token and runs a thread; and every
 //! link of the chain refuses what it should.
 
@@ -222,30 +222,30 @@ impl Client {
     }
 }
 
-/// Enrol a fresh device through the protocol and the store, as a user would.
-async fn enrol(w: &World) -> (FileKey, String) {
+/// Enroll a fresh device through the protocol and the store, as a user would.
+async fn enroll(w: &World) -> (FileKey, String) {
     let key = FileKey::generate();
     let key_bytes = key.to_bytes();
     let mut c = connect(w.addr, key, None)
         .await
-        .expect("an unenrolled device may connect to enrol");
-    let started: ops::EnrolStarted = serde_json::from_value(
-        c.call("enrol.start", json!({"label": "Test Mac"}))
+        .expect("an unenrolled device may connect to enroll");
+    let started: ops::EnrollStarted = serde_json::from_value(
+        c.call("enroll.start", json!({"label": "Test Mac"}))
             .await
             .unwrap(),
     )
     .unwrap();
-    let poll = json!({"enrolment_id": started.enrolment_id});
-    let status: ops::EnrolStatus =
-        serde_json::from_value(c.call("enrol.poll", poll.clone()).await.unwrap()).unwrap();
-    assert_eq!(status, ops::EnrolStatus::Pending);
+    let poll = json!({"enrollment_id": started.enrollment_id});
+    let status: ops::EnrollStatus =
+        serde_json::from_value(c.call("enroll.poll", poll.clone()).await.unwrap()).unwrap();
+    assert_eq!(status, ops::EnrollStatus::Pending);
     // The owner runs `nix-code devices approve <code>` on the server.
     w.engine
-        .with_store(|s| s.approve_enrolment(&started.code, now_ms()))
+        .with_store(|s| s.approve_enrollment(&started.code, now_ms()))
         .unwrap()
         .expect("pending");
-    let ops::EnrolStatus::Approved { token } =
-        serde_json::from_value(c.call("enrol.poll", poll).await.unwrap()).unwrap()
+    let ops::EnrollStatus::Approved { token } =
+        serde_json::from_value(c.call("enroll.poll", poll).await.unwrap()).unwrap()
     else {
         panic!("approved")
     };
@@ -257,7 +257,7 @@ fn now_ms() -> i64 {
 }
 
 #[tokio::test]
-async fn enrol_then_run_a_thread_with_an_approval() {
+async fn enroll_then_run_a_thread_with_an_approval() {
     let fake = Fake::default();
     fake.script(vec![
         Step::Tool {
@@ -268,14 +268,14 @@ async fn enrol_then_run_a_thread_with_an_approval() {
     ]);
     let w = world("e2e", &fake).await;
 
-    // Unenrolled, only enrolment is open.
+    // Unenrolled, only enrollment is open.
     let mut c = connect(w.addr, FileKey::generate(), None).await.unwrap();
     assert_eq!(
         c.call("shell.subscribe", json!({})).await.unwrap_err().0,
         ErrorCode::Unauthorized
     );
 
-    let (key, token) = enrol(&w).await;
+    let (key, token) = enroll(&w).await;
     let mut c = connect(w.addr, key, Some(token))
         .await
         .expect("an enrolled device connects");
@@ -349,7 +349,7 @@ async fn enrol_then_run_a_thread_with_an_approval() {
 async fn the_shell_gets_thread_level_events_only() {
     let fake = Fake::default();
     let w = world("shell", &fake).await;
-    let (key, token) = enrol(&w).await;
+    let (key, token) = enroll(&w).await;
     let mut c = connect(w.addr, key, Some(token)).await.unwrap();
     c.call("shell.subscribe", json!({})).await.unwrap();
     let p = w.engine.add_project(&w.dir.join("project"), "p").unwrap();
@@ -374,11 +374,11 @@ async fn the_shell_gets_thread_level_events_only() {
 async fn refusals() {
     let fake = Fake::default();
     let w = world("refuse", &fake).await;
-    let (key, token) = enrol(&w).await;
+    let (key, token) = enroll(&w).await;
     let key_bytes = key.to_bytes();
     let again = || FileKey::from_bytes(&key_bytes).unwrap();
 
-    // Someone else's node can't enrol, nor use a token.
+    // Someone else's node can't enroll, nor use a token.
     *w.peer.0.lock().unwrap() = Peer {
         user: Some("other@example.com".into()),
         ..me()

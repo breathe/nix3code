@@ -1,7 +1,7 @@
 //! The UniFFI surface of the client core, for Swift. Kept small and coarse: every change here
 //! rewrites the generated header, and that recompiles every Swift file.
 //!
-//! - [`Core`]: one per app; enrol, start, read views, send commands.
+//! - [`Core`]: one per app; enroll, start, read views, send commands.
 //! - [`DeviceSigner`]: implemented in Swift over the Secure Enclave key.
 //! - [`Changes`]: a pull stream (`await next()`) of which view to re-read.
 //!
@@ -77,7 +77,7 @@ impl std::fmt::Display for CoreError {
                 write!(f, "The server refused this device: {message}")
             }
             CoreError::Server { message, .. } => f.write_str(message),
-            CoreError::Expired => f.write_str("The enrolment code expired. Start again."),
+            CoreError::Expired => f.write_str("The enrollment code expired. Start again."),
             CoreError::Other { message } => f.write_str(message),
         }
     }
@@ -132,12 +132,12 @@ impl Core {
     }
 
     /// Start enrolling with `server` (`host:port`); show the code from the result.
-    pub async fn enrol(&self, server: String, label: String) -> Result<Arc<PendingEnrolment>> {
+    pub async fn enroll(&self, server: String, label: String) -> Result<Arc<PendingEnrollment>> {
         let c = self.client.clone();
-        let e = on_runtime(async move { c.enrol(&server, &label).await }).await?;
-        Ok(Arc::new(PendingEnrolment {
+        let e = on_runtime(async move { c.enroll(&server, &label).await }).await?;
+        Ok(Arc::new(PendingEnrollment {
             code: e.code().to_owned(),
-            enrolment: Mutex::new(Some(e)),
+            enrollment: Mutex::new(Some(e)),
         }))
     }
 
@@ -296,13 +296,13 @@ impl Core {
 }
 
 #[derive(uniffi::Object)]
-pub struct PendingEnrolment {
+pub struct PendingEnrollment {
     code: String,
-    enrolment: Mutex<Option<nc_client::Enrolment>>,
+    enrollment: Mutex<Option<nc_client::Enrollment>>,
 }
 
 #[uniffi::export]
-impl PendingEnrolment {
+impl PendingEnrollment {
     /// Show this; the owner runs `nix-code devices approve <code>` on the server.
     pub fn code(&self) -> String {
         self.code.clone()
@@ -311,7 +311,7 @@ impl PendingEnrolment {
     /// Wait for approval (the device is then enrolled), or fail when the code expires.
     pub async fn wait(&self) -> Result<()> {
         let e = self
-            .enrolment
+            .enrollment
             .lock()
             .unwrap()
             .take()

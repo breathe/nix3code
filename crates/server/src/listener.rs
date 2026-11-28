@@ -1,5 +1,5 @@
 //! The WebSocket listener. Every connection is checked at the upgrade and every command after
-//! it, by the one policy in `nc-trust`; a connection without a token may only enrol.
+//! it, by the one policy in `nc-trust`; a connection without a token may only enroll.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -19,7 +19,7 @@ use nc_protocol::wire::{
 };
 use nc_protocol::{Event, Stored};
 use nc_trust::{
-    Authority, ENROL_OPERATIONS, OPERATIONS, Operation, Peer, Proof, Refusal, Verifier, unix_now,
+    Authority, ENROLL_OPERATIONS, OPERATIONS, Operation, Peer, Proof, Refusal, Verifier, unix_now,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -33,7 +33,7 @@ pub struct Server {
     pub engine: Engine,
     pub authority: Authority,
     pub verifier: Verifier,
-    /// The Tailscale login that may enrol devices: the owner of the server's node.
+    /// The Tailscale login that may enroll devices: the owner of the server's node.
     pub owner: String,
     pub identify: Arc<dyn Identify>,
     /// Set when the server stops: every connection closes, so a graceful shutdown finishes.
@@ -91,7 +91,7 @@ pub async fn serve(
 struct Caller {
     peer: Peer,
     key: Vec<u8>,
-    /// `None`: an unenrolled device, which may only enrol.
+    /// `None`: an unenrolled device, which may only enroll.
     token: Option<String>,
 }
 
@@ -143,7 +143,7 @@ async fn upgrade(
                 .authorize(t, &proof, UPGRADE_METHOD, WS_PATH, b"", &peer, &op, now)
                 .map(drop)
         }
-        None => server.may_enrol(&peer).and_then(|()| {
+        None => server.may_enroll(&peer).and_then(|()| {
             server
                 .verifier
                 .check_proof(&proof, UPGRADE_METHOD, WS_PATH, b"", &[], now)
@@ -183,12 +183,12 @@ impl Server {
             .map(drop)
     }
 
-    /// Only the owner, from a user-owned node, may enrol a device.
-    fn may_enrol(&self, peer: &Peer) -> Result<(), Refusal> {
+    /// Only the owner, from a user-owned node, may enroll a device.
+    fn may_enroll(&self, peer: &Peer) -> Result<(), Refusal> {
         match &peer.user {
             Some(u) if *u == self.owner => Ok(()),
             _ => Err(Refusal::Denied(format!(
-                "only {} may enrol devices",
+                "only {} may enroll devices",
                 self.owner
             ))),
         }
@@ -347,10 +347,10 @@ async fn run(
                 .map_err(unauthorized)?;
         }
         None => {
-            if !ENROL_OPERATIONS.contains(&cmd.op.as_str()) {
+            if !ENROLL_OPERATIONS.contains(&cmd.op.as_str()) {
                 return Err(Fail(
                     ErrorCode::Unauthorized,
-                    "enrol this device first".into(),
+                    "enroll this device first".into(),
                 ));
             }
             server
@@ -362,8 +362,8 @@ async fn run(
 
     let e = &server.engine;
     match cmd.op.as_str() {
-        "enrol.start" => enrol_start(server, caller, args(&cmd.body)?),
-        "enrol.poll" => enrol_poll(server, caller, args(&cmd.body)?),
+        "enroll.start" => enroll_start(server, caller, args(&cmd.body)?),
+        "enroll.poll" => enroll_poll(server, caller, args(&cmd.body)?),
         "shell.subscribe" => {
             let _: ops::ShellSubscribe = args(&cmd.body)?;
             let shell = e.shell()?;
@@ -463,12 +463,12 @@ fn store_fail(e: nc_store::Error) -> Fail {
     Fail(ErrorCode::Internal, e.to_string())
 }
 
-fn enrol_start(server: &Server, caller: &Caller, a: ops::EnrolStart) -> Result<Value, Fail> {
+fn enroll_start(server: &Server, caller: &Caller, a: ops::EnrollStart) -> Result<Value, Fail> {
     let user = caller.peer.user.clone().ok_or(Fail(
         ErrorCode::Unauthorized,
-        "tagged nodes can't enrol".into(),
+        "tagged nodes can't enroll".into(),
     ))?;
-    let enrolment = nc_store::Enrolment {
+    let enrollment = nc_store::Enrollment {
         id: uuid::Uuid::new_v4().to_string(),
         code: new_code(),
         device_key: caller.key.clone(),
@@ -480,33 +480,33 @@ fn enrol_start(server: &Server, caller: &Caller, a: ops::EnrolStart) -> Result<V
     };
     server
         .engine
-        .with_store(|s| s.create_enrolment(&enrolment))
+        .with_store(|s| s.create_enrollment(&enrollment))
         .map_err(store_fail)?;
-    tracing::info!(code = %enrolment.code, label = %enrolment.label, "enrolment waiting: run `nix-code devices approve {}`", enrolment.code);
-    ok(ops::EnrolStarted {
-        enrolment_id: enrolment.id,
-        code: enrolment.code,
+    tracing::info!(code = %enrollment.code, label = %enrollment.label, "enrollment waiting: run `nix-code devices approve {}`", enrollment.code);
+    ok(ops::EnrollStarted {
+        enrollment_id: enrollment.id,
+        code: enrollment.code,
     })
 }
 
-fn enrol_poll(server: &Server, caller: &Caller, a: ops::EnrolPoll) -> Result<Value, Fail> {
+fn enroll_poll(server: &Server, caller: &Caller, a: ops::EnrollPoll) -> Result<Value, Fail> {
     let found = server
         .engine
-        .with_store(|s| s.enrolment(&a.enrolment_id))
+        .with_store(|s| s.enrollment(&a.enrollment_id))
         .map_err(store_fail)?;
     // Only the device that started it may see it.
     let e = found
         .filter(|e| e.device_key == caller.key)
-        .ok_or(Fail(ErrorCode::NotFound, "no such enrolment".into()))?;
+        .ok_or(Fail(ErrorCode::NotFound, "no such enrollment".into()))?;
     if let Some(token) = e.token {
-        return ok(ops::EnrolStatus::Approved { token });
+        return ok(ops::EnrollStatus::Approved { token });
     }
     if e.approved_at.is_none() {
-        let expired = now_ms() - e.created_at > nc_store::ENROLMENT_TTL_MS;
+        let expired = now_ms() - e.created_at > nc_store::ENROLLMENT_TTL_MS;
         return ok(if expired {
-            ops::EnrolStatus::Expired
+            ops::EnrollStatus::Expired
         } else {
-            ops::EnrolStatus::Pending
+            ops::EnrollStatus::Pending
         });
     }
     let token = server
@@ -517,8 +517,8 @@ fn enrol_poll(server: &Server, caller: &Caller, a: ops::EnrolPoll) -> Result<Val
         .map_err(|r| Fail(ErrorCode::Internal, r.to_string()))?;
     server
         .engine
-        .with_store(|s| s.complete_enrolment(&e.id, &token, &ids[0], now_ms()))
+        .with_store(|s| s.complete_enrollment(&e.id, &token, &ids[0], now_ms()))
         .map_err(store_fail)?;
     tracing::info!(label = %e.label, user = %e.user, "device enrolled");
-    ok(ops::EnrolStatus::Approved { token })
+    ok(ops::EnrollStatus::Approved { token })
 }

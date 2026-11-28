@@ -17,12 +17,13 @@ use serde::de::DeserializeOwned;
 
 mod trust;
 
-pub use trust::{Device, ENROLMENT_TTL_MS, Enrolment};
+pub use trust::{Device, ENROLLMENT_TTL_MS, Enrollment};
 
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_trust.sql"),
     include_str!("migrations/003_add_dirs.sql"),
+    include_str!("migrations/004_enrollments.sql"),
 ];
 
 #[derive(Debug)]

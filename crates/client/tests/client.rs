@@ -1,4 +1,4 @@
-//! The client core against a real in-process server (with the fake `claude`): enrolment,
+//! The client core against a real in-process server (with the fake `claude`): enrollment,
 //! a thread with an approval, a server restart the client rides out, and revocation.
 
 use std::net::SocketAddr;
@@ -126,10 +126,10 @@ impl World {
 
     async fn enrolled(&self, name: &str) -> Client {
         let c = self.client(name);
-        let e = c.enrol(&self.addr.to_string(), "test").await.unwrap();
+        let e = c.enroll(&self.addr.to_string(), "test").await.unwrap();
         let code = e.code().to_owned();
         self.engine
-            .with_store(|s| s.approve_enrolment(&code, (unix_now() * 1000) as i64))
+            .with_store(|s| s.approve_enrollment(&code, (unix_now() * 1000) as i64))
             .unwrap()
             .unwrap();
         e.wait().await.unwrap();
@@ -148,7 +148,7 @@ async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
 }
 
 #[tokio::test]
-async fn enrol_connect_and_run_a_thread_with_an_approval() {
+async fn enroll_connect_and_run_a_thread_with_an_approval() {
     let fake = Fake::default();
     fake.script(vec![
         Step::Tool {
@@ -295,10 +295,10 @@ async fn a_revoked_device_stops_trying() {
     let key = FileKey::generate();
     let public = key.public_key();
     let c = Client::new(w.dir.join("app"), Arc::new(Key(key)));
-    let e = c.enrol(&w.addr.to_string(), "test").await.unwrap();
+    let e = c.enroll(&w.addr.to_string(), "test").await.unwrap();
     let code = e.code().to_owned();
     w.engine
-        .with_store(|s| s.approve_enrolment(&code, (unix_now() * 1000) as i64))
+        .with_store(|s| s.approve_enrollment(&code, (unix_now() * 1000) as i64))
         .unwrap()
         .unwrap();
     e.wait().await.unwrap();

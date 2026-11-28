@@ -1,11 +1,11 @@
-//! Enrolments and devices.
+//! Enrollments and devices.
 
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Result, Store};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Enrolment {
+pub struct Enrollment {
     pub id: String,
     pub code: String,
     pub device_key: Vec<u8>,
@@ -25,13 +25,13 @@ pub struct Device {
     pub revoked_at: Option<i64>,
 }
 
-/// Enrolments wait this long for approval.
-pub const ENROLMENT_TTL_MS: i64 = 10 * 60 * 1000;
+/// Enrollments wait this long for approval.
+pub const ENROLLMENT_TTL_MS: i64 = 10 * 60 * 1000;
 
-const ENROLMENT_COLS: &str = "id, code, device_key, user, label, created_at, approved_at, token";
+const ENROLLMENT_COLS: &str = "id, code, device_key, user, label, created_at, approved_at, token";
 
-fn enrolment(r: &rusqlite::Row) -> rusqlite::Result<Enrolment> {
-    Ok(Enrolment {
+fn enrollment(r: &rusqlite::Row) -> rusqlite::Result<Enrollment> {
+    Ok(Enrollment {
         id: r.get(0)?,
         code: r.get(1)?,
         device_key: r.get(2)?,
@@ -44,62 +44,62 @@ fn enrolment(r: &rusqlite::Row) -> rusqlite::Result<Enrolment> {
 }
 
 impl Store {
-    pub fn create_enrolment(&self, e: &Enrolment) -> Result<()> {
+    pub fn create_enrollment(&self, e: &Enrollment) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO enrolments (id, code, device_key, user, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO enrollments (id, code, device_key, user, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![e.id, e.code, e.device_key, e.user, e.label, e.created_at],
         )?;
         Ok(())
     }
 
-    pub fn enrolment(&self, id: &str) -> Result<Option<Enrolment>> {
+    pub fn enrollment(&self, id: &str) -> Result<Option<Enrollment>> {
         Ok(self
             .conn
             .query_row(
-                &format!("SELECT {ENROLMENT_COLS} FROM enrolments WHERE id = ?1"),
+                &format!("SELECT {ENROLLMENT_COLS} FROM enrollments WHERE id = ?1"),
                 [id],
-                enrolment,
+                enrollment,
             )
             .optional()?)
     }
 
-    /// Approve the pending, unexpired enrolment with this code. `None` if there is none.
-    pub fn approve_enrolment(&self, code: &str, now: i64) -> Result<Option<Enrolment>> {
+    /// Approve the pending, unexpired enrollment with this code. `None` if there is none.
+    pub fn approve_enrollment(&self, code: &str, now: i64) -> Result<Option<Enrollment>> {
         let found = self
             .conn
             .query_row(
                 &format!(
-                    "SELECT {ENROLMENT_COLS} FROM enrolments
+                    "SELECT {ENROLLMENT_COLS} FROM enrollments
                      WHERE code = ?1 AND approved_at IS NULL AND created_at > ?2
                      ORDER BY created_at DESC LIMIT 1"
                 ),
-                params![code.to_uppercase(), now - ENROLMENT_TTL_MS],
-                enrolment,
+                params![code.to_uppercase(), now - ENROLLMENT_TTL_MS],
+                enrollment,
             )
             .optional()?;
         let Some(mut e) = found else { return Ok(None) };
         self.conn.execute(
-            "UPDATE enrolments SET approved_at = ?2 WHERE id = ?1",
+            "UPDATE enrollments SET approved_at = ?2 WHERE id = ?1",
             params![e.id, now],
         )?;
         e.approved_at = Some(now);
         Ok(Some(e))
     }
 
-    /// Enrolments still waiting for approval, oldest first.
-    pub fn pending_enrolments(&self, now: i64) -> Result<Vec<Enrolment>> {
+    /// Enrollments still waiting for approval, oldest first.
+    pub fn pending_enrollments(&self, now: i64) -> Result<Vec<Enrollment>> {
         Ok(self
             .conn
             .prepare(&format!(
-                "SELECT {ENROLMENT_COLS} FROM enrolments
+                "SELECT {ENROLLMENT_COLS} FROM enrollments
                  WHERE approved_at IS NULL AND created_at > ?1 ORDER BY created_at"
             ))?
-            .query_map([now - ENROLMENT_TTL_MS], enrolment)?
+            .query_map([now - ENROLLMENT_TTL_MS], enrollment)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Record the token issued for an approved enrolment, and the device it enrols.
-    pub fn complete_enrolment(
+    /// Record the token issued for an approved enrollment, and the device it enrolls.
+    pub fn complete_enrollment(
         &self,
         id: &str,
         token: &str,
@@ -108,12 +108,12 @@ impl Store {
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "UPDATE enrolments SET token = ?2 WHERE id = ?1",
+            "UPDATE enrollments SET token = ?2 WHERE id = ?1",
             params![id, token],
         )?;
         tx.execute(
             "INSERT INTO devices (key, user, label, revocation_id, enrolled_at)
-             SELECT device_key, user, label, ?2, ?3 FROM enrolments WHERE id = ?1
+             SELECT device_key, user, label, ?2, ?3 FROM enrollments WHERE id = ?1
              ON CONFLICT (key) DO UPDATE SET revocation_id = excluded.revocation_id,
                enrolled_at = excluded.enrolled_at, revoked_at = NULL, label = excluded.label",
             params![id, revocation_id, now],

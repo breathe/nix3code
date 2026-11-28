@@ -1,6 +1,6 @@
 [package]
 name = "nc-client"
-description = "nix-code's client core: connection, enrolment, state and views, shared by every app"
+description = "nix-code's client core: connection, enrollment, state and views, shared by every app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

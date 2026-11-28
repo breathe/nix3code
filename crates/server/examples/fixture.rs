@@ -2,7 +2,7 @@
 //!
 //!   fixture <home> <port>
 //!
-//! Serves on 127.0.0.1:<port> with the scriptable fake `claude`, approves every enrolment by
+//! Serves on 127.0.0.1:<port> with the scriptable fake `claude`, approves every enrollment by
 //! itself, and fills the log with threads in each state: finished, failed, interrupted,
 //! running, and waiting on an approval. Prints `ready` once the threads exist.
 
@@ -214,11 +214,11 @@ async fn populate(w: &World, src: &Path) {
             &nix_code,
             &work,
             "haiku",
-            "Fix the flaky enrolment test",
+            "Fix the flaky enrollment test",
             vec![
                 Step::Text("I'll look at the test first.".into()),
                 tool("Read", json!({"file_path": "crates/server/tests/wire.rs"})),
-                tool("Grep", json!({"pattern": "enrol_poll", "path": "crates"})),
+                tool("Grep", json!({"pattern": "enroll_poll", "path": "crates"})),
                 Step::Text("The poll races the approval. Waiting on the approval event fixes it.".into()),
                 tool("Edit", json!({"file_path": "crates/server/tests/wire.rs", "old_string": "sleep(50)", "new_string": "approved.notified().await"})),
                 tool("Bash", json!({"command": "cargo nextest run -p nc-server wire", "description": "Run the wire tests"})),
@@ -331,8 +331,8 @@ async fn main() {
         loop {
             let now = (unix_now() * 1000) as i64;
             approver.with_store(|s| {
-                for e in s.pending_enrolments(now).unwrap() {
-                    s.approve_enrolment(&e.code, now).unwrap();
+                for e in s.pending_enrollments(now).unwrap() {
+                    s.approve_enrollment(&e.code, now).unwrap();
                 }
             });
             tokio::time::sleep(Duration::from_millis(100)).await;

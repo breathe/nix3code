@@ -1,7 +1,7 @@
-use nc_store::{ENROLMENT_TTL_MS, Enrolment, Store};
+use nc_store::{ENROLLMENT_TTL_MS, Enrollment, Store};
 
-fn pending(id: &str, code: &str, key: &[u8], at: i64) -> Enrolment {
-    Enrolment {
+fn pending(id: &str, code: &str, key: &[u8], at: i64) -> Enrollment {
+    Enrollment {
         id: id.into(),
         code: code.into(),
         device_key: key.to_vec(),
@@ -14,26 +14,27 @@ fn pending(id: &str, code: &str, key: &[u8], at: i64) -> Enrolment {
 }
 
 #[test]
-fn enrol_approve_complete_revoke() {
+fn enroll_approve_complete_revoke() {
     let s = Store::open_in_memory().unwrap();
-    s.create_enrolment(&pending("e1", "ABC234", b"key-1", 1000))
+    s.create_enrollment(&pending("e1", "ABC234", b"key-1", 1000))
         .unwrap();
 
-    assert_eq!(s.approve_enrolment("nope", 2000).unwrap(), None);
+    assert_eq!(s.approve_enrollment("nope", 2000).unwrap(), None);
     let e = s
-        .approve_enrolment("abc234", 2000)
+        .approve_enrollment("abc234", 2000)
         .unwrap()
         .expect("codes are case-insensitive");
     assert_eq!(e.approved_at, Some(2000));
     assert_eq!(
-        s.approve_enrolment("ABC234", 2001).unwrap(),
+        s.approve_enrollment("ABC234", 2001).unwrap(),
         None,
         "approved once"
     );
 
-    s.complete_enrolment("e1", "token", b"rev-1", 3000).unwrap();
+    s.complete_enrollment("e1", "token", b"rev-1", 3000)
+        .unwrap();
     assert_eq!(
-        s.enrolment("e1").unwrap().unwrap().token.as_deref(),
+        s.enrollment("e1").unwrap().unwrap().token.as_deref(),
         Some("token")
     );
     let d = s.devices().unwrap();
@@ -51,10 +52,10 @@ fn enrol_approve_complete_revoke() {
     assert!(!s.revoke_device(b"key-1", 4001).unwrap(), "revoked once");
 
     // Enrolling the same key again un-revokes it under its new token.
-    s.create_enrolment(&pending("e2", "XYZ789", b"key-1", 5000))
+    s.create_enrollment(&pending("e2", "XYZ789", b"key-1", 5000))
         .unwrap();
-    s.approve_enrolment("XYZ789", 5001).unwrap().unwrap();
-    s.complete_enrolment("e2", "token-2", b"rev-2", 5002)
+    s.approve_enrollment("XYZ789", 5001).unwrap().unwrap();
+    s.complete_enrollment("e2", "token-2", b"rev-2", 5002)
         .unwrap();
     assert_eq!(s.devices().unwrap().len(), 1);
     assert!(!s.is_revoked(&[b"rev-2".to_vec()]).unwrap());
@@ -65,12 +66,13 @@ fn enrol_approve_complete_revoke() {
 }
 
 #[test]
-fn expired_enrolments_cannot_be_approved() {
+fn expired_enrollments_cannot_be_approved() {
     let s = Store::open_in_memory().unwrap();
-    s.create_enrolment(&pending("e1", "ABC234", b"k", 0))
+    s.create_enrollment(&pending("e1", "ABC234", b"k", 0))
         .unwrap();
     assert_eq!(
-        s.approve_enrolment("ABC234", ENROLMENT_TTL_MS + 1).unwrap(),
+        s.approve_enrollment("ABC234", ENROLLMENT_TTL_MS + 1)
+            .unwrap(),
         None
     );
 }

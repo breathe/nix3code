@@ -15,7 +15,7 @@ pub const UPGRADE_METHOD: &str = "GET";
 /// What each command is signed as; the path is the op.
 pub const COMMAND_METHOD: &str = "CMD";
 
-/// Upgrade headers. Without a token, the connection may only enrol.
+/// Upgrade headers. Without a token, the connection may only enroll.
 pub mod header {
     /// The device token, base64url.
     pub const TOKEN: &str = "x-nc-token";
@@ -206,16 +206,16 @@ pub mod ops {
         pub allow: bool,
     }
 
-    /// → [`EnrolStarted`]. Only on a connection without a token.
+    /// → [`EnrollStarted`]. Only on a connection without a token.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    pub struct EnrolStart {
+    pub struct EnrollStart {
         pub label: String,
     }
 
-    /// → [`EnrolStatus`]
+    /// → [`EnrollStatus`]
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    pub struct EnrolPoll {
-        pub enrolment_id: String,
+    pub struct EnrollPoll {
+        pub enrollment_id: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,15 +224,15 @@ pub mod ops {
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    pub struct EnrolStarted {
-        pub enrolment_id: String,
+    pub struct EnrollStarted {
+        pub enrollment_id: String,
         /// Show this; the owner types it into `nix-code devices approve` on the server.
         pub code: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case")]
-    pub enum EnrolStatus {
+    pub enum EnrollStatus {
         Pending,
         Approved { token: String },
         Expired,

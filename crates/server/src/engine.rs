@@ -212,7 +212,7 @@ impl Engine {
         }
     }
 
-    /// Direct access to the store, for the server's own tables (enrolments, devices).
+    /// Direct access to the store, for the server's own tables (enrollments, devices).
     pub fn with_store<T>(&self, f: impl FnOnce(&Store) -> T) -> T {
         f(&self.inner.store.lock().unwrap())
     }
@@ -280,9 +280,11 @@ impl Engine {
     pub fn list_dir(&self, path: Option<&Path>) -> Result<ops::DirListing> {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
         // `~` is how the apps show the home directory, so accept it back.
-        let expanded = path
-            .and_then(|p| p.strip_prefix("~").ok())
-            .map(|rest| home.join(rest));
+        let expanded = path.and_then(|p| p.strip_prefix("~").ok()).map(|rest| {
+            home.components()
+                .chain(rest.components())
+                .collect::<PathBuf>()
+        });
         let path = expanded.as_deref().or(path).unwrap_or(&home);
         if !path.is_absolute() {
             return Err(Error::NotFound(format!(

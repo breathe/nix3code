@@ -49,9 +49,9 @@ final class AppModel {
             if core.enrolled() {
                 phase = .ready
                 start()
-            } else if let server = env["NIX_CODE_AUTO_ENROL"] {
-                // Test runs enrol with a fixture server that approves by itself.
-                enrol(server: server, label: "test")
+            } else if let server = env["NIX_CODE_AUTO_ENROLL"] {
+                // Test runs enroll with a fixture server that approves by itself.
+                enroll(server: server, label: "test")
             }
         } catch {
             core = nil
@@ -110,11 +110,11 @@ final class AppModel {
         }
     }
 
-    func enrol(server: String, label: String) {
+    func enroll(server: String, label: String) {
         guard let core else { return }
         Task {
             do {
-                let pending = try await core.enrol(server: server, label: label)
+                let pending = try await core.enroll(server: server, label: label)
                 phase = .enrolling(code: pending.code())
                 try await pending.wait()
                 phase = .ready

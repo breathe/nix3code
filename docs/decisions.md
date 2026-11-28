@@ -115,11 +115,11 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   Streamed text reaches the log in 100 ms batches, so a crash loses at most the last batch;
   the CLI doesn't keep a cut-short reply either, so the continuation redoes that part. Keeping `claude` alive across server restarts (a per-session holder
   process) is deferred.
-- Enrolment: a device whose Tailscale login matches the server node's owner shows a short code;
+- Enrollment: a device whose Tailscale login matches the server node's owner shows a short code;
   it is enrolled once `nix-code devices approve <code>` runs on the server host (a local write
-  to the store, not a network auth path). Tagged nodes can't enrol as users. Enrolment runs on
+  to the store, not a network auth path). Tagged nodes can't enroll as users. Enrollment runs on
   the same WebSocket: without a token, the upgrade checks only the device's proof and that the
-  peer is the owner, and the connection may send only `enrol.start` and `enrol.poll`.
+  peer is the owner, and the connection may send only `enroll.start` and `enroll.poll`.
 - The owner is the login of the server node's own Tailscale user (LocalAPI `status`), and the
   server binds only that node's tailnet IPv4 (port 7341). Request signatures made before the
   server started are refused, since the replay memory doesn't survive a restart.

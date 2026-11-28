@@ -37,7 +37,7 @@ grep -q ready "$work/server.log" || { cat "$work/server.log" >&2; exit 1; }
 # shot <name> <screen> <width> <height> [dark]
 shot() {
   local name=$1 screen=$2 width=$3 height=$4 dark=${5:-}
-  NIX_CODE_APP_DATA="$work/app" NIX_CODE_AUTO_ENROL="127.0.0.1:$port" NIX_CODE_OPEN="$screen" \
+  NIX_CODE_APP_DATA="$work/app" NIX_CODE_AUTO_ENROLL="127.0.0.1:$port" NIX_CODE_OPEN="$screen" \
     NIX_CODE_SNAPSHOT="$PWD/$out/$name.png" NIX_CODE_WINDOW="${width}x${height}" \
     "$app" ${dark:+-AppleInterfaceStyle Dark} -ApplePersistenceIgnoreState YES >"$work/app.log" 2>&1 &
   app_pid=$!

@@ -1,4 +1,4 @@
-//! `nix-code`: the server, and the local half of device enrolment.
+//! `nix-code`: the server, and the local half of device enrollment.
 //!
 //!   nix-code serve [--port N] [--owner LOGIN]
 //!                                      serve on this node's tailnet address; a tagged node
@@ -158,7 +158,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Who may enrol devices. A user-owned node belongs to its Tailscale user. A tagged node (a
+/// Who may enroll devices. A user-owned node belongs to its Tailscale user. A tagged node (a
 /// server joined by tag, with no user of its own) is told once with `--owner` and remembers it
 /// in `<home>/owner`; a later `--owner` that differs is refused rather than silently handing
 /// the server to someone else.
@@ -300,7 +300,7 @@ fn devices_list() -> Result<(), Error> {
 }
 
 fn devices_approve(code: &str) -> Result<(), Error> {
-    match store()?.approve_enrolment(code, now_ms())? {
+    match store()?.approve_enrollment(code, now_ms())? {
         Some(e) => {
             println!(
                 "approved {:?} for {} (key {}…)",
@@ -312,7 +312,7 @@ fn devices_approve(code: &str) -> Result<(), Error> {
             Ok(())
         }
         None => Err(format!(
-            "no pending enrolment with code {code} (codes expire after 10 minutes)"
+            "no pending enrollment with code {code} (codes expire after 10 minutes)"
         )
         .into()),
     }

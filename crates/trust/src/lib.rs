@@ -2,7 +2,7 @@
 //! only narrow what the one before allowed:
 //!
 //! 1. **identity**: `user(..)` in the token's authority block, issued by the server after the
-//!    device's Tailscale login matched the server's owner at enrolment;
+//!    device's Tailscale login matched the server's owner at enrollment;
 //! 2. **peer**: `peer_*` facts the verifier gets from Tailscale for the connection, never from
 //!    the token;
 //! 3. **possession**: every request is signed by the P-256 device key the token names;
@@ -44,8 +44,8 @@ pub const OPERATIONS: &[&str] = &[
     "request.respond",
 ];
 
-/// What a device without a token may do: enrol, nothing else.
-pub const ENROL_OPERATIONS: &[&str] = &["enrol.start", "enrol.poll"];
+/// What a device without a token may do: enroll, nothing else.
+pub const ENROLL_OPERATIONS: &[&str] = &["enroll.start", "enroll.poll"];
 
 /// The one authorizer policy.
 pub const POLICY: &str = r#"
@@ -366,7 +366,7 @@ impl Verifier {
     }
 
     /// Possession only: the proof is fresh, unseen, and signed by `proof.key` over this request
-    /// under `binding`. Used alone for enrolment, where there is no token yet.
+    /// under `binding`. Used alone for enrollment, where there is no token yet.
     pub fn check_proof(
         &self,
         proof: &Proof,

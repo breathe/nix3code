@@ -1,4 +1,4 @@
-//! nix-code's client core, shared by every app: it enrols the device, keeps one signed
+//! nix-code's client core, shared by every app: it enrolls the device, keeps one signed
 //! WebSocket to the server (reconnecting as needed), holds the shell and open threads, folds
 //! events and streamed text into them, and tells the app when a view changed. Apps render
 //! what [`Client::shell`] and [`Client::thread`] return and call the command methods.
@@ -48,7 +48,7 @@ impl std::fmt::Display for Error {
             Error::Connect(e) => write!(f, "can't reach the server: {e}"),
             Error::Refused(e) => write!(f, "the server refused this device: {e}"),
             Error::Server { code, message } => write!(f, "{code:?}: {message}"),
-            Error::Expired => f.write_str("the enrolment expired; start again"),
+            Error::Expired => f.write_str("the enrollment expired; start again"),
             Error::Io(e) => write!(f, "{e}"),
         }
     }
@@ -163,15 +163,15 @@ impl Client {
 
     /// Start enrolling with the server at `server` (`host:port`). Show the returned code; the
     /// owner approves it on the server with `nix-code devices approve <code>`. Then call
-    /// [`Enrolment::wait`].
-    pub async fn enrol(&self, server: &str, label: &str) -> Result<Enrolment> {
+    /// [`Enrollment::wait`].
+    pub async fn enroll(&self, server: &str, label: &str) -> Result<Enrollment> {
         let handle = conn::connect(server, self.inner.key.clone(), None, None).await?;
-        let started: ops::EnrolStarted = decode(
+        let started: ops::EnrollStarted = decode(
             handle
-                .call("enrol.start", json!({ "label": label }))
+                .call("enroll.start", json!({ "label": label }))
                 .await?,
         )?;
-        Ok(Enrolment {
+        Ok(Enrollment {
             client: self.clone(),
             server: server.to_owned(),
             handle,
@@ -338,15 +338,15 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|e| Error::Io(format!("unexpected reply: {e}")))
 }
 
-/// An enrolment waiting for the owner's approval.
-pub struct Enrolment {
+/// An enrollment waiting for the owner's approval.
+pub struct Enrollment {
     client: Client,
     server: String,
     handle: conn::Handle,
-    started: ops::EnrolStarted,
+    started: ops::EnrollStarted,
 }
 
-impl Enrolment {
+impl Enrollment {
     pub fn code(&self) -> &str {
         &self.started.code
     }
@@ -354,18 +354,18 @@ impl Enrolment {
     /// Poll until approved, then remember the server and token. Fails if the code expires.
     pub async fn wait(self) -> Result<()> {
         loop {
-            let status: ops::EnrolStatus = decode(
+            let status: ops::EnrollStatus = decode(
                 self.handle
                     .call(
-                        "enrol.poll",
-                        json!({ "enrolment_id": self.started.enrolment_id }),
+                        "enroll.poll",
+                        json!({ "enrollment_id": self.started.enrollment_id }),
                     )
                     .await?,
             )?;
             match status {
-                ops::EnrolStatus::Pending => tokio::time::sleep(Duration::from_secs(1)).await,
-                ops::EnrolStatus::Expired => return Err(Error::Expired),
-                ops::EnrolStatus::Approved { token } => {
+                ops::EnrollStatus::Pending => tokio::time::sleep(Duration::from_secs(1)).await,
+                ops::EnrollStatus::Expired => return Err(Error::Expired),
+                ops::EnrollStatus::Approved { token } => {
                     let inner = &self.client.inner;
                     *inner.saved.lock().unwrap() = Saved {
                         server: Some(self.server.clone()),

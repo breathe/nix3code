@@ -6,7 +6,7 @@ struct RootView: View {
     var body: some View {
         Group {
             switch model.phase {
-            case .setup, .enrolling: EnrolView()
+            case .setup, .enrolling: EnrollView()
             case .ready: MainView()
             }
         }

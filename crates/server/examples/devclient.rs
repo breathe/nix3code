@@ -1,6 +1,6 @@
 //! A throwaway client for trying a real server over the tailnet before the app exists.
 //!
-//!   devclient <host:port> <key-file> enrol <label>   enrol; prints the code, waits for approval
+//!   devclient <host:port> <key-file> enroll <label>   enroll; prints the code, waits for approval
 //!   devclient <host:port> <key-file> shell           connect with the saved token; print the shell
 //!
 //! The device key and token are kept in `<key-file>` and `<key-file>.token`.
@@ -35,16 +35,16 @@ async fn main() {
     };
     let token_path = key_path.with_extension("token");
     match a[2].as_str() {
-        "enrol" => {
+        "enroll" => {
             let mut ws = connect(addr, &key, None).await;
             let mut n = 0;
-            let started: ops::EnrolStarted = serde_json::from_value(
+            let started: ops::EnrollStarted = serde_json::from_value(
                 call(
                     &mut ws,
                     &key,
                     None,
                     &mut n,
-                    "enrol.start",
+                    "enroll.start",
                     json!({"label": a[3]}),
                 )
                 .await,
@@ -55,24 +55,24 @@ async fn main() {
                 started.code, started.code
             );
             loop {
-                let poll = json!({"enrolment_id": started.enrolment_id});
+                let poll = json!({"enrollment_id": started.enrollment_id});
                 match serde_json::from_value(
-                    call(&mut ws, &key, None, &mut n, "enrol.poll", poll).await,
+                    call(&mut ws, &key, None, &mut n, "enroll.poll", poll).await,
                 )
                 .unwrap()
                 {
-                    ops::EnrolStatus::Approved { token } => {
+                    ops::EnrollStatus::Approved { token } => {
                         std::fs::write(&token_path, &token).unwrap();
                         println!("enrolled; token saved");
                         return;
                     }
-                    ops::EnrolStatus::Expired => panic!("enrolment expired"),
-                    ops::EnrolStatus::Pending => tokio::time::sleep(Duration::from_secs(1)).await,
+                    ops::EnrollStatus::Expired => panic!("enrollment expired"),
+                    ops::EnrollStatus::Pending => tokio::time::sleep(Duration::from_secs(1)).await,
                 }
             }
         }
         "shell" => {
-            let token = std::fs::read_to_string(&token_path).expect("enrol first");
+            let token = std::fs::read_to_string(&token_path).expect("enroll first");
             let mut ws = connect(addr, &key, Some(&token)).await;
             let mut n = 0;
             let shell = call(
