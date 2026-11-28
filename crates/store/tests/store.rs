@@ -38,6 +38,7 @@ fn turn(turn_id: &str) -> Vec<Event> {
             thread_id: T.into(),
             turn_id: turn_id.into(),
             continues: None,
+            origin: None,
         },
         Event::ItemStarted {
             thread_id: T.into(),
@@ -282,6 +283,7 @@ fn invariants() {
             thread_id: T.into(),
             turn_id: "u2".into(),
             continues: None,
+            origin: None,
         }],
     ));
     // No text after an item is finished.
@@ -300,6 +302,7 @@ fn invariants() {
             thread_id: "ghost".into(),
             turn_id: "u9".into(),
             continues: None,
+            origin: None,
         }],
     ));
     // Requests resolve once.

@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/002_trust.sql"),
     include_str!("migrations/003_add_dirs.sql"),
     include_str!("migrations/004_enrollments.sql"),
+    include_str!("migrations/005_turn_origin.sql"),
 ];
 
 #[derive(Debug)]
@@ -211,13 +212,14 @@ impl Store {
         };
         let turns = self
             .conn
-            .prepare("SELECT id, ordinal, status, continues, cause, error, cost_usd, started_at, ended_at FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
+            .prepare("SELECT id, ordinal, status, continues, cause, error, cost_usd, started_at, ended_at, origin FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
             .query_map([id], |r| {
                 Ok(Turn {
                     id: r.get(0)?,
                     ordinal: r.get(1)?,
                     status: dec_col(r, 2)?,
                     continues: r.get(3)?,
+                    origin: r.get(9)?,
                     cause: r.get(4)?,
                     error: r.get(5)?,
                     cost_usd: r.get(6)?,
@@ -355,6 +357,7 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             thread_id,
             turn_id,
             continues,
+            origin,
         } => {
             let active: Option<String> = tx.query_row(
                 "SELECT active_turn_id FROM threads WHERE id = ?1",
@@ -367,9 +370,9 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
                 ));
             }
             tx.execute(
-                "INSERT INTO turns (id, thread_id, ordinal, status, continues, started_at)
-                 VALUES (?1, ?2, (SELECT COUNT(*) + 1 FROM turns WHERE thread_id = ?2), 'running', ?3, ?4)",
-                params![turn_id, thread_id, continues, at],
+                "INSERT INTO turns (id, thread_id, ordinal, status, continues, started_at, origin)
+                 VALUES (?1, ?2, (SELECT COUNT(*) + 1 FROM turns WHERE thread_id = ?2), 'running', ?3, ?4, ?5)",
+                params![turn_id, thread_id, continues, at, origin],
             )?;
             tx.execute(
                 "UPDATE threads SET status = 'running', active_turn_id = ?2 WHERE id = ?1",

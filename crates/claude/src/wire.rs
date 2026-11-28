@@ -38,6 +38,8 @@ pub struct System {
     pub cwd: Option<String>,
     pub claude_code_version: Option<String>,
     pub capabilities: Vec<String>,
+    /// `task_notification`: what happened to a background task, in the CLI's words.
+    pub summary: Option<String>,
 }
 
 /// A raw Messages API stream event, wrapped.

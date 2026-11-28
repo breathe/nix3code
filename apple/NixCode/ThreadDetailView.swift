@@ -62,8 +62,8 @@ struct TurnSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if turn.isContinuation {
-                Label("Continued after the server restarted", systemImage: "arrow.clockwise")
+            if let heading = turn.heading {
+                Label(heading, systemImage: "arrow.clockwise")
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(items, id: \.id) { item in

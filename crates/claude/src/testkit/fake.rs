@@ -29,6 +29,9 @@ pub enum Step {
     Deaf(String),
     /// A thinking block (Claude sometimes sends empty ones).
     Think(String),
+    /// After this turn has ended, a background command finishes and the CLI starts a turn by
+    /// itself that says this text.
+    Later { summary: String, text: String },
 }
 
 pub type Script = Vec<Step>;
@@ -165,9 +168,11 @@ impl Proc {
         let sid = session_id.to_owned();
         let _ = self.write(json!({"type":"system","subtype":"init","session_id":sid,"model":"claude-haiku-5-5","claude_code_version":crate::PINNED_VERSION,"capabilities":[]})).await;
         let mut denials = vec![];
+        let mut later = vec![];
         for step in script {
             let msg = self.id("msg");
             match step {
+                Step::Later { summary, text } => later.push((summary, text)),
                 Step::Exit => return false,
                 Step::Deaf(text) => {
                     self.text_block(&sid, &msg, &text, true).await;
@@ -243,6 +248,14 @@ impl Proc {
             }
         }
         let _ = self.write(json!({"type":"result","subtype":"success","is_error":false,"result":"done","session_id":sid,"total_cost_usd":0.0001,"permission_denials":denials})).await;
+        for (summary, text) in later {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = self.write(json!({"type":"system","subtype":"task_notification","status":"completed","summary":summary,"session_id":sid})).await;
+            let _ = self.write(json!({"type":"system","subtype":"init","session_id":sid,"model":"claude-haiku-5-5","claude_code_version":crate::PINNED_VERSION,"capabilities":[]})).await;
+            let msg = self.id("msg");
+            self.text_block(&sid, &msg, &text, false).await;
+            let _ = self.write(json!({"type":"result","subtype":"success","is_error":false,"result":"done","session_id":sid,"total_cost_usd":0.0001,"permission_denials":[]})).await;
+        }
         true
     }
 

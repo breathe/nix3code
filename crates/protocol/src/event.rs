@@ -34,6 +34,10 @@ pub enum Event {
         turn_id: String,
         /// Set when the server started this turn to continue one a restart cut short.
         continues: Option<String>,
+        /// Set when the agent started this turn itself, with what prompted it (for example a
+        /// background command finishing).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
     ItemStarted {
         thread_id: String,
@@ -170,6 +174,7 @@ mod tests {
             thread_id: "t".into(),
             turn_id: "u".into(),
             continues: None,
+            origin: None,
         };
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["type"], e.kind());

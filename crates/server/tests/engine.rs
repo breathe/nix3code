@@ -490,6 +490,44 @@ async fn a_graceful_shutdown_mid_turn_is_continued_and_not_counted_as_a_crash() 
     );
 }
 
+/// A command the model left running finishes after the turn ended: the CLI starts a turn by
+/// itself, and what it says is kept in a turn of its own.
+#[tokio::test]
+async fn output_after_a_background_command_finishes_gets_its_own_turn() {
+    let w = World::new("background");
+    let fake = Fake::default();
+    fake.script(vec![
+        Step::Text("started".into()),
+        Step::Later {
+            summary: "Background command \"build\" completed (exit code 0)".into(),
+            text: "The build passed".into(),
+        },
+    ]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let mut rx = e.subscribe();
+    e.send(&t, "build in the background").await.unwrap();
+    until(&mut rx, "first turn end", turn_ended).await;
+    until(&mut rx, "second turn end", turn_ended).await;
+
+    let d = e.thread(&t).unwrap().unwrap();
+    assert_eq!(d.thread.status, ThreadStatus::Idle);
+    assert_eq!(d.turns.len(), 2);
+    assert_eq!(d.turns[0].origin, None);
+    assert_eq!(
+        d.turns[1].origin.as_deref(),
+        Some("Background command \"build\" completed (exit code 0)")
+    );
+    assert_eq!(d.turns[1].status, TurnStatus::Completed);
+    let second: Vec<_> = d
+        .items
+        .iter()
+        .filter(|i| i.turn_id == d.turns[1].id)
+        .map(|i| (i.kind, i.text.as_str()))
+        .collect();
+    assert_eq!(second, [(ItemKind::AssistantText, "The build passed")]);
+}
+
 #[tokio::test]
 async fn starting_a_thread_from_a_directory_and_a_message() {
     let w = World::new("start");

@@ -531,6 +531,7 @@ impl Engine {
                 thread_id: thread_id.to_owned(),
                 turn_id: turn_id.clone(),
                 continues,
+                origin: None,
             },
             Event::ItemStarted {
                 thread_id: thread_id.to_owned(),
@@ -739,6 +740,8 @@ struct TurnState {
     pending: Vec<(String, String)>,
     /// Thinking items not yet in the log: they appear once they have text, never empty.
     unstarted: HashSet<String>,
+    /// A background task finished while no turn was running; the agent is about to start one.
+    notice: Option<String>,
 }
 
 /// Turn one session's adapter events into store events until the process exits.
@@ -816,8 +819,22 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
     if st.turn_id.is_none() && !matches!(ev, A::Exited { .. }) {
         st.turn_id = inner.active_turn(thread_id);
     }
+    if st.turn_id.is_none()
+        && matches!(
+            ev,
+            A::BlockStarted { .. } | A::BlockDone { .. } | A::PermissionRequest(_)
+        )
+    {
+        own_turn(inner, thread_id, st);
+    }
     match ev {
         A::Init { .. } => {}
+        A::TaskNotification { summary } => {
+            // During a turn the model hears of it there; otherwise the agent starts a turn.
+            if st.turn_id.is_none() {
+                st.notice = Some(summary);
+            }
+        }
         A::BlockStarted { key, block, .. } => {
             flush(inner, thread_id, st);
             start_item(inner, thread_id, st, key, &block);
@@ -981,6 +998,27 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
     }
 }
 
+/// The agent is working with no turn of ours running: it started one by itself (a background
+/// command finished). Give that work a turn, so it is shown and the thread counts as running.
+fn own_turn(inner: &Inner, thread_id: &str, st: &mut TurnState) {
+    let turn_id = new_id();
+    let origin = st
+        .notice
+        .take()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Claude continued on its own".to_owned());
+    match inner.append(vec![Event::TurnStarted {
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.clone(),
+        continues: None,
+        origin: Some(origin),
+    }]) {
+        Ok(_) => st.turn_id = Some(turn_id),
+        // A turn of the user's started at the same moment; the work lands there.
+        Err(_) => st.turn_id = inner.active_turn(thread_id),
+    }
+}
+
 fn start_item(inner: &Inner, thread_id: &str, st: &mut TurnState, key: BlockKey, block: &Block) {
     let Some(turn_id) = st.turn_id.clone() else {
         return;
@@ -1084,6 +1122,7 @@ mod tests {
                 ordinal: i as u32 + 1,
                 status: TurnStatus::Interrupted,
                 continues: continues.map(str::to_owned),
+                origin: None,
                 cause: Some("server_restart".into()),
                 error: None,
                 cost_usd: None,

@@ -86,6 +86,9 @@ pub struct Turn {
     pub status: TurnStatus,
     /// The turn this one continues after a restart.
     pub continues: Option<String>,
+    /// What prompted the agent to start this turn itself; `None` for a turn the user started.
+    #[serde(default)]
+    pub origin: Option<String>,
     pub cause: Option<String>,
     pub error: Option<String>,
     pub cost_usd: Option<f64>,

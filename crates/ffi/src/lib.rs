@@ -647,8 +647,9 @@ pub struct TurnView {
     pub id: String,
     pub ordinal: u32,
     pub state: TurnState,
-    /// Started by the server to continue a turn a restart cut short.
-    pub is_continuation: bool,
+    /// Why the turn began, when the user didn't start it: the server continuing after a
+    /// restart, or the agent reacting to a background command.
+    pub heading: Option<String>,
     /// What ended it, in words, when it didn't simply complete.
     pub note: Option<String>,
     /// Unix ms.
@@ -863,7 +864,11 @@ fn thread_view(
                     TurnStatus::Interrupted => TurnState::Interrupted,
                     TurnStatus::Failed => TurnState::Failed,
                 },
-                is_continuation: t.continues.is_some(),
+                heading: t.origin.clone().or_else(|| {
+                    t.continues
+                        .is_some()
+                        .then(|| "Continued after the server restarted".to_owned())
+                }),
                 note: turn_note(t),
                 started_at: t.started_at,
                 ended_at: t.ended_at,

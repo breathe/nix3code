@@ -223,6 +223,32 @@ async fn populate(w: &World, src: &Path) {
         w.idle(&id).await;
     }
 
+    // A command left running that finishes after the turn: the agent starts a turn itself.
+    let t = w
+        .finished(
+            &nix_code,
+            &work,
+            "sonnet",
+            "Run the test suite in the background",
+            vec![
+                Step::Text("Started `cargo test --workspace` in the background.".into()),
+                Step::Later {
+                    summary:
+                        "Background command \"Run the workspace tests\" completed (exit code 0)"
+                            .into(),
+                    text: "All 72 tests passed.".into(),
+                },
+            ],
+        )
+        .await;
+    for _ in 0..500 {
+        let d = w.engine.thread(&t).unwrap().unwrap();
+        if d.turns.len() == 2 && d.thread.status == ThreadStatus::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     // A long, rich reply.
     let t = w
         .finished(

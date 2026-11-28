@@ -111,6 +111,11 @@ pub enum Event {
     PermissionWithdrawn {
         id: String,
     },
+    /// A background task (a command the model left running) finished. When no turn is running
+    /// the CLI then starts one by itself to tell the model.
+    TaskNotification {
+        summary: String,
+    },
     TurnEnded(TurnEnd),
     /// The process is gone (stdout closed). Always the last event.
     Exited {

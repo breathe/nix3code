@@ -115,12 +115,16 @@ impl ThreadDetail {
         thread_summary(&mut self.thread, s);
         match &s.event {
             Event::TurnStarted {
-                turn_id, continues, ..
+                turn_id,
+                continues,
+                origin,
+                ..
             } => self.turns.push(Turn {
                 id: turn_id.clone(),
                 ordinal: self.turns.len() as u32 + 1,
                 status: TurnStatus::Running,
                 continues: continues.clone(),
+                origin: origin.clone(),
                 cause: None,
                 error: None,
                 cost_usd: None,

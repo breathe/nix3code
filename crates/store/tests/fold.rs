@@ -46,6 +46,7 @@ fn batches() -> Vec<Vec<Event>> {
                 thread_id: thread(T),
                 turn_id: "u1".into(),
                 continues: None,
+                origin: None,
             },
             Event::ItemStarted {
                 thread_id: thread(T),
@@ -160,6 +161,7 @@ fn batches() -> Vec<Vec<Event>> {
             thread_id: thread(T),
             turn_id: "u2".into(),
             continues: Some("u1".into()),
+            origin: None,
         }],
     ]
 }

@@ -350,6 +350,11 @@ async fn read_loop(
                     capabilities: s.capabilities,
                 });
             }
+            Incoming::System(s) if s.subtype == "task_notification" => {
+                emit(Event::TaskNotification {
+                    summary: s.summary.unwrap_or_default(),
+                });
+            }
             Incoming::System(_) | Incoming::Other => {}
             Incoming::StreamEvent(se) => asm.stream_event(&se).into_iter().for_each(emit),
             Incoming::Assistant(a) => asm.assistant(&a).into_iter().for_each(emit),
