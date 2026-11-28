@@ -18,6 +18,13 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - Event streams cross the FFI as pull objects with `async next()`. Foreign (Swift-implemented)
   traits are only for platform services Rust calls, such as the Secure Enclave signer.
 - The core owns its own tokio runtime.
+- One `Core` object, a `DeviceSigner` trait (Swift, over the Secure Enclave key), and a
+  `Changes` pull stream. The app re-reads a view (shell, thread, connection) when told it
+  changed; changes are coalesced to at most one per view per 33 ms. Views carry presentation
+  decided in Rust (tool summaries, result text, turn notes), so Swift only draws.
+- `scripts/build-apple` builds only the macOS slice in phase 1; the iOS targets are in the
+  flake for phase 3. The client's state (server, token) lives in the app's data directory next
+  to the Secure Enclave key blob.
 
 ## Trust
 
