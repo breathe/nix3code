@@ -15,3 +15,13 @@ pub use spawn::{SpawnConfig, Start, child_env};
 
 /// The `claude` version this adapter is tested against; `nix/agents/claude/manifest.json` pins it.
 pub const PINNED_VERSION: &str = "2.1.331";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pin_matches_the_nix_manifest() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../nix/agents/claude/manifest.json")).unwrap();
+        assert_eq!(manifest["version"], super::PINNED_VERSION);
+    }
+}

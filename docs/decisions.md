@@ -55,8 +55,9 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   they install with `nix profile install` or home-manager, and they are in the dev shell.
 - The server runs the agent binary by the absolute store path it was built with, never a
   `PATH` lookup, so a user's own install is never picked up by accident.
-- Kept current by an updater that bumps, re-records the fixtures, runs `nix flake check`, and
-  commits only when it passes; otherwise it reports the drift.
+- Kept current by `scripts/bump-claude [version]`: it bumps the pin, re-records the fixtures
+  with the `recorder` account, runs `nix flake check`, and commits only when it passes;
+  otherwise the drift is left in the working tree to read and fix.
 
 ## Provider accounts
 
@@ -73,7 +74,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   load. Anything shared is opted into per account.
 - Accounts are a resource in the trust model: tokens carry the accounts they may use, and an
   agent run's token is narrowed to its thread's account.
-- Claude Code on macOS (verified with 2.1.331): with `CLAUDE_CONFIG_DIR` set, credentials are a
+- Claude Code on macOS (verified with 2.1.331, including a real sign-in): with `CLAUDE_CONFIG_DIR` set, credentials are a
   login-keychain item per directory, service `Claude Code-credentials-<first 8 hex of
   sha256(dir)>`, account `$USER`; a `.credentials.json` in the directory is the plaintext
   fallback leg. The hash is over the exact string: `/tmp/x`, `/private/tmp/x` and `/private/tmp/x/`

@@ -84,6 +84,7 @@
                 ./Cargo.lock
                 ./.cargo
                 ./crates
+                ./nix/agents/claude/manifest.json
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
