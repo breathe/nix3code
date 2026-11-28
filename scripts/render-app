@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Render the Mac app's screens to PNGs, against the fixture server (fake Claude, canned threads).
+#
+#   scripts/render-app [screen...]     default: every screen, light and dark
+#
+# A screen is a thread title prefix, or `+` for the new-thread draft. Images land in
+# apple/build/renders/. The app draws its own window into the file, so this needs no
+# permissions and works with the screen locked; popovers and menus are not captured.
+set -euo pipefail
+[ -n "${NIX_CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
+cd "$(dirname "$0")/.."
+
+out=apple/build/renders
+work=$(mktemp -d)
+port=7399
+app=apple/DerivedData/Build/Products/Debug/NixCode.app/Contents/MacOS/NixCode
+mkdir -p "$out" target
+
+scripts/build-apple >/dev/null
+(cd apple && xcodebuild build -project NixCode.xcodeproj -scheme NixCode -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath DerivedData -quiet 2>&1 | grep -E "error|warning: " || true)
+cargo build -q -p nc-server --example fixture
+
+server_pid= app_pid=
+cleanup() {
+  [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true
+  [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+target/debug/examples/fixture "$work/home" $port >"$work/server.log" 2>&1 &
+server_pid=$!
+for _ in $(seq 1 120); do grep -q ready "$work/server.log" && break; sleep 0.25; done
+grep -q ready "$work/server.log" || { cat "$work/server.log" >&2; exit 1; }
+
+# shot <name> <screen> <width> <height> [dark]
+shot() {
+  local name=$1 screen=$2 width=$3 height=$4 dark=${5:-}
+  NIX_CODE_APP_DATA="$work/app" NIX_CODE_AUTO_ENROL="127.0.0.1:$port" NIX_CODE_OPEN="$screen" \
+    NIX_CODE_SNAPSHOT="$PWD/$out/$name.png" NIX_CODE_WINDOW="${width}x${height}" \
+    "$app" ${dark:+-AppleInterfaceStyle Dark} -ApplePersistenceIgnoreState YES >"$work/app.log" 2>&1 &
+  app_pid=$!
+  wait "$app_pid" || { echo "$name: the app did not write a snapshot" >&2; cat "$work/app.log" >&2; }
+  app_pid=
+  echo "$out/$name.png"
+}
+
+screens=("$@")
+if [ ${#screens[@]} -eq 0 ]; then
+  shot draft "+" 1100 720
+  shot draft-dark "+" 1100 720 dark
+  shot markdown "Explain" 1100 900
+  shot markdown-dark "Explain" 1100 900 dark
+  shot tools "Fix the flaky" 1100 800
+  shot approval "Install the server" 1100 720
+  shot running "Refactor" 1100 720
+  shot interrupted "Rewrite" 1100 720
+  shot narrow "Explain" 820 620
+else
+  for s in "${screens[@]}"; do shot "$(echo "$s" | tr -c 'A-Za-z0-9\n' '-' | tr 'A-Z' 'a-z')" "$s" 1100 800; done
+fi

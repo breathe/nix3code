@@ -7,6 +7,8 @@ struct ThreadDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            ThreadHeader(info: thread.info, host: model.hostName)
+            Divider()
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
@@ -17,15 +19,39 @@ struct ThreadDetailView: View {
                         Color.clear.frame(height: 1).id("end")
                     }
                     .padding(20)
+                    .frame(maxWidth: 860, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                     .textSelection(.enabled)
                 }
                 .onChange(of: thread) { scroll.scrollTo("end", anchor: .bottom) }
                 .onAppear { scroll.scrollTo("end", anchor: .bottom) }
             }
-            Divider()
-            Composer(running: thread.state != .idle)
+            ThreadComposer(running: thread.state != .idle, info: thread.info)
         }
         .navigationTitle(thread.title)
+    }
+}
+
+/// Where the thread runs and with what.
+struct ThreadHeader: View {
+    let info: ThreadInfo
+    let host: String
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Label(host, systemImage: "server.rack")
+            Label(info.addDirs.isEmpty ? info.projectName : "\(info.projectName) +\(info.addDirs.count)", systemImage: "folder")
+                .help(([info.projectPath] + info.addDirs).joined(separator: "\n"))
+            Label(info.accountName, systemImage: "person.crop.circle")
+            Label(info.modelName, systemImage: "cpu")
+            Spacer()
+        }
+        .labelStyle(.titleAndIcon)
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 7)
     }
 }
 
@@ -51,8 +77,32 @@ struct TurnSection: View {
                 Label(note, systemImage: turn.state == .failed ? "exclamationmark.triangle" : "stop.circle")
                     .font(.callout).foregroundStyle(turn.state == .failed ? .red : .secondary)
             }
+            footer
         }
     }
+
+    /// How long the turn has run or ran, and what it cost.
+    @ViewBuilder private var footer: some View {
+        if turn.state == .running {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Working · \(duration(from: turn.startedAt, to: Int64(context.date.timeIntervalSince1970 * 1000)))")
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        } else if let ended = turn.endedAt {
+            let cost = turn.costUsd.map { " · $" + String(format: $0 < 0.01 ? "%.4f" : "%.2f", $0) } ?? ""
+            Text("\(duration(from: turn.startedAt, to: ended))\(cost)")
+                .font(.caption).foregroundStyle(.tertiary)
+        }
+    }
+}
+
+/// "8s", "2m 05s".
+func duration(from start: Int64, to end: Int64) -> String {
+    let seconds = max(0, Int((end - start) / 1000))
+    return seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(String(format: "%02d", seconds % 60))s"
 }
 
 struct ItemRow: View {
@@ -63,8 +113,9 @@ struct ItemRow: View {
         switch item.kind {
         case .user:
             Text(item.text)
-                .padding(10)
-                .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
+                .frame(maxWidth: 620, alignment: .trailing)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         case .assistant:
             VStack(alignment: .leading, spacing: 4) {
@@ -154,36 +205,73 @@ struct Code: View {
     }
 }
 
-struct Composer: View {
-    @Environment(AppModel.self) private var model
+/// The message box: text above, a row of choices and the send button below.
+struct ComposerBox<Choices: View>: View {
+    @Binding var text: String
+    let prompt: String
     let running: Bool
-    @State private var text = ""
+    let canSend: Bool
+    let send: () -> Void
+    let stop: () -> Void
+    @ViewBuilder let choices: Choices
+    @FocusState private var focused: Bool
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            TextField("Message Claude", text: $text, axis: .vertical)
-                .lineLimit(1...8)
+        VStack(alignment: .leading, spacing: 8) {
+            TextField(prompt, text: $text, axis: .vertical)
+                .lineLimit(2...12)
                 .textFieldStyle(.plain)
-                .padding(8)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-                .onSubmit(send)
-            if running {
-                Button { model.interrupt() } label: { Image(systemName: "stop.fill") }
-                    .help("Stop")
-                    .keyboardShortcut(".", modifiers: .command)
-            } else {
-                Button(action: send) { Image(systemName: "arrow.up") }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .font(.body)
+                .focused($focused)
+                .onSubmit { if ready { send() } }
+            HStack(spacing: 10) {
+                choices
+                Spacer()
+                if running {
+                    Button(action: stop) { Image(systemName: "stop.fill").frame(width: 14, height: 14) }
+                        .buttonStyle(.borderedProminent).tint(.red).clipShape(Circle())
+                        .help("Stop (⌘.)")
+                        .keyboardShortcut(".", modifiers: .command)
+                } else {
+                    Button(action: send) { Image(systemName: "arrow.up").fontWeight(.semibold).frame(width: 14, height: 14) }
+                        .buttonStyle(.borderedProminent).clipShape(Circle())
+                        .help("Send (⌘↩)")
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(!ready)
+                }
             }
         }
         .padding(12)
+        .background(.background, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator))
+        .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+        .onAppear { focused = true }
+    }
+
+    private var ready: Bool {
+        canSend && !running && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+struct ThreadComposer: View {
+    @Environment(AppModel.self) private var model
+    let running: Bool
+    let info: ThreadInfo
+    @State private var text = ""
+
+    var body: some View {
+        ComposerBox(text: $text, prompt: "Reply…", running: running, canSend: true, send: send, stop: model.interrupt) {
+            Text("\(info.accountName) · \(info.modelName)").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .frame(maxWidth: 860)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 14)
+        .padding(.top, 6)
+        .frame(maxWidth: .infinity)
     }
 
     private func send() {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, !running else { return }
-        model.send(t)
+        model.send(text.trimmingCharacters(in: .whitespacesAndNewlines))
         text = ""
     }
 }

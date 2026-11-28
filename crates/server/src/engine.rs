@@ -279,7 +279,9 @@ impl Engine {
     /// The directories inside `path` (the home directory when `None`).
     pub fn list_dir(&self, path: Option<&Path>) -> Result<ops::DirListing> {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
-        let path = path.unwrap_or(&home);
+        // `~` is how the apps show the home directory, so accept it back.
+        let expanded = path.and_then(|p| p.strip_prefix("~").ok()).map(|rest| home.join(rest));
+        let path = expanded.as_deref().or(path).unwrap_or(&home);
         if !path.is_absolute() {
             return Err(Error::NotFound(format!(
                 "absolute path, got {}",

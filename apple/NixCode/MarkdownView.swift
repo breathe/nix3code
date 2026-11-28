@@ -8,11 +8,11 @@ struct MarkdownView: View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 BlockView(block: block)
-                    .padding(.leading, CGFloat(block.depth) * 18)
+                    .padding(.leading, CGFloat(block.depth) * 18 + (block.quoted ? 12 : 0))
+                    .foregroundStyle(block.quoted ? .secondary : .primary)
                     .overlay(alignment: .leading) {
                         if block.quoted { Rectangle().fill(.tertiary).frame(width: 3) }
                     }
-                    .padding(.leading, block.quoted ? 10 : 0)
             }
         }
     }

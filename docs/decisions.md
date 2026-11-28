@@ -138,6 +138,29 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - A thread's own agent archiving or settling its thread takes effect when its turn ends. T3 Code
   defers settle this way but not archive, which kills the agent mid-call.
 
+## Starting a thread
+
+- A thread starts from three choices and a message: **where** (a host, a directory on it, and
+  optionally more directories passed as `--add-dir`), **who** (a login) and **which model**.
+  One operation, `thread.start`, does it: the directory becomes a project if it isn't one, and
+  the title is the message's first line.
+- A **login** is a provider and a name of the user's choosing, shown as `Claude (work)`. Names
+  are unique per provider; there can be any number.
+- The server tells clients what it can run (`catalog`): each provider and the models its
+  pinned CLI listed when the fixtures were recorded, so the list follows the pin.
+- Directories are chosen by browsing the server (`fs.list`), since they live there, not on the
+  device. Recent projects are offered first.
+- A host is one server. The app talks to one today; several, side by side, is next. Servers
+  never talk to each other.
+
+## Looking at the app
+
+- `scripts/render-app` draws every screen to `apple/build/renders/` against
+  `examples/fixture`: a server with the fake `claude` and canned threads in each state. The app
+  draws its own window into the file (`NIX_CODE_SNAPSHOT`), so it needs no permissions and
+  works with the screen locked. The sidebar's rows go to a second file, because the sidebar's
+  glass doesn't draw into a bitmap; popovers and menus aren't captured.
+
 ## Checked against T3 Code's tests (phase 1)
 
 T3 Code's tests for the Claude adapter, run lifecycle, approvals and restart recovery were swept

@@ -12,21 +12,33 @@ final class AppModel {
         case ready
     }
 
+    static let shared = AppModel()
+
     private(set) var phase: Phase = .setup
     private(set) var connection = ConnectionView(state: .offline, message: nil)
     private(set) var shell: ShellView?
     private(set) var thread: ThreadView?
+    private(set) var catalog: CatalogView?
     var selection: String? {
-        didSet { if selection != oldValue { open(selection, closing: oldValue) } }
+        didSet {
+            guard selection != oldValue else { return }
+            if selection != nil { composing = false }
+            open(selection, closing: oldValue)
+        }
+    }
+    /// The detail pane shows a new thread being written.
+    var composing = false {
+        didSet { if composing { selection = nil } }
     }
     var error: String?
 
     private let core: Core?
+    private let env = ProcessInfo.processInfo.environment
 
     init() {
         do {
             // NIX_CODE_APP_DATA points a dev or test run at a scratch directory.
-            let dir = try ProcessInfo.processInfo.environment["NIX_CODE_APP_DATA"].map { URL(fileURLWithPath: $0) }
+            let dir = try env["NIX_CODE_APP_DATA"].map { URL(fileURLWithPath: $0) }
                 ?? FileManager.default
                 .url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
                 .appendingPathComponent("nix-code", isDirectory: true)
@@ -37,6 +49,9 @@ final class AppModel {
             if core.enrolled() {
                 phase = .ready
                 start()
+            } else if let server = env["NIX_CODE_AUTO_ENROL"] {
+                // Test runs enrol with a fixture server that approves by itself.
+                enrol(server: server, label: "test")
             }
         } catch {
             core = nil
@@ -46,6 +61,11 @@ final class AppModel {
 
     var serverAddress: String? { core?.server() }
 
+    /// The server's name: what it calls itself, or the address until it has said.
+    var hostName: String {
+        catalog?.host ?? serverAddress?.split(separator: ":").first.map(String.init) ?? "server"
+    }
+
     private func start() {
         guard let core, let changes = core.changes() else { return }
         core.start()
@@ -54,12 +74,39 @@ final class AppModel {
             while let change = await changes.next() {
                 guard let self else { return }
                 switch change {
-                case .connection: self.connection = core.connection()
-                case .shell: self.shell = core.shell()
+                case .connection:
+                    self.connection = core.connection()
+                    if self.connection.state == .online { self.loadCatalog() }
+                case .shell:
+                    self.shell = core.shell()
+                    self.openRequested()
                 case .thread(let id) where id == self.selection: self.thread = core.thread(id: id)
                 case .thread: break
                 }
             }
+        }
+    }
+
+    private func loadCatalog() {
+        guard let core else { return }
+        Task {
+            await run { catalog = try await core.catalog() }
+            // Names in the views come from the catalog.
+            shell = core.shell()
+            if let id = selection { thread = core.thread(id: id) }
+        }
+    }
+
+    /// NIX_CODE_OPEN picks what a test run shows: a thread by title, or `+` for a new thread.
+    private var opened = false
+    private func openRequested() {
+        guard !opened, let want = env["NIX_CODE_OPEN"], let shell else { return }
+        if want == "+" {
+            opened = true
+            composing = true
+        } else if let row = shell.threads.first(where: { $0.title.hasPrefix(want) }) {
+            opened = true
+            selection = row.id
         }
     }
 
@@ -105,21 +152,20 @@ final class AppModel {
         Task { await run { try await core.respond(threadId: id, requestId: requestId, allow: allow) } }
     }
 
-    func createThread(project: String, account: String, title: String, model: String) {
+    func startThread(path: String, addDirs: [String], account: String, model: String, text: String) {
         guard let core else { return }
         Task {
             await run {
-                let id = try await core.createThread(projectId: project, accountId: account, title: title, model: model)
-                selection = id
+                selection = try await core.startThread(path: path, addDirs: addDirs, accountId: account, model: model, text: text)
             }
         }
     }
 
-    func addProject(path: String, name: String) async -> String? {
+    func listDir(_ path: String?) async -> DirListingView? {
         guard let core else { return nil }
-        var id: String?
-        await run { id = try await core.addProject(path: path, name: name) }
-        return id
+        var listing: DirListingView?
+        await run { listing = try await core.listDir(path: path) }
+        return listing
     }
 
     func addAccount(label: String, configDir: String?) async -> String? {
