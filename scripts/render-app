@@ -21,23 +21,29 @@ scripts/build-apple >/dev/null
   -destination 'platform=macOS,arch=arm64' -derivedDataPath DerivedData -quiet 2>&1 | grep -E "error|warning: " || true)
 cargo build -q -p nc-server --example fixture
 
-server_pid= app_pid=
+server_pid= server2_pid= app_pid=
 cleanup() {
   [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true
   [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
+  [ -n "$server2_pid" ] && kill "$server2_pid" 2>/dev/null || true
   rm -rf "$work"
 }
 trap cleanup EXIT
 
-target/debug/examples/fixture "$work/home" $port >"$work/server.log" 2>&1 &
+# Two hosts: this Mac with threads in every state, and a second machine with a couple.
+target/debug/examples/fixture "$work/home" $port macbook >"$work/server.log" 2>&1 &
 server_pid=$!
-for _ in $(seq 1 120); do grep -q ready "$work/server.log" && break; sleep 0.25; done
-grep -q ready "$work/server.log" || { cat "$work/server.log" >&2; exit 1; }
+target/debug/examples/fixture "$work/home2" $((port - 1)) max-framework small >"$work/server2.log" 2>&1 &
+server2_pid=$!
+for log in server.log server2.log; do
+  for _ in $(seq 1 120); do grep -q ready "$work/$log" && break; sleep 0.25; done
+  grep -q ready "$work/$log" || { cat "$work/$log" >&2; exit 1; }
+done
 
 # shot <name> <screen> <width> <height> [dark]
 shot() {
   local name=$1 screen=$2 width=$3 height=$4 dark=${5:-}
-  NIX_CODE_APP_DATA="$work/app" NIX_CODE_AUTO_ENROLL="127.0.0.1:$port" NIX_CODE_OPEN="$screen" \
+  NIX_CODE_APP_DATA="$work/app" NIX_CODE_AUTO_ENROLL="127.0.0.1:$port,127.0.0.1:$((port - 1))" NIX_CODE_OPEN="$screen" \
     NIX_CODE_SNAPSHOT="$PWD/$out/$name.png" NIX_CODE_WINDOW="${width}x${height}" \
     "$app" ${dark:+-AppleInterfaceStyle Dark} -ApplePersistenceIgnoreState YES >"$work/app.log" 2>&1 &
   app_pid=$!

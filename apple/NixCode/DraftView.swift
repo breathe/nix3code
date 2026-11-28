@@ -4,6 +4,7 @@ import SwiftUI
 struct DraftView: View {
     @Environment(AppModel.self) private var model
     @State private var text = ""
+    @AppStorage("draft.host") private var hostId = ""
     @AppStorage("draft.directory") private var directory = ""
     @AppStorage("draft.account") private var account = ""
     @AppStorage("draft.model") private var modelId = ""
@@ -35,27 +36,44 @@ struct DraftView: View {
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("New thread")
-        .sheet(isPresented: $addingLogin) { AddLoginSheet { account = $0 } }
+        .sheet(isPresented: $addingLogin) { AddLoginSheet(host: hostId, hostName: hostName) { account = $0 } }
         .onAppear(perform: defaults)
         .onChange(of: model.shell) { defaults() }
-        .onChange(of: model.catalog) { defaults() }
+        .onChange(of: model.hosts) { defaults() }
+        .onChange(of: hostId) { old, _ in
+            // Folders and logins belong to a host.
+            if !old.isEmpty { directory = ""; addDirs = []; account = "" }
+            defaults()
+        }
     }
 
     // MARK: Where
 
     private var wherePart: some View {
         HStack(spacing: 8) {
-            Label(model.hostName, systemImage: "server.rack")
-                .font(.callout).foregroundStyle(.secondary)
-                .help("The server this thread runs on")
+            Menu {
+                ForEach(model.hosts, id: \.id) { h in
+                    Button { hostId = h.id } label: {
+                        Text(h.id == hostId ? "✓ \(h.name)" : h.name)
+                        if h.connection.state != .online { Text("offline") }
+                    }
+                }
+                Divider()
+                Button("Add a host…") { model.addingHost = true }
+            } label: {
+                Label(hostName, systemImage: "server.rack")
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .help("The host this thread runs on")
             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
             Button { picking = .directory } label: {
                 Label(directory.isEmpty ? "Choose a folder…" : short(directory), systemImage: "folder")
             }
             .help(directory.isEmpty ? "Where on the server the thread runs" : directory)
             .popover(item: $picking, arrowEdge: .bottom) { which in
-                DirectoryPicker(start: which == .directory && !directory.isEmpty ? directory : nil,
-                                recent: model.shell?.projects ?? []) { chosen in
+                DirectoryPicker(host: hostId, hostName: hostName,
+                                start: which == .directory && !directory.isEmpty ? directory : nil,
+                                recent: (model.shell?.projects ?? []).filter { $0.hostId == hostId }) { chosen in
                     if which == .directory { directory = chosen } else if !addDirs.contains(chosen), chosen != directory { addDirs.append(chosen) }
                     picking = nil
                 }
@@ -88,10 +106,12 @@ struct DraftView: View {
 
     // MARK: Who
 
-    private var accounts: [AccountView] { model.shell?.accounts ?? [] }
+    private var host: HostView? { model.host(hostId) }
+    private var hostName: String { host?.name ?? "Choose a host" }
+    private var accounts: [AccountView] { (model.shell?.accounts ?? []).filter { $0.hostId == hostId } }
     private var chosenAccount: AccountView? { accounts.first { $0.id == account } }
     private var provider: ProviderView? {
-        model.catalog?.providers.first { $0.kind == chosenAccount?.provider } ?? model.catalog?.providers.first
+        host?.catalog?.providers.first { $0.kind == chosenAccount?.provider } ?? host?.catalog?.providers.first
     }
     private var chosenModel: ModelView? { provider?.models.first { $0.id == modelId } }
 
@@ -130,24 +150,27 @@ struct DraftView: View {
     // MARK: Sending
 
     private var missing: String? {
-        if directory.isEmpty { return "Choose the folder on \(model.hostName) to work in." }
+        if host == nil { return "Choose the host to run on." }
+        if directory.isEmpty { return "Choose the folder on \(hostName) to work in." }
         if chosenAccount == nil { return "Add a login to run the thread with." }
-        if chosenModel == nil { return "Waiting for the server's list of models…" }
+        if chosenModel == nil { return "Waiting for \(hostName) to say which models it has…" }
         return nil
     }
 
     private var ready: Bool { missing == nil }
 
     private func send() {
-        model.startThread(path: directory, addDirs: addDirs, account: account, model: modelId,
+        model.startThread(host: hostId, path: directory, addDirs: addDirs, account: account, model: modelId,
                           text: text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     /// Fill in what was used last, or the first choice there is.
     private func defaults() {
+        if host == nil, let first = model.hosts.first { hostId = first.id }
         if chosenAccount == nil, let first = accounts.first { account = first.id }
         if chosenModel == nil, let provider { modelId = provider.defaultModel }
-        if directory.isEmpty, let recent = model.shell?.threads.first?.info.projectPath, !recent.isEmpty { directory = recent }
+        if directory.isEmpty, let recent = model.shell?.threads.first(where: { $0.info.hostId == hostId })?.info.projectPath,
+           !recent.isEmpty { directory = recent }
     }
 }
 
@@ -155,6 +178,8 @@ struct DraftView: View {
 struct AddLoginSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    let host: String
+    let hostName: String
     let added: (String) -> Void
     @State private var label = ""
     @State private var existing = ""
@@ -166,9 +191,9 @@ struct AddLoginSheet: View {
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Form {
                 TextField("Name", text: $label, prompt: Text("work"))
-                TextField("Signed-in folder", text: $existing, prompt: Text("optional: a folder on \(model.hostName) already signed in"))
+                TextField("Signed-in folder", text: $existing, prompt: Text("optional: a folder on \(hostName) already signed in"))
             }
-            Text("Leave the folder empty to create a new one, then sign in on \(model.hostName) with\nCLAUDE_CONFIG_DIR=<folder> claude auth login")
+            Text("Leave the folder empty to create a new one, then sign in on \(hostName) with\nCLAUDE_CONFIG_DIR=<folder> claude auth login")
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             HStack {
                 Spacer()
@@ -176,7 +201,7 @@ struct AddLoginSheet: View {
                 Button("Add") {
                     Task {
                         let dir = existing.trimmingCharacters(in: .whitespaces)
-                        if let id = await model.addAccount(label: label, configDir: dir.isEmpty ? nil : dir) {
+                        if let id = await model.addAccount(host: host, label: label, configDir: dir.isEmpty ? nil : dir) {
                             added(id)
                             dismiss()
                         }

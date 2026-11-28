@@ -150,8 +150,11 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   pinned CLI listed when the fixtures were recorded, so the list follows the pin.
 - Directories are chosen by browsing the server (`fs.list`), since they live there, not on the
   device. Recent projects are offered first.
-- A host is one server. The app talks to one today; several, side by side, is next. Servers
-  never talk to each other.
+- A host is one server: every machine that runs agents runs its own, with its own log, logins
+  and agent processes. A device enrolls with each host separately; the client core keeps one
+  connection per host and shows them as one set of views, each thread, login and project
+  carrying its host. Servers never talk to each other, and there is no coordinator. A server
+  names itself with `NIX_CODE_HOST_NAME`, or the machine's host name.
 
 ## Looking at the app
 

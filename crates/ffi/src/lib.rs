@@ -1,19 +1,21 @@
 //! The UniFFI surface of the client core, for Swift. Kept small and coarse: every change here
 //! rewrites the generated header, and that recompiles every Swift file.
 //!
-//! - [`Core`]: one per app; enroll, start, read views, send commands.
+//! - [`Core`]: one per app; every host it is enrolled with, as one set of views.
 //! - [`DeviceSigner`]: implemented in Swift over the Secure Enclave key.
 //! - [`Changes`]: a pull stream (`await next()`) of which view to re-read.
 //!
 //! Views are plain records with presentation already decided here (tool summaries, result
 //! text), so the Swift side only draws them.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nc_client::{Client, Connection, DeviceKey};
 use nc_protocol::wire::ops;
 use nc_protocol::{ItemKind, ItemStatus, RequestStatus, ThreadStatus, TurnStatus};
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 uniffi::setup_scaffolding!();
 
@@ -104,118 +106,272 @@ impl From<nc_client::Error> for CoreError {
 
 type Result<T> = std::result::Result<T, CoreError>;
 
+/// One server this device is enrolled with.
+struct Host {
+    /// The name of its directory under `hosts/`.
+    id: String,
+    client: Client,
+    /// What the server said it can run, fetched each time the connection comes up.
+    catalog: Mutex<Option<ops::CatalogReply>>,
+}
+
+impl Host {
+    fn address(&self) -> String {
+        self.client.server().unwrap_or_default()
+    }
+
+    /// What the server calls itself, or its address until it has said.
+    fn name(&self) -> String {
+        match &*self.catalog.lock().unwrap() {
+            Some(c) => c.host.clone(),
+            None => {
+                let address = self.address();
+                address
+                    .rsplit_once(':')
+                    .map_or(address.clone(), |(h, _)| h.to_owned())
+            }
+        }
+    }
+}
+
+/// The app's core: every host this device is enrolled with, shown as one set of views.
 #[derive(uniffi::Object)]
 pub struct Core {
-    client: Client,
-    /// The last catalog fetched, for naming models in views.
-    catalog: Mutex<Option<ops::CatalogReply>>,
+    dir: PathBuf,
+    key: Arc<dyn DeviceKey>,
+    hosts: Mutex<Vec<Arc<Host>>>,
+    tx: mpsc::UnboundedSender<Change>,
+    rx: Mutex<Option<mpsc::UnboundedReceiver<Change>>>,
+}
+
+impl Core {
+    fn host(&self, id: &str) -> Result<Arc<Host>> {
+        self.hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == id)
+            .cloned()
+            .ok_or(CoreError::Other {
+                message: "no such host".into(),
+            })
+    }
+
+    /// The host a thread lives on.
+    fn host_of(&self, thread_id: &str) -> Result<Arc<Host>> {
+        self.hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| {
+                h.client
+                    .shell()
+                    .is_some_and(|s| s.threads.iter().any(|t| t.id == thread_id))
+            })
+            .cloned()
+            .ok_or(CoreError::Other {
+                message: "no such thread".into(),
+            })
+    }
+
+    /// Connect to an enrolled host and pass its changes on.
+    fn adopt(&self, host: Arc<Host>) {
+        let _rt = runtime().enter();
+        host.client.start();
+        if let Some(mut changes) = host.client.changes() {
+            let tx = self.tx.clone();
+            let h = host.clone();
+            tokio::spawn(async move {
+                while let Some(change) = changes.recv().await {
+                    let out = match change {
+                        nc_client::Change::Shell => Change::Shell,
+                        nc_client::Change::Thread(id) => Change::Thread { id },
+                        nc_client::Change::Connection => {
+                            if h.client.connection().0 == Connection::Online
+                                && let Ok(catalog) = h.client.catalog().await
+                            {
+                                *h.catalog.lock().unwrap() = Some(catalog);
+                                // Names in the shell come from the catalog.
+                                let _ = tx.send(Change::Shell);
+                            }
+                            Change::Hosts
+                        }
+                    };
+                    if tx.send(out).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        self.hosts.lock().unwrap().push(host);
+        let _ = self.tx.send(Change::Hosts);
+    }
 }
 
 #[uniffi::export]
 impl Core {
-    /// `state_dir`: the app's data directory for the core (it keeps the server and token there).
+    /// `state_dir`: the app's data directory for the core. Each host it enrolls with gets a
+    /// directory under `hosts/` holding that server's address and token.
     #[uniffi::constructor]
     pub fn new(state_dir: String, signer: Arc<dyn DeviceSigner>) -> Arc<Core> {
         let _rt = runtime().enter();
-        Arc::new(Core {
-            client: Client::new(state_dir.into(), Arc::new(Signer(signer))),
-            catalog: Mutex::default(),
+        let dir = PathBuf::from(state_dir);
+        let hosts_dir = dir.join("hosts");
+        let _ = std::fs::create_dir_all(&hosts_dir);
+        // Before there were several hosts, the one host's file sat in `state_dir` itself.
+        if dir.join("client.json").exists() {
+            let first = hosts_dir.join("first");
+            let _ = std::fs::create_dir_all(&first);
+            let _ = std::fs::rename(dir.join("client.json"), first.join("client.json"));
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let core = Arc::new(Core {
+            dir,
+            key: Arc::new(Signer(signer)),
+            hosts: Mutex::default(),
+            tx,
+            rx: Mutex::new(Some(rx)),
+        });
+        let mut ids: Vec<String> = std::fs::read_dir(&hosts_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        ids.sort();
+        for id in ids {
+            let client = Client::new(hosts_dir.join(&id), core.key.clone());
+            if client.enrolled() {
+                core.adopt(Arc::new(Host {
+                    id,
+                    client,
+                    catalog: Mutex::default(),
+                }));
+            } else {
+                // An enrollment that was never approved.
+                let _ = std::fs::remove_dir_all(hosts_dir.join(&id));
+            }
+        }
+        core
+    }
+
+    /// The hosts this device is enrolled with, in the order they were added.
+    pub fn hosts(&self) -> Vec<HostView> {
+        self.hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let (state, message) = h.client.connection();
+                HostView {
+                    id: h.id.clone(),
+                    name: h.name(),
+                    address: h.address(),
+                    connection: ConnectionView {
+                        state: match state {
+                            Connection::Offline => ConnectionState::Offline,
+                            Connection::Connecting => ConnectionState::Connecting,
+                            Connection::Online => ConnectionState::Online,
+                            Connection::Refused => ConnectionState::Refused,
+                        },
+                        message,
+                    },
+                    catalog: h.catalog.lock().unwrap().as_ref().map(catalog_view),
+                }
+            })
+            .collect()
+    }
+
+    /// Start enrolling with the server at `server` (`host:port`). Show the code, then `wait`.
+    pub async fn enroll(
+        self: Arc<Self>,
+        server: String,
+        label: String,
+    ) -> Result<Arc<PendingEnrollment>> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let id = format!("{nanos:x}");
+        let dir = self.dir.join("hosts").join(&id);
+        let key = self.key.clone();
+        let started = on_runtime(async move {
+            let client = Client::new(dir.clone(), key);
+            match client.enroll(&server, &label).await {
+                Ok(e) => Ok((client, e)),
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    Err(e)
+                }
+            }
         })
-    }
-
-    pub fn enrolled(&self) -> bool {
-        self.client.enrolled()
-    }
-
-    pub fn server(&self) -> Option<String> {
-        self.client.server()
-    }
-
-    /// Start enrolling with `server` (`host:port`); show the code from the result.
-    pub async fn enroll(&self, server: String, label: String) -> Result<Arc<PendingEnrollment>> {
-        let c = self.client.clone();
-        let e = on_runtime(async move { c.enroll(&server, &label).await }).await?;
+        .await;
+        let (client, enrollment) = started?;
         Ok(Arc::new(PendingEnrollment {
-            code: e.code().to_owned(),
-            enrollment: Mutex::new(Some(e)),
+            code: enrollment.code().to_owned(),
+            enrollment: Mutex::new(Some(enrollment)),
+            core: self.clone(),
+            host: Arc::new(Host {
+                id,
+                client,
+                catalog: Mutex::default(),
+            }),
         }))
     }
 
-    /// Keep a connection from now on.
-    pub fn start(&self) {
-        let _rt = runtime().enter();
-        self.client.start();
-    }
-
-    /// The change stream; there is one, so call this once.
+    /// The stream of changes; there is one, for the app's main loop.
     pub fn changes(&self) -> Option<Arc<Changes>> {
-        self.client.changes().map(|rx| {
-            Arc::new(Changes {
-                rx: tokio::sync::Mutex::new(rx),
-            })
-        })
+        let rx = self.rx.lock().unwrap().take()?;
+        Some(Arc::new(Changes {
+            rx: tokio::sync::Mutex::new(rx),
+        }))
     }
 
-    pub fn connection(&self) -> ConnectionView {
-        let (state, message) = self.client.connection();
-        ConnectionView {
-            state: match state {
-                Connection::Offline => ConnectionState::Offline,
-                Connection::Connecting => ConnectionState::Connecting,
-                Connection::Online => ConnectionState::Online,
-                Connection::Refused => ConnectionState::Refused,
-            },
-            message,
-        }
-    }
-
+    /// Every host's threads, logins and projects together. `nil` until a host has answered.
     pub fn shell(&self) -> Option<ShellView> {
-        let catalog = self.catalog.lock().unwrap();
-        self.client
-            .shell()
-            .map(|s| shell_view(&s, catalog.as_ref()))
+        let hosts = self.hosts.lock().unwrap();
+        let mut out: Option<ShellView> = None;
+        for h in hosts.iter() {
+            let Some(shell) = h.client.shell() else {
+                continue;
+            };
+            let part = shell_view(&shell, h);
+            match &mut out {
+                None => out = Some(part),
+                Some(all) => {
+                    all.projects.extend(part.projects);
+                    all.accounts.extend(part.accounts);
+                    all.threads.extend(part.threads);
+                }
+            }
+        }
+        if let Some(all) = &mut out {
+            all.threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        }
+        out
     }
 
     pub fn thread(&self, id: String) -> Option<ThreadView> {
-        let catalog = self.catalog.lock().unwrap();
-        let shell = self.client.shell();
-        self.client
+        let h = self.host_of(&id).ok()?;
+        let shell = h.client.shell();
+        h.client
             .thread(&id)
-            .map(|d| thread_view(d, shell.as_ref(), catalog.as_ref()))
+            .map(|d| thread_view(d, shell.as_ref(), &h))
     }
 
-    /// The providers and models the server can run. Fetch once connected.
-    pub async fn catalog(&self) -> Result<CatalogView> {
-        let c = self.client.clone();
-        let reply = on_runtime(async move { c.catalog().await }).await?;
-        let view = CatalogView {
-            host: reply.host.clone(),
-            providers: reply
-                .providers
-                .iter()
-                .map(|p| ProviderView {
-                    kind: p.kind.clone(),
-                    name: p.name.clone(),
-                    default_model: p.default_model.clone(),
-                    models: p
-                        .models
-                        .iter()
-                        .map(|m| ModelView {
-                            id: m.id.clone(),
-                            name: m.name.clone(),
-                            description: m.description.clone(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-        };
-        *self.catalog.lock().unwrap() = Some(reply);
-        Ok(view)
+    pub async fn open_thread(&self, id: String) -> Result<()> {
+        let c = self.host_of(&id)?.client.clone();
+        Ok(on_runtime(async move { c.open_thread(&id).await }).await?)
     }
 
-    /// The directories inside a directory on the server (`None`: its home directory).
-    pub async fn list_dir(&self, path: Option<String>) -> Result<DirListingView> {
-        let c = self.client.clone();
+    pub async fn close_thread(&self, id: String) {
+        if let Ok(h) = self.host_of(&id) {
+            let c = h.client.clone();
+            on_runtime(async move { c.close_thread(&id).await }).await
+        }
+    }
+
+    /// The directories inside a directory on a host (`None`: its home directory).
+    pub async fn list_dir(&self, host_id: String, path: Option<String>) -> Result<DirListingView> {
+        let c = self.host(&host_id)?.client.clone();
         let l = on_runtime(async move { c.list_dir(path.as_deref()).await }).await?;
         Ok(DirListingView {
             display: tilde(&l.path, &l.home),
@@ -226,16 +382,28 @@ impl Core {
         })
     }
 
-    /// Start a thread with its first message. Returns the thread's id.
+    /// Add a login on a host. `config_dir` adopts a directory there that is already signed in.
+    pub async fn add_account(
+        &self,
+        host_id: String,
+        label: String,
+        config_dir: Option<String>,
+    ) -> Result<String> {
+        let c = self.host(&host_id)?.client.clone();
+        Ok(on_runtime(async move { c.add_account(&label, config_dir.as_deref()).await }).await?)
+    }
+
+    /// Start a thread on a host with its first message. Returns the thread's id.
     pub async fn start_thread(
         &self,
+        host_id: String,
         path: String,
         add_dirs: Vec<String>,
         account_id: String,
         model: String,
         text: String,
     ) -> Result<String> {
-        let c = self.client.clone();
+        let c = self.host(&host_id)?.client.clone();
         Ok(on_runtime(async move {
             c.start_thread(&path, &add_dirs, &account_id, &model, &text)
                 .await
@@ -244,53 +412,18 @@ impl Core {
         .thread_id)
     }
 
-    pub async fn open_thread(&self, id: String) -> Result<()> {
-        let c = self.client.clone();
-        Ok(on_runtime(async move { c.open_thread(&id).await }).await?)
-    }
-
-    pub async fn close_thread(&self, id: String) {
-        let c = self.client.clone();
-        on_runtime(async move { c.close_thread(&id).await }).await
-    }
-
-    pub async fn add_project(&self, path: String, name: String) -> Result<String> {
-        let c = self.client.clone();
-        Ok(on_runtime(async move { c.add_project(&path, &name).await }).await?)
-    }
-
-    pub async fn add_account(&self, label: String, config_dir: Option<String>) -> Result<String> {
-        let c = self.client.clone();
-        Ok(on_runtime(async move { c.add_account(&label, config_dir.as_deref()).await }).await?)
-    }
-
-    pub async fn create_thread(
-        &self,
-        project_id: String,
-        account_id: String,
-        title: String,
-        model: String,
-    ) -> Result<String> {
-        let c = self.client.clone();
-        Ok(on_runtime(async move {
-            c.create_thread(&project_id, &account_id, &title, &model)
-                .await
-        })
-        .await?)
-    }
-
     pub async fn send(&self, thread_id: String, text: String) -> Result<String> {
-        let c = self.client.clone();
+        let c = self.host_of(&thread_id)?.client.clone();
         Ok(on_runtime(async move { c.send(&thread_id, &text).await }).await?)
     }
 
     pub async fn interrupt(&self, thread_id: String) -> Result<()> {
-        let c = self.client.clone();
+        let c = self.host_of(&thread_id)?.client.clone();
         Ok(on_runtime(async move { c.interrupt(&thread_id).await }).await?)
     }
 
     pub async fn respond(&self, thread_id: String, request_id: String, allow: bool) -> Result<()> {
-        let c = self.client.clone();
+        let c = self.host_of(&thread_id)?.client.clone();
         Ok(on_runtime(async move { c.respond(&thread_id, &request_id, allow).await }).await?)
     }
 }
@@ -299,6 +432,8 @@ impl Core {
 pub struct PendingEnrollment {
     code: String,
     enrollment: Mutex<Option<nc_client::Enrollment>>,
+    core: Arc<Core>,
+    host: Arc<Host>,
 }
 
 #[uniffi::export]
@@ -308,7 +443,7 @@ impl PendingEnrollment {
         self.code.clone()
     }
 
-    /// Wait for approval (the device is then enrolled), or fail when the code expires.
+    /// Wait for approval (the host then joins the others), or fail when the code expires.
     pub async fn wait(&self) -> Result<()> {
         let e = self
             .enrollment
@@ -318,32 +453,76 @@ impl PendingEnrollment {
             .ok_or(CoreError::Other {
                 message: "already waited".into(),
             })?;
-        Ok(on_runtime(e.wait()).await?)
+        match on_runtime(e.wait()).await {
+            Ok(()) => {
+                self.core.adopt(self.host.clone());
+                Ok(())
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(self.core.dir.join("hosts").join(&self.host.id));
+                Err(err.into())
+            }
+        }
     }
 }
 
 #[derive(uniffi::Object)]
 pub struct Changes {
-    rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<nc_client::Change>>,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Change>>,
 }
 
 #[uniffi::export]
 impl Changes {
     /// The next view to re-read; `nil` once the core is gone.
     pub async fn next(&self) -> Option<Change> {
-        self.rx.lock().await.recv().await.map(|c| match c {
-            nc_client::Change::Connection => Change::Connection,
-            nc_client::Change::Shell => Change::Shell,
-            nc_client::Change::Thread(id) => Change::Thread { id },
-        })
+        self.rx.lock().await.recv().await
     }
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum Change {
-    Connection,
+    /// The list of hosts, a host's connection, or what a host can run.
+    Hosts,
     Shell,
-    Thread { id: String },
+    Thread {
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct HostView {
+    pub id: String,
+    /// What the server calls itself.
+    pub name: String,
+    /// `host:port`.
+    pub address: String,
+    pub connection: ConnectionView,
+    /// What it can run; `nil` until it has answered once.
+    pub catalog: Option<CatalogView>,
+}
+
+fn catalog_view(c: &ops::CatalogReply) -> CatalogView {
+    CatalogView {
+        host: c.host.clone(),
+        providers: c
+            .providers
+            .iter()
+            .map(|p| ProviderView {
+                kind: p.kind.clone(),
+                name: p.name.clone(),
+                default_model: p.default_model.clone(),
+                models: p
+                    .models
+                    .iter()
+                    .map(|m| ModelView {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        description: m.description.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -371,6 +550,7 @@ pub struct ShellView {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ProjectView {
     pub id: String,
+    pub host_id: String,
     pub name: String,
     pub path: String,
 }
@@ -378,6 +558,7 @@ pub struct ProjectView {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct AccountView {
     pub id: String,
+    pub host_id: String,
     /// The provider kind, as in the catalog: "claude".
     pub provider: String,
     /// The login's name: "work".
@@ -421,6 +602,8 @@ pub struct DirListingView {
 /// Where and with what a thread runs, in words.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ThreadInfo {
+    pub host_id: String,
+    pub host_name: String,
     pub project_name: String,
     pub project_path: String,
     pub add_dirs: Vec<String>,
@@ -573,8 +756,11 @@ fn account_name(a: &nc_protocol::Account, catalog: Option<&ops::CatalogReply>) -
 fn thread_info(
     t: &nc_protocol::Thread,
     shell: Option<&nc_protocol::Shell>,
-    catalog: Option<&ops::CatalogReply>,
+    host: &Host,
 ) -> ThreadInfo {
+    let host_name = host.name();
+    let catalog = host.catalog.lock().unwrap().clone();
+    let catalog = catalog.as_ref();
     let project = shell.and_then(|s| s.projects.iter().find(|p| p.id == t.project_id));
     let account = shell.and_then(|s| s.accounts.iter().find(|a| a.id == t.account_id));
     let model_name = catalog
@@ -584,6 +770,8 @@ fn thread_info(
         .map(|m| m.name.clone())
         .unwrap_or_else(|| t.model.clone());
     ThreadInfo {
+        host_id: host.id.clone(),
+        host_name,
         project_name: project.map(|p| p.name.clone()).unwrap_or_default(),
         project_path: project.map(|p| p.path.clone()).unwrap_or_default(),
         add_dirs: t.add_dirs.clone(),
@@ -596,7 +784,9 @@ fn thread_info(
     }
 }
 
-fn shell_view(s: &nc_protocol::Shell, catalog: Option<&ops::CatalogReply>) -> ShellView {
+fn shell_view(s: &nc_protocol::Shell, host: &Host) -> ShellView {
+    let catalog = host.catalog.lock().unwrap().clone();
+    let catalog = catalog.as_ref();
     ShellView {
         threads: s
             .threads
@@ -604,7 +794,7 @@ fn shell_view(s: &nc_protocol::Shell, catalog: Option<&ops::CatalogReply>) -> Sh
             .map(|t| ThreadRow {
                 id: t.id.clone(),
                 title: t.title.clone(),
-                info: thread_info(t, Some(s), catalog),
+                info: thread_info(t, Some(s), host),
                 state: thread_state(t.status),
                 pending_requests: t.pending_requests,
                 updated_at: t.updated_at,
@@ -615,6 +805,7 @@ fn shell_view(s: &nc_protocol::Shell, catalog: Option<&ops::CatalogReply>) -> Sh
             .iter()
             .map(|p| ProjectView {
                 id: p.id.clone(),
+                host_id: host.id.clone(),
                 name: p.name.clone(),
                 path: p.path.clone(),
             })
@@ -624,6 +815,7 @@ fn shell_view(s: &nc_protocol::Shell, catalog: Option<&ops::CatalogReply>) -> Sh
             .iter()
             .map(|a| AccountView {
                 id: a.id.clone(),
+                host_id: host.id.clone(),
                 provider: a.provider.clone(),
                 label: a.label.clone(),
                 name: account_name(a, catalog),
@@ -652,12 +844,12 @@ fn turn_note(t: &nc_protocol::Turn) -> Option<String> {
 fn thread_view(
     d: nc_protocol::ThreadDetail,
     shell: Option<&nc_protocol::Shell>,
-    catalog: Option<&ops::CatalogReply>,
+    host: &Host,
 ) -> ThreadView {
     ThreadView {
         id: d.thread.id.clone(),
         title: d.thread.title.clone(),
-        info: thread_info(&d.thread, shell, catalog),
+        info: thread_info(&d.thread, shell, host),
         state: thread_state(d.thread.status),
         turns: d
             .turns

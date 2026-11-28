@@ -1050,7 +1050,13 @@ fn title_of(text: &str) -> String {
     title
 }
 
+/// What this server calls itself: `NIX_CODE_HOST_NAME`, or the machine's host name.
 fn hostname() -> String {
+    if let Ok(name) = std::env::var("NIX_CODE_HOST_NAME")
+        && !name.is_empty()
+    {
+        return name;
+    }
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its length; gethostname writes a NUL-terminated name.
     #[allow(unsafe_code)]

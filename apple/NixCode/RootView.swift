@@ -57,7 +57,7 @@ struct Sidebar: View {
                 ContentUnavailableView("No threads yet", systemImage: "square.and.pencil", description: Text("Start one with ⌘N."))
             }
         }
-        .safeAreaInset(edge: .bottom) { HostBadge(name: model.hostName, connection: model.connection) }
+        .safeAreaInset(edge: .bottom) { HostList() }
     }
 
 }
@@ -73,20 +73,25 @@ struct SidebarRows: View {
         let waiting = threads.filter { $0.state == .waiting }
         let running = threads.filter { $0.state == .running }
         let idle = threads.filter { $0.state == .idle }
-        // Projects in the order of their most recent thread.
-        var projects: [String] = []
-        for row in idle where !projects.contains(row.info.projectName) { projects.append(row.info.projectName) }
+        // Projects (each on its host) in the order of their most recent thread.
+        var projects: [[String]] = []
+        for row in idle where !projects.contains(key(row)) { projects.append(key(row)) }
 
         return VStack(alignment: .leading, spacing: 2) {
             if !waiting.isEmpty { section("Waiting on you", waiting, showProject: true) }
             if !running.isEmpty { section("Working", running, showProject: true) }
             ForEach(projects, id: \.self) { project in
-                section(project, idle.filter { $0.info.projectName == project }, showProject: false)
+                let rows = idle.filter { key($0) == project }
+                section(severalHosts ? "\(project[1]) · \(rows[0].info.hostName)" : project[1], rows, showProject: false)
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
     }
+
+    private var severalHosts: Bool { model.hosts.count > 1 }
+
+    private func key(_ row: ThreadRow) -> [String] { [row.info.hostId, row.info.projectName] }
 
     @ViewBuilder private func section(_ title: String, _ threads: [ThreadRow], showProject: Bool) -> some View {
         Text(title)
@@ -95,7 +100,7 @@ struct SidebarRows: View {
         ForEach(threads, id: \.id) { row in
             let selected = model.selection == row.id
             Button { model.selection = row.id } label: {
-                ThreadRowView(row: row, showProject: showProject)
+                ThreadRowView(row: row, showProject: showProject, showHost: showProject && severalHosts)
                     .padding(.horizontal, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(selected ? AnyShapeStyle(.selection.opacity(0.9)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 7))
@@ -110,6 +115,7 @@ struct SidebarRows: View {
 struct ThreadRowView: View {
     let row: ThreadRow
     let showProject: Bool
+    let showHost: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -132,7 +138,8 @@ struct ThreadRowView: View {
 
     private var detail: String {
         let who = "\(row.info.accountName) · \(row.info.modelName)"
-        return showProject ? "\(row.info.projectName) · \(who)" : who
+        let place = showHost ? "\(row.info.projectName) on \(row.info.hostName)" : row.info.projectName
+        return showProject ? "\(place) · \(who)" : who
     }
 }
 
@@ -147,31 +154,36 @@ func shortAge(_ unixMs: Int64) -> String {
     }
 }
 
-/// The server this window talks to, and whether it is reachable.
-struct HostBadge: View {
-    let name: String
-    let connection: ConnectionView
+/// The hosts this Mac is enrolled with, whether each is reachable, and a way to add one.
+struct HostList: View {
+    @Environment(AppModel.self) private var model
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "server.rack").foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(name).font(.callout).lineLimit(1)
-                HStack(spacing: 5) {
-                    Circle().fill(color).frame(width: 7, height: 7)
-                    Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        @Bindable var model = model
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(model.hosts, id: \.id) { host in
+                HStack(spacing: 8) {
+                    Circle().fill(color(host.connection.state)).frame(width: 7, height: 7)
+                    Text(host.name).font(.callout).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(label(host.connection)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
+                .help(host.address)
             }
-            Spacer()
+            Button { model.addingHost = true } label: { Label("Add a host…", systemImage: "plus") }
+                .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
+        .sheet(isPresented: $model.addingHost) {
+            EnrollView(adding: true).frame(width: 520, height: 420)
+        }
     }
 
-    private var color: Color {
-        switch connection.state {
+    private func color(_ state: ConnectionState) -> Color {
+        switch state {
         case .online: .green
         case .connecting: .yellow
         case .offline: .gray
@@ -179,12 +191,12 @@ struct HostBadge: View {
         }
     }
 
-    private var label: String {
+    private func label(_ connection: ConnectionView) -> String {
         switch connection.state {
-        case .online: "Connected"
-        case .connecting: "Connecting…"
-        case .offline: "Offline, retrying"
-        case .refused: connection.message ?? "Refused by the server"
+        case .online: ""
+        case .connecting: "connecting…"
+        case .offline: "offline"
+        case .refused: connection.message ?? "refused"
         }
     }
 }

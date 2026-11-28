@@ -15,10 +15,11 @@ final class AppModel {
     static let shared = AppModel()
 
     private(set) var phase: Phase = .setup
-    private(set) var connection = ConnectionView(state: .offline, message: nil)
+    private(set) var hosts: [HostView] = []
     private(set) var shell: ShellView?
     private(set) var thread: ThreadView?
-    private(set) var catalog: CatalogView?
+    /// Another host is being added while the app is in use.
+    var addingHost = false
     var selection: String? {
         didSet {
             guard selection != oldValue else { return }
@@ -46,11 +47,14 @@ final class AppModel {
             let signer = try EnclaveSigner(blob: dir.appendingPathComponent("device-key.blob"))
             let core = Core(stateDir: dir.appendingPathComponent("core").path, signer: signer)
             self.core = core
-            if core.enrolled() {
+            start()
+            hosts = core.hosts()
+            if !hosts.isEmpty {
                 phase = .ready
-                start()
-            } else if let server = env["NIX_CODE_AUTO_ENROLL"] {
-                // Test runs enroll with a fixture server that approves by itself.
+            }
+            // Test runs enroll with fixture servers that approve by themselves.
+            let known = Set(hosts.map(\.address))
+            for server in (env["NIX_CODE_AUTO_ENROLL"] ?? "").split(separator: ",").map(String.init) where !known.contains(server) {
                 enroll(server: server, label: "test")
             }
         } catch {
@@ -59,41 +63,24 @@ final class AppModel {
         }
     }
 
-    var serverAddress: String? { core?.server() }
-
-    /// The server's name: what it calls itself, or the address until it has said.
-    var hostName: String {
-        catalog?.host ?? serverAddress?.split(separator: ":").first.map(String.init) ?? "server"
-    }
+    func host(_ id: String) -> HostView? { hosts.first { $0.id == id } }
 
     private func start() {
         guard let core, let changes = core.changes() else { return }
-        core.start()
-        connection = core.connection()
         Task { [weak self] in
             while let change = await changes.next() {
                 guard let self else { return }
                 switch change {
-                case .connection:
-                    self.connection = core.connection()
-                    if self.connection.state == .online { self.loadCatalog() }
+                case .hosts:
+                    self.hosts = core.hosts()
                 case .shell:
                     self.shell = core.shell()
+                    if let id = self.selection { self.thread = core.thread(id: id) }
                     self.openRequested()
                 case .thread(let id) where id == self.selection: self.thread = core.thread(id: id)
                 case .thread: break
                 }
             }
-        }
-    }
-
-    private func loadCatalog() {
-        guard let core else { return }
-        Task {
-            await run { catalog = try await core.catalog() }
-            // Names in the views come from the catalog.
-            shell = core.shell()
-            if let id = selection { thread = core.thread(id: id) }
         }
     }
 
@@ -110,19 +97,25 @@ final class AppModel {
         }
     }
 
+    /// The code to approve on the server, while an enrollment waits.
+    private(set) var enrollmentCode: String?
+
     func enroll(server: String, label: String) {
         guard let core else { return }
         Task {
             do {
                 let pending = try await core.enroll(server: server, label: label)
-                phase = .enrolling(code: pending.code())
+                enrollmentCode = pending.code()
+                if phase != .ready { phase = .enrolling(code: pending.code()) }
                 try await pending.wait()
+                hosts = core.hosts()
                 phase = .ready
-                start()
+                addingHost = false
             } catch {
                 self.error = "\(error)"
-                phase = .setup
+                if phase != .ready { phase = .setup }
             }
+            enrollmentCode = nil
         }
     }
 
@@ -152,26 +145,29 @@ final class AppModel {
         Task { await run { try await core.respond(threadId: id, requestId: requestId, allow: allow) } }
     }
 
-    func startThread(path: String, addDirs: [String], account: String, model: String, text: String) {
+    func startThread(host: String, path: String, addDirs: [String], account: String, model: String, text: String) {
         guard let core else { return }
         Task {
             await run {
-                selection = try await core.startThread(path: path, addDirs: addDirs, accountId: account, model: model, text: text)
+                let id = try await core.startThread(hostId: host, path: path, addDirs: addDirs, accountId: account, model: model, text: text)
+                // The thread's row arrives with the shell; show it as soon as it is known.
+                shell = core.shell()
+                selection = id
             }
         }
     }
 
-    func listDir(_ path: String?) async -> DirListingView? {
+    func listDir(host: String, _ path: String?) async -> DirListingView? {
         guard let core else { return nil }
         var listing: DirListingView?
-        await run { listing = try await core.listDir(path: path) }
+        await run { listing = try await core.listDir(hostId: host, path: path) }
         return listing
     }
 
-    func addAccount(label: String, configDir: String?) async -> String? {
+    func addAccount(host: String, label: String, configDir: String?) async -> String? {
         guard let core else { return nil }
         var id: String?
-        await run { id = try await core.addAccount(label: label, configDir: configDir) }
+        await run { id = try await core.addAccount(hostId: host, label: label, configDir: configDir) }
         return id
     }
 

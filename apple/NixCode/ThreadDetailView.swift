@@ -7,7 +7,7 @@ struct ThreadDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ThreadHeader(info: thread.info, host: model.hostName)
+            ThreadHeader(info: thread.info, host: thread.info.hostName)
             Divider()
             ScrollViewReader { scroll in
                 ScrollView {

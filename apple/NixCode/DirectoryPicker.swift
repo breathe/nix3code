@@ -3,6 +3,8 @@ import SwiftUI
 /// Browse the server's folders and choose one. Recent projects are one click away.
 struct DirectoryPicker: View {
     @Environment(AppModel.self) private var model
+    let host: String
+    let hostName: String
     let start: String?
     let recent: [ProjectView]
     let choose: (String) -> Void
@@ -18,7 +20,7 @@ struct DirectoryPicker: View {
                     .help("Up one folder")
                 Button { go(nil) } label: { Image(systemName: "house") }
                     .help("Home folder")
-                TextField("Path on \(model.hostName)", text: $typed)
+                TextField("Path on \(hostName)", text: $typed)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.callout, design: .monospaced))
                     .onSubmit { go(typed) }
@@ -94,7 +96,7 @@ struct DirectoryPicker: View {
 
     private func go(_ path: String?) {
         Task {
-            guard let next = await model.listDir(path) else { return }
+            guard let next = await model.listDir(host: host, path) else { return }
             listing = next
             typed = next.display
             filter = ""

@@ -1,6 +1,8 @@
 //! A server full of canned threads, for looking at the apps without a real Claude.
 //!
-//!   fixture <home> <port>
+//!   fixture <home> <port> [name] [small]
+//!
+//! `name` is what the server calls itself; `small` makes just two threads (a second host).
 //!
 //! Serves on 127.0.0.1:<port> with the scriptable fake `claude`, approves every enrollment by
 //! itself, and fills the log with threads in each state: finished, failed, interrupted,
@@ -162,6 +164,34 @@ fn tool(name: &str, input: serde_json::Value) -> Step {
     }
 }
 
+/// A second host: a different machine with its own folders and login.
+async fn populate_small(w: &World, src: &Path) {
+    let infra = src.join("infra");
+    std::fs::create_dir_all(infra.join("modules")).unwrap();
+    let login = w.engine.add_account("work", None).unwrap();
+    let t = w
+        .finished(
+            &infra,
+            &login,
+            "sonnet",
+            "Why did the nightly backup fail?",
+            vec![Step::Text(
+                "The disk was full; I pruned old snapshots.".into(),
+            )],
+        )
+        .await;
+    w.idle(&t).await;
+    w.begin(
+        &infra,
+        &[],
+        &login,
+        "opus",
+        "Upgrade the kernel module build",
+        vec![Step::Hang("Building against the new headers".into())],
+    )
+    .await;
+}
+
 async fn populate(w: &World, src: &Path) {
     let dir = |name: &str| {
         let d = src.join(name);
@@ -176,7 +206,7 @@ async fn populate(w: &World, src: &Path) {
     let home = w.engine.add_account("home", None).unwrap();
 
     for (d, a, text) in [
-        (&notes, &home, "Summarise this week's notes"),
+        (&notes, &home, "Summarize this week's notes"),
         (&website, &home, "Why is the build slow on CI?"),
         (&website, &work, "Update the pricing page copy"),
         (&nix_code, &work, "Bump claude to the latest release"),
@@ -303,6 +333,9 @@ async fn main() {
     #[allow(unsafe_code)]
     unsafe {
         std::env::set_var("HOME", &home);
+        if let Some(name) = a.get(2) {
+            std::env::set_var("NIX_CODE_HOST_NAME", name);
+        }
     }
     let fake = Fake::default();
     let cfg = Config {
@@ -341,7 +374,11 @@ async fn main() {
     let serving = tokio::spawn(listener::serve(socket, server, std::future::pending()));
 
     let w = World { engine, fake };
-    populate(&w, &home.join("src")).await;
+    if a.get(3).map(String::as_str) == Some("small") {
+        populate_small(&w, &home.join("src")).await;
+    } else {
+        populate(&w, &home.join("src")).await;
+    }
     println!("ready");
     serving.await.unwrap().unwrap();
 }
