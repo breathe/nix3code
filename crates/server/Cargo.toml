@@ -6,7 +6,22 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "nix-code"
+path = "src/main.rs"
+
 [dependencies]
+axum = { workspace = true }
+base64 = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+libc = { workspace = true }
+nc-trust = { path = "../trust" }
+serde = { workspace = true }
+tracing-subscriber = { workspace = true }
 nc-claude = { path = "../claude" }
 nc-protocol = { path = "../protocol" }
 nc-store = { path = "../store" }
@@ -16,7 +31,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-tracing-subscriber = { workspace = true }
+tokio-tungstenite = { workspace = true }
 
 [lints]
 workspace = true

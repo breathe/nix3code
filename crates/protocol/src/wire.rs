@@ -1,0 +1,179 @@
+//! The WebSocket protocol between clients and the server.
+//!
+//! One connection per client, on the server's tailnet address, at [`WS_PATH`]. The upgrade
+//! carries the device's proof (and its token, once enrolled) in headers. Each client frame is a
+//! command whose `body` is a JSON string, signed as it is (method `CMD`, path = the op), so the
+//! signature covers the exact bytes. Server frames are not signed.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Delta, Stored};
+
+pub const WS_PATH: &str = "/v1/ws";
+/// What the upgrade request is signed as.
+pub const UPGRADE_METHOD: &str = "GET";
+/// What each command is signed as; the path is the op.
+pub const COMMAND_METHOD: &str = "CMD";
+
+/// Upgrade headers. Without a token, the connection may only enrol.
+pub mod header {
+    /// The device token, base64url.
+    pub const TOKEN: &str = "x-nc-token";
+    /// The device's SEC1 P-256 public key, hex.
+    pub const KEY: &str = "x-nc-key";
+    /// Unix seconds.
+    pub const TS: &str = "x-nc-ts";
+    /// 16 bytes, hex.
+    pub const NONCE: &str = "x-nc-nonce";
+    /// DER ECDSA signature, base64url.
+    pub const SIG: &str = "x-nc-sig";
+}
+
+/// Client → server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Command {
+    pub id: u64,
+    pub op: String,
+    /// The op's arguments as a JSON string (see [`ops`]).
+    pub body: String,
+    pub ts: u64,
+    /// Hex.
+    pub nonce: String,
+    /// Base64url DER.
+    pub sig: String,
+}
+
+/// Server → client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Reply {
+        id: u64,
+        ok: serde_json::Value,
+    },
+    Error {
+        id: u64,
+        code: ErrorCode,
+        message: String,
+    },
+    /// A logged event for a subscription. Shell subscribers get thread-level events only;
+    /// thread subscribers get every event of their threads.
+    Event {
+        event: Stored,
+    },
+    /// Streamed text for a subscribed thread, ahead of the log.
+    Delta {
+        delta: Delta,
+    },
+    /// The server dropped events for this connection; subscribe again.
+    Resync,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Unauthorized,
+    BadRequest,
+    NotFound,
+    Busy,
+    NotRunning,
+    Provider,
+    Internal,
+}
+
+/// The ops and their bodies. Replies are noted on each.
+pub mod ops {
+    use super::*;
+
+    /// → [`crate::Shell`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+    pub struct ShellSubscribe {}
+
+    /// → [`crate::ThreadDetail`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadSubscribe {
+        pub thread_id: String,
+    }
+
+    /// → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadUnsubscribe {
+        pub thread_id: String,
+    }
+
+    /// → [`Created`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ProjectAdd {
+        pub path: String,
+        pub name: String,
+    }
+
+    /// → [`Created`]. `config_dir` adopts an existing, signed-in account directory.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct AccountAdd {
+        pub label: String,
+        pub config_dir: Option<String>,
+    }
+
+    /// → [`Created`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadCreate {
+        pub project_id: String,
+        pub account_id: String,
+        pub title: String,
+        pub model: String,
+    }
+
+    /// → [`Created`] (the turn)
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadSend {
+        pub thread_id: String,
+        pub text: String,
+    }
+
+    /// → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadInterrupt {
+        pub thread_id: String,
+    }
+
+    /// → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct RequestRespond {
+        pub thread_id: String,
+        pub request_id: String,
+        pub allow: bool,
+    }
+
+    /// → [`EnrolStarted`]. Only on a connection without a token.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct EnrolStart {
+        pub label: String,
+    }
+
+    /// → [`EnrolStatus`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct EnrolPoll {
+        pub enrolment_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Created {
+        pub id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct EnrolStarted {
+        pub enrolment_id: String,
+        /// Show this; the owner types it into `nix-code devices approve` on the server.
+        pub code: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    pub enum EnrolStatus {
+        Pending,
+        Approved { token: String },
+        Expired,
+    }
+}

@@ -15,7 +15,14 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-const MIGRATIONS: &[&str] = &[include_str!("migrations/001_init.sql")];
+mod trust;
+
+pub use trust::{Device, ENROLMENT_TTL_MS, Enrolment};
+
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/001_init.sql"),
+    include_str!("migrations/002_trust.sql"),
+];
 
 #[derive(Debug)]
 pub enum Error {
@@ -70,7 +77,7 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Store> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
         )?;
         let mut store = Store { conn };
         store.migrate()?;

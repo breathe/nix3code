@@ -97,6 +97,13 @@ impl From<std::io::Error> for Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// What subscribers receive: logged events, and streamed text ahead of the log.
+#[derive(Debug, Clone)]
+pub enum Push {
+    Event(Stored),
+    Delta(Delta),
+}
+
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<Inner>,
@@ -106,8 +113,8 @@ struct Inner {
     cfg: Config,
     launcher: Arc<dyn Launcher>,
     store: Mutex<Store>,
-    events: broadcast::Sender<Stored>,
-    deltas: broadcast::Sender<Delta>,
+    /// Events and deltas on one channel, so every subscriber sees them in the order they happened.
+    pushes: broadcast::Sender<Push>,
     /// Live provider sessions, by thread.
     runs: Mutex<HashMap<String, Arc<Session>>>,
     /// Set by a graceful shutdown: provider exits are expected, not failures.
@@ -135,8 +142,7 @@ impl Engine {
                 cfg,
                 launcher,
                 store: Mutex::new(store),
-                events: broadcast::channel(4096).0,
-                deltas: broadcast::channel(4096).0,
+                pushes: broadcast::channel(8192).0,
                 runs: Mutex::default(),
                 shutting_down: AtomicBool::new(false),
             }),
@@ -203,8 +209,13 @@ impl Engine {
         }
     }
 
-    pub fn subscribe(&self) -> (broadcast::Receiver<Stored>, broadcast::Receiver<Delta>) {
-        (self.inner.events.subscribe(), self.inner.deltas.subscribe())
+    /// Direct access to the store, for the server's own tables (enrolments, devices).
+    pub fn with_store<T>(&self, f: impl FnOnce(&Store) -> T) -> T {
+        f(&self.inner.store.lock().unwrap())
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Push> {
+        self.inner.pushes.subscribe()
     }
 
     pub fn shell(&self) -> Result<Shell> {
@@ -571,11 +582,11 @@ impl Inner {
         let last = store.append(at, &events)?;
         let first = last + 1 - events.len() as u64;
         for (i, event) in events.into_iter().enumerate() {
-            let _ = self.events.send(Stored {
+            let _ = self.pushes.send(Push::Event(Stored {
                 seq: first + i as u64,
                 at,
                 event,
-            });
+            }));
         }
         Ok(last)
     }
@@ -692,11 +703,11 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
                 }
                 materialize(inner, thread_id, st, &item_id);
             }
-            let _ = inner.deltas.send(Delta {
+            let _ = inner.pushes.send(Push::Delta(Delta {
                 thread_id: tid(),
                 item_id: item_id.clone(),
                 text: text.clone(),
-            });
+            }));
             match st.pending.last_mut() {
                 Some((id, t)) if *id == item_id => t.push_str(&text),
                 _ => st.pending.push((item_id, text)),

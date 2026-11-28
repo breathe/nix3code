@@ -6,8 +6,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nc_protocol::Event;
-use nc_server::{Config, Engine, ProcessLauncher};
+use nc_protocol::{Event, Stored};
+use nc_server::{Config, Engine, ProcessLauncher, Push};
 
 #[tokio::main]
 async fn main() {
@@ -36,12 +36,16 @@ async fn main() {
     let p = e.add_project(&project, "scratch").unwrap();
     let a = e.add_account("recorder", Some(account.into())).unwrap();
     let t = e.create_thread(&p, &a, "restart", "haiku").unwrap();
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     e.send(&t, "Count from 1 to 60, one number per line, nothing else.")
         .await
         .unwrap();
     loop {
-        if let Event::ItemTextAppended { text, .. } = rx.recv().await.unwrap().event {
+        if let Push::Event(Stored {
+            event: Event::ItemTextAppended { text, .. },
+            ..
+        }) = rx.recv().await.unwrap()
+        {
             println!("[before the crash, streamed: {:?}]", text);
             break;
         }
@@ -52,11 +56,15 @@ async fn main() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let e = open();
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     e.recover().await.unwrap();
     let wait = async {
         loop {
-            if let Event::TurnEnded { cause: None, .. } = rx.recv().await.unwrap().event {
+            if let Push::Event(Stored {
+                event: Event::TurnEnded { cause: None, .. },
+                ..
+            }) = rx.recv().await.unwrap()
+            {
                 break;
             }
         }

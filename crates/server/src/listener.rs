@@ -1,0 +1,467 @@
+//! The WebSocket listener. Every connection is checked at the upgrade and every command after
+//! it, by the one policy in `nc-trust`; a connection without a token may only enrol.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use futures_util::{SinkExt, StreamExt};
+use nc_protocol::wire::{
+    COMMAND_METHOD, Command, ErrorCode, ServerFrame, UPGRADE_METHOD, WS_PATH, header, ops,
+};
+use nc_protocol::{Event, Stored};
+use nc_trust::{
+    Authority, ENROL_OPERATIONS, OPERATIONS, Operation, Peer, Proof, Refusal, Verifier, unix_now,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::engine::{Engine, Error as EngineError, Push};
+use crate::tailnet::Identify;
+
+/// What every connection shares.
+pub struct Server {
+    pub engine: Engine,
+    pub authority: Authority,
+    pub verifier: Verifier,
+    /// The Tailscale login that may enrol devices: the owner of the server's node.
+    pub owner: String,
+    pub identify: Arc<dyn Identify>,
+}
+
+pub fn router(server: Arc<Server>) -> Router {
+    Router::new()
+        .route(WS_PATH, get(upgrade))
+        .with_state(server)
+}
+
+/// Serve until the listener fails or `shutdown` resolves.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    server: Arc<Server>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        router(server).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
+/// Who is on a connection, once the upgrade checked out.
+struct Caller {
+    peer: Peer,
+    key: Vec<u8>,
+    /// `None`: an unenrolled device, which may only enrol.
+    token: Option<String>,
+}
+
+fn refuse(why: impl std::fmt::Display) -> Response {
+    tracing::info!(%why, "refused a connection");
+    (StatusCode::UNAUTHORIZED, why.to_string()).into_response()
+}
+
+async fn upgrade(
+    State(server): State<Arc<Server>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let h = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let proof = match (|| {
+        let key = hex::decode(h(header::KEY)?).ok()?;
+        let ts = h(header::TS)?.parse().ok()?;
+        let nonce: [u8; 16] = hex::decode(h(header::NONCE)?).ok()?.try_into().ok()?;
+        let sig = B64.decode(h(header::SIG)?).ok()?;
+        Some(Proof {
+            key,
+            ts,
+            nonce,
+            sig,
+        })
+    })() {
+        Some(p) => p,
+        None => return refuse("missing or malformed proof headers"),
+    };
+    let peer = match server.identify.whois(addr).await {
+        Ok(p) => p,
+        Err(e) => return refuse(format!("not a tailnet peer: {e}")),
+    };
+    let token = h(header::TOKEN);
+    let now = unix_now();
+    let checked = match &token {
+        Some(t) => {
+            let op = Operation {
+                name: "connect".into(),
+                thread: None,
+            };
+            server
+                .authorize(t, &proof, UPGRADE_METHOD, WS_PATH, b"", &peer, &op, now)
+                .map(drop)
+        }
+        None => server.may_enrol(&peer).and_then(|()| {
+            server
+                .verifier
+                .check_proof(&proof, UPGRADE_METHOD, WS_PATH, b"", &[], now)
+        }),
+    };
+    if let Err(e) = checked {
+        return refuse(e);
+    }
+    let caller = Caller {
+        peer,
+        key: proof.key,
+        token,
+    };
+    ws.on_upgrade(move |socket| connection(server, caller, socket))
+}
+
+impl Server {
+    #[allow(clippy::too_many_arguments)]
+    fn authorize(
+        &self,
+        token: &str,
+        proof: &Proof,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        peer: &Peer,
+        op: &Operation,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        let revoked = |ids: &[Vec<u8>]| {
+            self.engine
+                .with_store(|s| s.is_revoked(ids))
+                .unwrap_or(true)
+        };
+        self.verifier
+            .authorize(token, proof, method, path, body, peer, op, &revoked, now)
+            .map(drop)
+    }
+
+    /// Only the owner, from a user-owned node, may enrol a device.
+    fn may_enrol(&self, peer: &Peer) -> Result<(), Refusal> {
+        match &peer.user {
+            Some(u) if *u == self.owner => Ok(()),
+            _ => Err(Refusal::Denied(format!(
+                "only {} may enrol devices",
+                self.owner
+            ))),
+        }
+    }
+}
+
+/// What a connection is subscribed to: each with the seq its snapshot was taken at.
+#[derive(Default)]
+struct Subs {
+    shell: Option<u64>,
+    threads: HashMap<String, u64>,
+}
+
+/// Events the sidebar needs: everything but item contents.
+fn shell_event(e: &Event) -> bool {
+    !matches!(
+        e,
+        Event::ItemStarted { .. }
+            | Event::ItemTextAppended { .. }
+            | Event::ItemFinished { .. }
+            | Event::ToolResultRecorded { .. }
+    )
+}
+
+async fn connection(server: Arc<Server>, caller: Caller, socket: WebSocket) {
+    // Subscribe before any snapshot is read, so nothing between the two is missed.
+    let mut pushes = server.engine.subscribe();
+    let (mut tx, mut rx) = socket.split();
+    let mut subs = Subs::default();
+    loop {
+        let frame = tokio::select! {
+            msg = rx.next() => match msg {
+                Some(Ok(Message::Text(text))) => Some(command(&server, &caller, &mut subs, text.as_str()).await),
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => None,
+            },
+            push = pushes.recv() => match push {
+                Ok(Push::Event(stored)) => forward(&subs, stored),
+                Ok(Push::Delta(delta)) => subs.threads.contains_key(&delta.thread_id).then_some(ServerFrame::Delta { delta }),
+                Err(RecvError::Lagged(_)) => {
+                    subs = Subs::default();
+                    Some(ServerFrame::Resync)
+                }
+                Err(RecvError::Closed) => break,
+            },
+        };
+        if let Some(frame) = frame {
+            let text = serde_json::to_string(&frame).expect("frames serialize");
+            if tx.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+fn forward(subs: &Subs, stored: Stored) -> Option<ServerFrame> {
+    let to_thread = stored
+        .event
+        .thread_id()
+        .and_then(|t| subs.threads.get(t))
+        .is_some_and(|&at| stored.seq > at);
+    let to_shell = subs.shell.is_some_and(|at| stored.seq > at) && shell_event(&stored.event);
+    (to_thread || to_shell).then_some(ServerFrame::Event { event: stored })
+}
+
+/// A command's failure, as sent back.
+struct Fail(ErrorCode, String);
+
+impl From<EngineError> for Fail {
+    fn from(e: EngineError) -> Self {
+        let code = match e {
+            EngineError::NotFound(_) => ErrorCode::NotFound,
+            EngineError::Busy(_) => ErrorCode::Busy,
+            EngineError::NotRunning(_) => ErrorCode::NotRunning,
+            EngineError::Provider(_) => ErrorCode::Provider,
+            EngineError::Store(_) | EngineError::Io(_) => ErrorCode::Internal,
+        };
+        Fail(code, e.to_string())
+    }
+}
+
+fn args<T: DeserializeOwned>(body: &str) -> Result<T, Fail> {
+    serde_json::from_str(body).map_err(|e| Fail(ErrorCode::BadRequest, format!("bad body: {e}")))
+}
+
+fn ok<T: serde::Serialize>(v: T) -> Result<Value, Fail> {
+    Ok(serde_json::to_value(v).expect("replies serialize"))
+}
+
+async fn command(server: &Server, caller: &Caller, subs: &mut Subs, text: &str) -> ServerFrame {
+    let cmd: Command = match serde_json::from_str(text) {
+        Ok(c) => c,
+        Err(e) => {
+            return ServerFrame::Error {
+                id: 0,
+                code: ErrorCode::BadRequest,
+                message: format!("bad command: {e}"),
+            };
+        }
+    };
+    let id = cmd.id;
+    match run(server, caller, subs, &cmd).await {
+        Ok(ok) => ServerFrame::Reply { id, ok },
+        Err(Fail(code, message)) => ServerFrame::Error { id, code, message },
+    }
+}
+
+async fn run(
+    server: &Server,
+    caller: &Caller,
+    subs: &mut Subs,
+    cmd: &Command,
+) -> Result<Value, Fail> {
+    let unauthorized = |e: Refusal| Fail(ErrorCode::Unauthorized, e.to_string());
+    let proof = Proof {
+        key: caller.key.clone(),
+        ts: cmd.ts,
+        nonce: hex::decode(&cmd.nonce)
+            .ok()
+            .and_then(|n| n.try_into().ok())
+            .ok_or(Fail(ErrorCode::BadRequest, "bad nonce".into()))?,
+        sig: B64
+            .decode(&cmd.sig)
+            .map_err(|_| Fail(ErrorCode::BadRequest, "bad signature encoding".into()))?,
+    };
+    let body = cmd.body.as_bytes();
+    let now = unix_now();
+    match &caller.token {
+        Some(token) => {
+            // The thread a command is about, for thread-narrowed tokens.
+            let thread = serde_json::from_str::<Value>(&cmd.body)
+                .ok()
+                .and_then(|v| v["thread_id"].as_str().map(str::to_owned));
+            let op = Operation {
+                name: cmd.op.clone(),
+                thread,
+            };
+            server
+                .authorize(
+                    token,
+                    &proof,
+                    COMMAND_METHOD,
+                    &cmd.op,
+                    body,
+                    &caller.peer,
+                    &op,
+                    now,
+                )
+                .map_err(unauthorized)?;
+        }
+        None => {
+            if !ENROL_OPERATIONS.contains(&cmd.op.as_str()) {
+                return Err(Fail(
+                    ErrorCode::Unauthorized,
+                    "enrol this device first".into(),
+                ));
+            }
+            server
+                .verifier
+                .check_proof(&proof, COMMAND_METHOD, &cmd.op, body, &[], now)
+                .map_err(unauthorized)?;
+        }
+    }
+
+    let e = &server.engine;
+    match cmd.op.as_str() {
+        "enrol.start" => enrol_start(server, caller, args(&cmd.body)?),
+        "enrol.poll" => enrol_poll(server, caller, args(&cmd.body)?),
+        "shell.subscribe" => {
+            let _: ops::ShellSubscribe = args(&cmd.body)?;
+            let shell = e.shell()?;
+            subs.shell = Some(shell.seq);
+            ok(shell)
+        }
+        "thread.subscribe" => {
+            let a: ops::ThreadSubscribe = args(&cmd.body)?;
+            let detail = e
+                .thread(&a.thread_id)?
+                .ok_or_else(|| Fail(ErrorCode::NotFound, format!("thread {}", a.thread_id)))?;
+            subs.threads.insert(a.thread_id, detail.thread.last_seq);
+            ok(detail)
+        }
+        "thread.unsubscribe" => {
+            let a: ops::ThreadUnsubscribe = args(&cmd.body)?;
+            subs.threads.remove(&a.thread_id);
+            ok(())
+        }
+        "project.add" => {
+            let a: ops::ProjectAdd = args(&cmd.body)?;
+            ok(ops::Created {
+                id: e.add_project(std::path::Path::new(&a.path), &a.name)?,
+            })
+        }
+        "account.add" => {
+            let a: ops::AccountAdd = args(&cmd.body)?;
+            ok(ops::Created {
+                id: e.add_account(&a.label, a.config_dir.map(Into::into))?,
+            })
+        }
+        "thread.create" => {
+            let a: ops::ThreadCreate = args(&cmd.body)?;
+            ok(ops::Created {
+                id: e.create_thread(&a.project_id, &a.account_id, &a.title, &a.model)?,
+            })
+        }
+        "thread.send" => {
+            let a: ops::ThreadSend = args(&cmd.body)?;
+            ok(ops::Created {
+                id: e.send(&a.thread_id, &a.text).await?,
+            })
+        }
+        "thread.interrupt" => {
+            let a: ops::ThreadInterrupt = args(&cmd.body)?;
+            e.interrupt(&a.thread_id).await?;
+            ok(())
+        }
+        "request.respond" => {
+            let a: ops::RequestRespond = args(&cmd.body)?;
+            e.respond(&a.thread_id, &a.request_id, a.allow).await?;
+            ok(())
+        }
+        other => Err(Fail(ErrorCode::BadRequest, format!("unknown op {other}"))),
+    }
+}
+
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+fn new_code() -> String {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    bytes[..6]
+        .iter()
+        .map(|b| CODE_ALPHABET[*b as usize % CODE_ALPHABET.len()] as char)
+        .collect()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn store_fail(e: nc_store::Error) -> Fail {
+    Fail(ErrorCode::Internal, e.to_string())
+}
+
+fn enrol_start(server: &Server, caller: &Caller, a: ops::EnrolStart) -> Result<Value, Fail> {
+    let user = caller.peer.user.clone().ok_or(Fail(
+        ErrorCode::Unauthorized,
+        "tagged nodes can't enrol".into(),
+    ))?;
+    let enrolment = nc_store::Enrolment {
+        id: uuid::Uuid::new_v4().to_string(),
+        code: new_code(),
+        device_key: caller.key.clone(),
+        user,
+        label: a.label,
+        created_at: now_ms(),
+        approved_at: None,
+        token: None,
+    };
+    server
+        .engine
+        .with_store(|s| s.create_enrolment(&enrolment))
+        .map_err(store_fail)?;
+    tracing::info!(code = %enrolment.code, label = %enrolment.label, "enrolment waiting: run `nix-code devices approve {}`", enrolment.code);
+    ok(ops::EnrolStarted {
+        enrolment_id: enrolment.id,
+        code: enrolment.code,
+    })
+}
+
+fn enrol_poll(server: &Server, caller: &Caller, a: ops::EnrolPoll) -> Result<Value, Fail> {
+    let found = server
+        .engine
+        .with_store(|s| s.enrolment(&a.enrolment_id))
+        .map_err(store_fail)?;
+    // Only the device that started it may see it.
+    let e = found
+        .filter(|e| e.device_key == caller.key)
+        .ok_or(Fail(ErrorCode::NotFound, "no such enrolment".into()))?;
+    if let Some(token) = e.token {
+        return ok(ops::EnrolStatus::Approved { token });
+    }
+    if e.approved_at.is_none() {
+        let expired = now_ms() - e.created_at > nc_store::ENROLMENT_TTL_MS;
+        return ok(if expired {
+            ops::EnrolStatus::Expired
+        } else {
+            ops::EnrolStatus::Pending
+        });
+    }
+    let token = server
+        .authority
+        .issue(&e.user, &e.device_key, OPERATIONS)
+        .map_err(|r| Fail(ErrorCode::Internal, r.to_string()))?;
+    let ids = nc_trust::revocation_ids(&token, server.authority.public())
+        .map_err(|r| Fail(ErrorCode::Internal, r.to_string()))?;
+    server
+        .engine
+        .with_store(|s| s.complete_enrolment(&e.id, &token, &ids[0], now_ms()))
+        .map_err(store_fail)?;
+    tracing::info!(label = %e.label, user = %e.user, "device enrolled");
+    ok(ops::EnrolStatus::Approved { token })
+}

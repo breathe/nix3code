@@ -9,7 +9,7 @@ use nc_claude::testkit::fake::{Fake, Step};
 use nc_claude::{SpawnConfig, Start, Transport};
 use nc_protocol::{Event, ItemKind, ItemStatus, RequestStatus, Stored, ThreadStatus, TurnStatus};
 use nc_server::engine::CONTINUE_PROMPT;
-use nc_server::{Config, Engine, Launcher};
+use nc_server::{Config, Engine, Launcher, Push};
 use serde_json::json;
 use tokio::sync::broadcast;
 
@@ -64,15 +64,16 @@ impl Drop for World {
 }
 
 async fn until(
-    rx: &mut broadcast::Receiver<Stored>,
+    rx: &mut broadcast::Receiver<Push>,
     what: &str,
     pred: impl Fn(&Event) -> bool,
 ) -> Event {
     let wait = async {
         loop {
-            let e = rx.recv().await.expect("event stream").event;
-            if pred(&e) {
-                return e;
+            if let Push::Event(Stored { event, .. }) = rx.recv().await.expect("event stream")
+                && pred(&event)
+            {
+                return event;
             }
         }
     };
@@ -92,7 +93,8 @@ async fn a_turn_streams_text_into_the_log() {
     fake.script(vec![Step::Text("Hello there, friend".into())]);
     let e = w.engine(&fake);
     let t = w.thread(&e);
-    let (mut rx, mut deltas) = e.subscribe();
+    let mut rx = e.subscribe();
+    let mut all = e.subscribe();
 
     e.send(&t, "hi").await.unwrap();
     until(&mut rx, "turn end", turn_ended).await;
@@ -122,11 +124,12 @@ async fn a_turn_streams_text_into_the_log() {
             session_id: d.thread.provider_session_id.clone()
         }]
     );
-    assert_eq!(
-        deltas.recv().await.unwrap().text,
-        "Hello ",
-        "deltas are published live"
-    );
+    let first_delta = loop {
+        if let Push::Delta(d) = all.recv().await.unwrap() {
+            break d;
+        }
+    };
+    assert_eq!(first_delta.text, "Hello ", "deltas are published live");
 }
 
 #[tokio::test]
@@ -141,7 +144,7 @@ async fn approvals_allow_and_deny() {
     fake.script(vec![write(), Step::Text("ok, not writing".into())]);
     let e = w.engine(&fake);
     let t = w.thread(&e);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
 
     for allow in [true, false] {
         e.send(&t, "write a.txt").await.unwrap();
@@ -189,7 +192,7 @@ async fn interrupt_keeps_the_partial_text() {
     fake.script(vec![Step::Hang("Once upon a time".into())]);
     let e = w.engine(&fake);
     let t = w.thread(&e);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
 
     e.send(&t, "tell me a story").await.unwrap();
     until(&mut rx, "assistant text", |e| {
@@ -222,7 +225,7 @@ async fn a_provider_that_dies_fails_the_turn_and_the_next_one_resumes() {
     fake.script(vec![Step::Text("back".into())]);
     let e = w.engine(&fake);
     let t = w.thread(&e);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
 
     e.send(&t, "go").await.unwrap();
     until(&mut rx, "turn end", turn_ended).await;
@@ -259,7 +262,7 @@ async fn a_server_restart_mid_turn_picks_up_where_it_left_off() {
 
     let e = w.engine(&fake);
     let t = w.thread(&e);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     let first = e.send(&t, "do the thing").await.unwrap();
     // Wait for streamed text to reach the log (it is written in batches every 100 ms; a crash
     // loses at most the last batch).
@@ -271,7 +274,7 @@ async fn a_server_restart_mid_turn_picks_up_where_it_left_off() {
     drop(e); // the server dies: nothing is settled, nothing is closed gracefully
 
     let e = w.engine(&fake);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     e.recover().await.unwrap();
     until(&mut rx, "continuation end", |e| {
         matches!(e, Event::TurnEnded { cause: None, .. })
@@ -321,7 +324,7 @@ async fn a_session_the_provider_never_saved_starts_afresh_under_the_same_id() {
     fake.script(vec![Step::Hang("Working".into())]);
     let e = w.engine(&fake);
     let t = w.thread(&e);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     e.send(&t, "go").await.unwrap();
     until(&mut rx, "assistant text", |e| matches!(e, Event::ItemStarted { .. } if !matches!(e, Event::ItemStarted { kind: ItemKind::UserText, .. }))).await;
     drop((rx, e));
@@ -330,7 +333,7 @@ async fn a_session_the_provider_never_saved_starts_afresh_under_the_same_id() {
     let fresh = Fake::default();
     fresh.script(vec![Step::Text("starting over".into())]);
     let e = w.engine(&fresh);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     e.recover().await.unwrap();
     until(&mut rx, "continuation end", |e| {
         matches!(e, Event::TurnEnded { cause: None, .. })
@@ -387,7 +390,7 @@ async fn an_interrupt_claude_never_answers_kills_the_session() {
     fake.script(vec![Step::Text("fine now".into())]);
     let e = w.engine(&fake);
     let t = w.thread(&e);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     e.send(&t, "go").await.unwrap();
     until(&mut rx, "assistant text", |e| {
         matches!(
@@ -427,7 +430,7 @@ async fn empty_thinking_blocks_are_not_shown() {
     ]);
     let e = w.engine(&fake);
     let t = w.thread(&e);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     e.send(&t, "think").await.unwrap();
     until(&mut rx, "turn end", turn_ended).await;
     let d = e.thread(&t).unwrap().unwrap();
@@ -452,7 +455,7 @@ async fn a_graceful_shutdown_mid_turn_is_continued_and_not_counted_as_a_crash() 
     fake.script(vec![Step::Text("Continuing".into())]);
     let e = w.engine(&fake);
     let t = w.thread(&e);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     e.send(&t, "go").await.unwrap();
     until(&mut rx, "streamed text", |e| {
         matches!(e, Event::ItemTextAppended { .. })
@@ -467,7 +470,7 @@ async fn a_graceful_shutdown_mid_turn_is_continued_and_not_counted_as_a_crash() 
     drop((rx, e));
 
     let e = w.engine(&fake);
-    let (mut rx, _) = e.subscribe();
+    let mut rx = e.subscribe();
     e.recover().await.unwrap();
     until(&mut rx, "continuation end", |e| {
         matches!(e, Event::TurnEnded { cause: None, .. })

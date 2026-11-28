@@ -5,6 +5,7 @@
 
 mod event;
 mod model;
+pub mod wire;
 
 pub use event::{Event, ItemKind, Outcome, Resolution, ToolCall};
 pub use model::{
