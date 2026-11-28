@@ -934,6 +934,7 @@ mod tests {
             provider_session_id: "s".into(),
             status: ThreadStatus::Idle,
             active_turn_id: None,
+            pending_requests: 0,
             last_seq: 0,
             created_at: 0,
             updated_at: 0,

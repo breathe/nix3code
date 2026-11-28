@@ -4,6 +4,7 @@
 //! Thread-scoped events carry their `thread_id` so the log can be filtered per thread.
 
 mod event;
+mod fold;
 mod model;
 pub mod wire;
 

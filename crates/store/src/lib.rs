@@ -271,7 +271,9 @@ impl Store {
 
     fn threads<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Thread>> {
         let sql = format!(
-            "SELECT id, project_id, account_id, title, model, provider_session_id, status, active_turn_id, last_seq, created_at, updated_at FROM threads WHERE {filter}"
+            "SELECT id, project_id, account_id, title, model, provider_session_id, status, active_turn_id, last_seq, created_at, updated_at,
+               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending')
+             FROM threads WHERE {filter}"
         );
         Ok(self
             .conn
@@ -289,6 +291,7 @@ impl Store {
                     last_seq: r.get(8)?,
                     created_at: r.get(9)?,
                     updated_at: r.get(10)?,
+                    pending_requests: r.get(11)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

@@ -1,0 +1,248 @@
+//! The same folds the store's projections make, in memory, for clients: a snapshot plus the
+//! events after it gives the state the server would give. `nc-store`'s tests check that the
+//! two agree.
+
+use crate::{
+    Event, Item, ItemStatus, Request, RequestStatus, Resolution, Shell, Stored, Thread,
+    ThreadDetail, ThreadStatus, Turn, TurnStatus,
+};
+
+impl Shell {
+    /// Fold a logged event in. Item events don't change the shell and are ignored.
+    pub fn apply(&mut self, s: &Stored) {
+        if s.seq <= self.seq {
+            return;
+        }
+        self.seq = s.seq;
+        match &s.event {
+            Event::ProjectAdded {
+                project_id,
+                path,
+                name,
+            } => self.projects.push(crate::Project {
+                id: project_id.clone(),
+                path: path.clone(),
+                name: name.clone(),
+            }),
+            Event::AccountAdded {
+                account_id,
+                provider,
+                label,
+                config_dir,
+            } => self.accounts.push(crate::Account {
+                id: account_id.clone(),
+                provider: provider.clone(),
+                label: label.clone(),
+                config_dir: config_dir.clone(),
+            }),
+            Event::ThreadCreated {
+                thread_id,
+                project_id,
+                account_id,
+                title,
+                model,
+                provider_session_id,
+            } => self.threads.push(Thread {
+                id: thread_id.clone(),
+                project_id: project_id.clone(),
+                account_id: account_id.clone(),
+                title: title.clone(),
+                model: model.clone(),
+                provider_session_id: provider_session_id.clone(),
+                status: ThreadStatus::Idle,
+                active_turn_id: None,
+                pending_requests: 0,
+                last_seq: s.seq,
+                created_at: s.at,
+                updated_at: s.at,
+            }),
+            e => {
+                let Some(t) = e
+                    .thread_id()
+                    .and_then(|id| self.threads.iter_mut().find(|t| t.id == id))
+                else {
+                    return;
+                };
+                thread_summary(t, s);
+            }
+        }
+        self.threads.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+}
+
+/// What every thread event does to the thread's own row.
+fn thread_summary(t: &mut Thread, s: &Stored) {
+    t.last_seq = s.seq;
+    t.updated_at = s.at;
+    match &s.event {
+        Event::TurnStarted { turn_id, .. } => {
+            t.status = ThreadStatus::Running;
+            t.active_turn_id = Some(turn_id.clone());
+        }
+        Event::RequestOpened { .. } => {
+            t.pending_requests += 1;
+            t.status = ThreadStatus::Waiting;
+        }
+        Event::RequestResolved { .. } => {
+            t.pending_requests = t.pending_requests.saturating_sub(1);
+            t.status = match (&t.active_turn_id, t.pending_requests) {
+                (None, _) => ThreadStatus::Idle,
+                (Some(_), 0) => ThreadStatus::Running,
+                (Some(_), _) => ThreadStatus::Waiting,
+            };
+        }
+        Event::TurnEnded { .. } => {
+            t.status = ThreadStatus::Idle;
+            t.active_turn_id = None;
+            t.pending_requests = 0;
+        }
+        _ => {}
+    }
+}
+
+impl ThreadDetail {
+    /// Fold one of this thread's logged events in. Others, and ones already folded, are ignored.
+    pub fn apply(&mut self, s: &Stored) {
+        if s.seq <= self.thread.last_seq || s.event.thread_id() != Some(self.thread.id.as_str()) {
+            return;
+        }
+        thread_summary(&mut self.thread, s);
+        match &s.event {
+            Event::TurnStarted {
+                turn_id, continues, ..
+            } => self.turns.push(Turn {
+                id: turn_id.clone(),
+                ordinal: self.turns.len() as u32 + 1,
+                status: TurnStatus::Running,
+                continues: continues.clone(),
+                cause: None,
+                error: None,
+                cost_usd: None,
+                started_at: s.at,
+                ended_at: None,
+            }),
+            Event::ItemStarted {
+                turn_id,
+                item_id,
+                kind,
+                text,
+                tool,
+                ..
+            } => self.items.push(Item {
+                id: item_id.clone(),
+                turn_id: turn_id.clone(),
+                ordinal: self.items.len() as u32 + 1,
+                kind: *kind,
+                status: ItemStatus::Streaming,
+                text: text.clone(),
+                tool: tool.clone(),
+                result: None,
+                is_error: false,
+            }),
+            Event::ItemTextAppended { item_id, text, .. } => {
+                if let Some(i) = self.items.iter_mut().find(|i| i.id == *item_id) {
+                    i.text.push_str(text);
+                }
+            }
+            Event::ItemFinished {
+                item_id,
+                text,
+                tool_input,
+                aborted,
+                ..
+            } => {
+                if let Some(i) = self.items.iter_mut().find(|i| i.id == *item_id) {
+                    i.status = if *aborted {
+                        ItemStatus::Aborted
+                    } else {
+                        ItemStatus::Done
+                    };
+                    if let Some(text) = text {
+                        i.text = text.clone();
+                    }
+                    if let (Some(tool), Some(input)) = (&mut i.tool, tool_input) {
+                        tool.input = input.clone();
+                    }
+                }
+            }
+            Event::ToolResultRecorded {
+                item_id,
+                content,
+                is_error,
+                ..
+            } => {
+                if let Some(i) = self.items.iter_mut().find(|i| i.id == *item_id) {
+                    i.result = Some(content.clone());
+                    i.is_error = *is_error;
+                }
+            }
+            Event::RequestOpened {
+                turn_id,
+                request_id,
+                item_id,
+                tool_name,
+                input,
+                description,
+                ..
+            } => self.requests.push(Request {
+                id: request_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: item_id.clone(),
+                tool_name: tool_name.clone(),
+                input: input.clone(),
+                description: description.clone(),
+                status: RequestStatus::Pending,
+            }),
+            Event::RequestResolved {
+                request_id,
+                resolution,
+                ..
+            } => {
+                if let Some(r) = self.requests.iter_mut().find(|r| r.id == *request_id) {
+                    r.status = match resolution {
+                        Resolution::Allowed => RequestStatus::Allowed,
+                        Resolution::Denied => RequestStatus::Denied,
+                        Resolution::Expired => RequestStatus::Expired,
+                    };
+                }
+            }
+            Event::TurnEnded {
+                turn_id,
+                outcome,
+                cause,
+                error,
+                cost_usd,
+                ..
+            } => {
+                if let Some(t) = self.turns.iter_mut().find(|t| t.id == *turn_id) {
+                    t.status = (*outcome).into();
+                    t.cause = cause.clone();
+                    t.error = error.clone();
+                    t.cost_usd = *cost_usd;
+                    t.ended_at = Some(s.at);
+                }
+                for r in self
+                    .requests
+                    .iter_mut()
+                    .filter(|r| r.turn_id == *turn_id && r.status == RequestStatus::Pending)
+                {
+                    r.status = RequestStatus::Expired;
+                }
+                for i in self
+                    .items
+                    .iter_mut()
+                    .filter(|i| i.turn_id == *turn_id && i.status == ItemStatus::Streaming)
+                {
+                    i.status = ItemStatus::Aborted;
+                }
+            }
+            Event::ProjectAdded { .. }
+            | Event::AccountAdded { .. }
+            | Event::ThreadCreated { .. } => {}
+        }
+    }
+}

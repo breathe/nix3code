@@ -39,6 +39,8 @@ pub struct Thread {
     pub provider_session_id: String,
     pub status: ThreadStatus,
     pub active_turn_id: Option<String>,
+    /// Approvals waiting on the user.
+    pub pending_requests: u32,
     /// The seq of the last event in this thread.
     pub last_seq: u64,
     pub created_at: i64,
