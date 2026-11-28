@@ -750,6 +750,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nc-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "hex",
+ "nc-claude",
+ "nc-protocol",
+ "nc-server",
+ "nc-trust",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "nc-protocol"
 version = "0.1.0"
 dependencies = [

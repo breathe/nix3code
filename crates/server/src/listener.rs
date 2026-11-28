@@ -36,6 +36,27 @@ pub struct Server {
     /// The Tailscale login that may enrol devices: the owner of the server's node.
     pub owner: String,
     pub identify: Arc<dyn Identify>,
+    /// Set when the server stops: every connection closes, so a graceful shutdown finishes.
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl Server {
+    pub fn new(
+        engine: Engine,
+        authority: Authority,
+        verifier: Verifier,
+        owner: String,
+        identify: Arc<dyn Identify>,
+    ) -> Server {
+        Server {
+            engine,
+            authority,
+            verifier,
+            owner,
+            identify,
+            stop: tokio::sync::watch::channel(false).0,
+        }
+    }
 }
 
 pub fn router(server: Arc<Server>) -> Router {
@@ -50,11 +71,19 @@ pub async fn serve(
     server: Arc<Server>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let stop = server.stop.clone();
+    let mut stopped = stop.subscribe();
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = stop.send(true);
+    });
     axum::serve(
         listener,
         router(server).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
+    .with_graceful_shutdown(async move {
+        let _ = stopped.wait_for(|s| *s).await;
+    })
     .await
 }
 
@@ -189,8 +218,14 @@ async fn connection(server: Arc<Server>, caller: Caller, socket: WebSocket) {
     let mut pushes = server.engine.subscribe();
     let (mut tx, mut rx) = socket.split();
     let mut subs = Subs::default();
+    let mut stopping = server.stop.subscribe();
     loop {
         let frame = tokio::select! {
+            // The only change is to `true`: the server is stopping.
+            _ = stopping.changed() => {
+                let _ = tx.send(Message::Close(None)).await;
+                break;
+            }
             msg = rx.next() => match msg {
                 Some(Ok(Message::Text(text))) => Some(command(&server, &caller, &mut subs, text.as_str()).await),
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,

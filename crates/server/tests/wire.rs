@@ -78,13 +78,13 @@ async fn world(name: &str, fake: &Fake) -> World {
     let verifier = Verifier::new(authority.public(), unix_now() - 5);
     let peer = Arc::new(StaticPeer(Mutex::new(me())));
     let identify: Arc<dyn Identify> = peer.clone();
-    let server = Arc::new(Server {
-        engine: engine.clone(),
+    let server = Arc::new(Server::new(
+        engine.clone(),
         authority,
         verifier,
-        owner: OWNER.into(),
+        OWNER.into(),
         identify,
-    });
+    ));
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     tokio::spawn(listener::serve(socket, server, std::future::pending()));

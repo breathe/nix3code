@@ -1,0 +1,557 @@
+//! nix-code's client core, shared by every app: it enrols the device, keeps one signed
+//! WebSocket to the server (reconnecting as needed), holds the shell and open threads, folds
+//! events and streamed text into them, and tells the app when a view changed. Apps render
+//! what [`Client::shell`] and [`Client::thread`] return and call the command methods.
+
+mod conn;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nc_protocol::wire::{ErrorCode, ops};
+use nc_protocol::{Delta, Event, ItemStatus, Shell, Stored, ThreadDetail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+
+/// The device's private key, held by the platform (the Secure Enclave on Apple).
+pub trait DeviceKey: Send + Sync {
+    /// SEC1 compressed P-256 point.
+    fn public_key(&self) -> Vec<u8>;
+    /// ECDSA-P256-SHA256 over `message`, DER.
+    fn sign(&self, message: &[u8]) -> Vec<u8>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    NotEnrolled,
+    /// Couldn't reach the server, or the connection dropped.
+    Connect(String),
+    /// The server refused the connection (not the owner, revoked, …).
+    Refused(String),
+    /// The server refused a command.
+    Server {
+        code: ErrorCode,
+        message: String,
+    },
+    Expired,
+    Io(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NotEnrolled => f.write_str("this device isn't enrolled"),
+            Error::Connect(e) => write!(f, "can't reach the server: {e}"),
+            Error::Refused(e) => write!(f, "the server refused this device: {e}"),
+            Error::Server { code, message } => write!(f, "{code:?}: {message}"),
+            Error::Expired => f.write_str("the enrolment expired; start again"),
+            Error::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Offline,
+    Connecting,
+    Online,
+    /// The server refused this device; it won't connect until enrolled again.
+    Refused,
+}
+
+/// Something the app should re-read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Connection,
+    Shell,
+    Thread(String),
+}
+
+/// What the device remembers between launches (next to the key, in the app's data directory).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Saved {
+    server: Option<String>,
+    token: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    connection: Option<Connection>,
+    refusal: Option<String>,
+    shell: Option<Shell>,
+    threads: HashMap<String, Open>,
+}
+
+/// An open thread: the last snapshot plus folded events, and text streamed ahead of the log.
+struct Open {
+    detail: Option<ThreadDetail>,
+    live: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct Dirty {
+    connection: bool,
+    shell: bool,
+    threads: HashSet<String>,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    key: Arc<dyn DeviceKey>,
+    file: PathBuf,
+    saved: Mutex<Saved>,
+    state: Mutex<State>,
+    conn: Mutex<Option<conn::Handle>>,
+    dirty: Mutex<Dirty>,
+    notify: Arc<Notify>,
+    changes: Mutex<Option<mpsc::UnboundedReceiver<Change>>>,
+    changes_tx: mpsc::UnboundedSender<Change>,
+}
+
+/// Views change at most this often; streamed text would otherwise redraw per token.
+const COALESCE: Duration = Duration::from_millis(33);
+
+impl Client {
+    /// `state_dir` holds what the device remembers (server and token); the key stays with the
+    /// platform. Must be called inside a tokio runtime.
+    pub fn new(state_dir: PathBuf, key: Arc<dyn DeviceKey>) -> Client {
+        let file = state_dir.join("client.json");
+        let saved = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let (changes_tx, changes) = mpsc::unbounded_channel();
+        let inner = Arc::new(Inner {
+            key,
+            file,
+            saved: Mutex::new(saved),
+            state: Mutex::default(),
+            conn: Mutex::default(),
+            dirty: Mutex::default(),
+            notify: Arc::new(Notify::new()),
+            changes: Mutex::new(Some(changes)),
+            changes_tx,
+        });
+        tokio::spawn(notifier(Arc::downgrade(&inner), inner.notify.clone()));
+        Client { inner }
+    }
+
+    pub fn server(&self) -> Option<String> {
+        self.inner.saved.lock().unwrap().server.clone()
+    }
+
+    pub fn enrolled(&self) -> bool {
+        self.inner.saved.lock().unwrap().token.is_some()
+    }
+
+    /// The stream of changes; there is one, for the app's main loop.
+    pub fn changes(&self) -> Option<mpsc::UnboundedReceiver<Change>> {
+        self.inner.changes.lock().unwrap().take()
+    }
+
+    /// Start enrolling with the server at `server` (`host:port`). Show the returned code; the
+    /// owner approves it on the server with `nix-code devices approve <code>`. Then call
+    /// [`Enrolment::wait`].
+    pub async fn enrol(&self, server: &str, label: &str) -> Result<Enrolment> {
+        let handle = conn::connect(server, self.inner.key.clone(), None, None).await?;
+        let started: ops::EnrolStarted = decode(
+            handle
+                .call("enrol.start", json!({ "label": label }))
+                .await?,
+        )?;
+        Ok(Enrolment {
+            client: self.clone(),
+            server: server.to_owned(),
+            handle,
+            started,
+        })
+    }
+
+    /// Keep a connection open from now on, reconnecting with backoff.
+    pub fn start(&self) {
+        tokio::spawn(supervise(self.inner.clone()));
+    }
+
+    pub fn connection(&self) -> (Connection, Option<String>) {
+        let s = self.inner.state.lock().unwrap();
+        (
+            s.connection.unwrap_or(Connection::Offline),
+            s.refusal.clone(),
+        )
+    }
+
+    pub fn shell(&self) -> Option<Shell> {
+        self.inner.state.lock().unwrap().shell.clone()
+    }
+
+    /// The open thread as the app should draw it: streamed text is already in its items.
+    pub fn thread(&self, id: &str) -> Option<ThreadDetail> {
+        let s = self.inner.state.lock().unwrap();
+        let open = s.threads.get(id)?;
+        let mut d = open.detail.clone()?;
+        for item in d
+            .items
+            .iter_mut()
+            .filter(|i| i.status == ItemStatus::Streaming)
+        {
+            if let Some(live) = open.live.get(&item.id) {
+                item.text.push_str(live);
+            }
+        }
+        Some(d)
+    }
+
+    /// Follow a thread: its snapshot now (if online) and its events from then on, also after
+    /// reconnecting.
+    pub async fn open_thread(&self, id: &str) -> Result<()> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .threads
+            .entry(id.to_owned())
+            .or_insert_with(|| Open {
+                detail: None,
+                live: HashMap::new(),
+            });
+        let handle = self.inner.conn.lock().unwrap().clone();
+        match handle {
+            Some(h) => self.inner.subscribe_thread(&h, id).await,
+            None => Ok(()),
+        }
+    }
+
+    pub async fn close_thread(&self, id: &str) {
+        self.inner.state.lock().unwrap().threads.remove(id);
+        let handle = self.inner.conn.lock().unwrap().clone();
+        if let Some(h) = handle {
+            let _ = h
+                .call("thread.unsubscribe", json!({ "thread_id": id }))
+                .await;
+        }
+    }
+
+    pub async fn add_project(&self, path: &str, name: &str) -> Result<String> {
+        self.created("project.add", json!({ "path": path, "name": name }))
+            .await
+    }
+
+    /// `config_dir` adopts an existing, signed-in Claude account directory on the server.
+    pub async fn add_account(&self, label: &str, config_dir: Option<&str>) -> Result<String> {
+        self.created(
+            "account.add",
+            json!({ "label": label, "config_dir": config_dir }),
+        )
+        .await
+    }
+
+    pub async fn create_thread(
+        &self,
+        project_id: &str,
+        account_id: &str,
+        title: &str,
+        model: &str,
+    ) -> Result<String> {
+        self.created("thread.create", json!({ "project_id": project_id, "account_id": account_id, "title": title, "model": model }))
+            .await
+    }
+
+    /// Start a turn. Returns its id.
+    pub async fn send(&self, thread_id: &str, text: &str) -> Result<String> {
+        self.created(
+            "thread.send",
+            json!({ "thread_id": thread_id, "text": text }),
+        )
+        .await
+    }
+
+    pub async fn interrupt(&self, thread_id: &str) -> Result<()> {
+        self.call("thread.interrupt", json!({ "thread_id": thread_id }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn respond(&self, thread_id: &str, request_id: &str, allow: bool) -> Result<()> {
+        self.call(
+            "request.respond",
+            json!({ "thread_id": thread_id, "request_id": request_id, "allow": allow }),
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn created(&self, op: &str, body: Value) -> Result<String> {
+        let c: ops::Created = decode(self.call(op, body).await?)?;
+        Ok(c.id)
+    }
+
+    async fn call(&self, op: &str, body: Value) -> Result<Value> {
+        let handle = self.inner.conn.lock().unwrap().clone();
+        handle
+            .ok_or_else(|| Error::Connect("offline".into()))?
+            .call(op, body)
+            .await
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
+    serde_json::from_value(v).map_err(|e| Error::Io(format!("unexpected reply: {e}")))
+}
+
+/// An enrolment waiting for the owner's approval.
+pub struct Enrolment {
+    client: Client,
+    server: String,
+    handle: conn::Handle,
+    started: ops::EnrolStarted,
+}
+
+impl Enrolment {
+    pub fn code(&self) -> &str {
+        &self.started.code
+    }
+
+    /// Poll until approved, then remember the server and token. Fails if the code expires.
+    pub async fn wait(self) -> Result<()> {
+        loop {
+            let status: ops::EnrolStatus = decode(
+                self.handle
+                    .call(
+                        "enrol.poll",
+                        json!({ "enrolment_id": self.started.enrolment_id }),
+                    )
+                    .await?,
+            )?;
+            match status {
+                ops::EnrolStatus::Pending => tokio::time::sleep(Duration::from_secs(1)).await,
+                ops::EnrolStatus::Expired => return Err(Error::Expired),
+                ops::EnrolStatus::Approved { token } => {
+                    let inner = &self.client.inner;
+                    *inner.saved.lock().unwrap() = Saved {
+                        server: Some(self.server.clone()),
+                        token: Some(token),
+                    };
+                    inner.save()?;
+                    inner.state.lock().unwrap().refusal = None;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Wake the notifier so it sees the client is gone and ends.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.notify.notify_one();
+    }
+}
+
+impl Inner {
+    fn save(&self) -> Result<()> {
+        let saved = self.saved.lock().unwrap().clone();
+        if let Some(dir) = self.file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::Io(e.to_string()))?;
+        }
+        let tmp = self.file.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&saved).expect("serializes"))
+            .map_err(|e| Error::Io(e.to_string()))?;
+        std::fs::rename(&tmp, &self.file).map_err(|e| Error::Io(e.to_string()))
+    }
+
+    fn mark(&self, f: impl FnOnce(&mut Dirty)) {
+        f(&mut self.dirty.lock().unwrap());
+        self.notify.notify_one();
+    }
+
+    fn set_connection(&self, c: Connection, refusal: Option<String>) {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.connection = Some(c);
+            if refusal.is_some() || c == Connection::Online {
+                s.refusal = refusal;
+            }
+        }
+        self.mark(|d| d.connection = true);
+    }
+
+    /// A logged event: fold it into the shell and any open thread it belongs to.
+    pub(crate) fn event(&self, stored: &Stored) {
+        let mut s = self.state.lock().unwrap();
+        let mut changed_shell = false;
+        if let Some(shell) = &mut s.shell {
+            let before = shell.seq;
+            shell.apply(stored);
+            changed_shell = shell.seq != before && !item_event(&stored.event);
+        }
+        let mut changed_thread = None;
+        if let Some(id) = stored.event.thread_id()
+            && let Some(open) = s.threads.get_mut(id)
+            && let Some(d) = &mut open.detail
+        {
+            d.apply(stored);
+            // Streamed text the log now has, or no longer needs.
+            match &stored.event {
+                Event::ItemTextAppended { item_id, text, .. } => {
+                    if let Some(live) = open.live.get_mut(item_id) {
+                        *live = live
+                            .strip_prefix(text.as_str())
+                            .map(str::to_owned)
+                            .unwrap_or_default();
+                    }
+                }
+                Event::ItemFinished { item_id, .. } => {
+                    open.live.remove(item_id);
+                }
+                Event::TurnEnded { .. } => open.live.clear(),
+                _ => {}
+            }
+            changed_thread = Some(id.to_owned());
+        }
+        drop(s);
+        self.mark(|d| {
+            d.shell |= changed_shell;
+            if let Some(id) = changed_thread {
+                d.threads.insert(id);
+            }
+        });
+    }
+
+    pub(crate) fn delta(&self, delta: Delta) {
+        let mut s = self.state.lock().unwrap();
+        let Some(open) = s.threads.get_mut(&delta.thread_id) else {
+            return;
+        };
+        open.live
+            .entry(delta.item_id)
+            .or_default()
+            .push_str(&delta.text);
+        drop(s);
+        self.mark(|d| {
+            d.threads.insert(delta.thread_id);
+        });
+    }
+
+    async fn subscribe_shell(&self, h: &conn::Handle) -> Result<()> {
+        let shell: Shell = decode(h.call("shell.subscribe", json!({})).await?)?;
+        self.state.lock().unwrap().shell = Some(shell);
+        self.mark(|d| d.shell = true);
+        Ok(())
+    }
+
+    async fn subscribe_thread(&self, h: &conn::Handle, id: &str) -> Result<()> {
+        let detail: ThreadDetail = decode(
+            h.call("thread.subscribe", json!({ "thread_id": id }))
+                .await?,
+        )?;
+        let mut s = self.state.lock().unwrap();
+        if let Some(open) = s.threads.get_mut(id) {
+            open.detail = Some(detail);
+            open.live.clear();
+        }
+        drop(s);
+        self.mark(|d| {
+            d.threads.insert(id.to_owned());
+        });
+        Ok(())
+    }
+
+    /// After (re)connecting, or after the server asked for a resync.
+    pub(crate) async fn resubscribe(&self, h: &conn::Handle) -> Result<()> {
+        self.subscribe_shell(h).await?;
+        let open: Vec<String> = self.state.lock().unwrap().threads.keys().cloned().collect();
+        for id in open {
+            self.subscribe_thread(h, &id).await?;
+        }
+        Ok(())
+    }
+}
+
+fn item_event(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::ItemStarted { .. }
+            | Event::ItemTextAppended { .. }
+            | Event::ItemFinished { .. }
+            | Event::ToolResultRecorded { .. }
+    )
+}
+
+/// Coalesce changes: at most one per view per [`COALESCE`].
+async fn notifier(inner: std::sync::Weak<Inner>, notify: Arc<Notify>) {
+    loop {
+        notify.notified().await;
+        tokio::time::sleep(COALESCE).await;
+        let Some(i) = inner.upgrade() else { return };
+        let d = std::mem::take(&mut *i.dirty.lock().unwrap());
+        let send = |c| {
+            let _ = i.changes_tx.send(c);
+        };
+        if d.connection {
+            send(Change::Connection);
+        }
+        if d.shell {
+            send(Change::Shell);
+        }
+        for t in d.threads {
+            send(Change::Thread(t));
+        }
+    }
+}
+
+/// Keep a connection to the saved server, with backoff; give up only when refused.
+async fn supervise(inner: Arc<Inner>) {
+    let mut backoff = Duration::from_millis(250);
+    loop {
+        let (server, token) = {
+            let s = inner.saved.lock().unwrap();
+            (s.server.clone(), s.token.clone())
+        };
+        let (Some(server), Some(token)) = (server, token) else {
+            inner.set_connection(Connection::Offline, Some("not enrolled".into()));
+            return;
+        };
+        inner.set_connection(Connection::Connecting, None);
+        match conn::connect(
+            &server,
+            inner.key.clone(),
+            Some(token),
+            Some(Arc::downgrade(&inner)),
+        )
+        .await
+        {
+            Ok(handle) => {
+                if inner.resubscribe(&handle).await.is_ok() {
+                    *inner.conn.lock().unwrap() = Some(handle.clone());
+                    inner.set_connection(Connection::Online, None);
+                    backoff = Duration::from_millis(250);
+                    handle.closed().await;
+                    *inner.conn.lock().unwrap() = None;
+                }
+                inner.set_connection(Connection::Offline, None);
+            }
+            Err(Error::Refused(why)) => {
+                tracing::warn!(%why, "the server refused this device");
+                inner.set_connection(Connection::Refused, Some(why));
+                return;
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "connect failed");
+                inner.set_connection(Connection::Offline, None);
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}

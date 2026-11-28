@@ -110,13 +110,13 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     let authority = root_key(&home.join("root.key"))?;
     let verifier = Verifier::new(authority.public(), unix_now());
     let identify: Arc<dyn Identify> = tailnet;
-    let server = Arc::new(Server {
-        engine: engine.clone(),
+    let server = Arc::new(Server::new(
+        engine.clone(),
         authority,
         verifier,
-        owner: owner.clone(),
+        owner.clone(),
         identify,
-    });
+    ));
 
     let addr = SocketAddr::new(ip, port);
     let socket = tokio::net::TcpListener::bind(addr).await?;
