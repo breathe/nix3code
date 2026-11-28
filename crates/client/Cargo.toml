@@ -12,6 +12,7 @@ futures-util = { workspace = true }
 hex = { workspace = true }
 nc-protocol = { path = "../protocol" }
 nc-trust = { path = "../trust" }
+pulldown-cmark = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

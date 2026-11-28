@@ -125,6 +125,8 @@
             ++ pkgs.lib.optionals isLinux (linuxLinker pkgs ++ [ pkgs.pkg-config ]);
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
+            # Scripts check this to refuse running outside the dev shell (and its pinned Rust).
+            NIX_CODE_DEV_SHELL = "1";
             # The pinned agent the dev server runs, by store path (never a PATH lookup).
             NIX_CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
           };

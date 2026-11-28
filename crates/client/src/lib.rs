@@ -4,6 +4,7 @@
 //! what [`Client::shell`] and [`Client::thread`] return and call the command methods.
 
 mod conn;
+pub mod markdown;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

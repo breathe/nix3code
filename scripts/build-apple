@@ -9,6 +9,10 @@
 # is recreated only when the C header changes: otherwise the .a is swapped in place, so a
 # Rust-internal edit costs Xcode a relink, not a Swift recompile.
 set -euo pipefail
+if [[ "${NIX_CODE_DEV_SHELL:-}" != 1 ]]; then
+  echo "build-apple: run it in the dev shell, so the pinned Rust builds the core: nix develop -c $0" >&2
+  exit 1
+fi
 
 profile="${1:-debug}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

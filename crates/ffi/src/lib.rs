@@ -371,6 +371,8 @@ pub struct ItemView {
     pub state: ItemState,
     /// Markdown for assistant text; plain for the rest.
     pub text: String,
+    /// Assistant text, parsed: draw these instead of `text`. Empty for other kinds.
+    pub blocks: Vec<MdBlock>,
     pub tool_name: Option<String>,
     /// One line about the call: the file, the command, the pattern.
     pub tool_summary: Option<String>,
@@ -514,6 +516,11 @@ fn thread_view(d: nc_protocol::ThreadDetail) -> ThreadView {
                     ItemStatus::Aborted => ItemState::Aborted,
                 },
                 text: i.text.clone(),
+                blocks: if i.kind == ItemKind::AssistantText {
+                    markdown(&i.text)
+                } else {
+                    vec![]
+                },
                 tool_name: i.tool.as_ref().map(|t| t.name.clone()),
                 tool_summary: i.tool.as_ref().map(|t| tool_summary(&t.name, &t.input)),
                 tool_input: i.tool.as_ref().map(|t| pretty(&t.input)),
@@ -542,6 +549,67 @@ fn thread_view(d: nc_protocol::ThreadDetail) -> ThreadView {
             })
             .collect(),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum MdKind {
+    Paragraph,
+    Heading { level: u8 },
+    Code { language: Option<String> },
+    ListItem { marker: String },
+    Rule,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MdBlock {
+    pub kind: MdKind,
+    /// List nesting.
+    pub depth: u32,
+    pub quoted: bool,
+    pub spans: Vec<MdSpan>,
+    /// A code block's text.
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MdSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strike: bool,
+    pub link: Option<String>,
+}
+
+fn markdown(text: &str) -> Vec<MdBlock> {
+    use nc_client::markdown::{BlockKind, parse};
+    parse(text)
+        .into_iter()
+        .map(|b| MdBlock {
+            kind: match b.kind {
+                BlockKind::Paragraph => MdKind::Paragraph,
+                BlockKind::Heading { level } => MdKind::Heading { level },
+                BlockKind::Code { language } => MdKind::Code { language },
+                BlockKind::ListItem { marker } => MdKind::ListItem { marker },
+                BlockKind::Rule => MdKind::Rule,
+            },
+            depth: b.depth,
+            quoted: b.quoted,
+            spans: b
+                .spans
+                .into_iter()
+                .map(|s| MdSpan {
+                    text: s.text,
+                    bold: s.bold,
+                    italic: s.italic,
+                    code: s.code,
+                    strike: s.strike,
+                    link: s.link,
+                })
+                .collect(),
+            code: b.code,
+        })
+        .collect()
 }
 
 fn pretty(v: &Value) -> String {

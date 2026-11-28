@@ -1,0 +1,54 @@
+// nix-code's Apple app. JSON project format, synchronized folder: adding a Swift file to
+// NixCode/ needs no change here. The Rust core arrives prebuilt (scripts/build-apple).
+{
+  "default-configuration": "Release",
+  "configurations": ["Debug", "Release"],
+  "localizations": { "development": "en" },
+  "files": [
+    { "kind": "folder", "path": "NixCode", "target-membership": ["NixCode"] },
+    { "path": "build/NixCodeCore.xcframework", "target-membership": ["NixCode/frameworks"] },
+    {
+      "kind": "group",
+      "name": "Products",
+      "children": [
+        { "path": "<PRODUCTS>/NixCode.app", "type": "wrapper.application", "index": false },
+      ],
+    },
+  ],
+  "build-settings": {
+    "ALWAYS_SEARCH_USER_PATHS": "NO",
+    "ARCHS": "arm64",
+    "ONLY_ACTIVE_ARCH[config=Debug]": "YES",
+    "SWIFT_OPTIMIZATION_LEVEL[config=Debug]": "-Onone",
+    "SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug]": "DEBUG $(inherited)",
+    "ENABLE_TESTABILITY[config=Debug]": "YES",
+    "ENABLE_DEBUG_DYLIB[config=Debug]": "YES",
+    "DEBUG_INFORMATION_FORMAT[config=Release]": "dwarf-with-dsym",
+    "SWIFT_COMPILATION_MODE[config=Release]": "wholemodule",
+  },
+  "targets": [
+    {
+      "name": "NixCode",
+      "id": "NIXCODEAPPTARGET",
+      "product": "Products/NixCode.app",
+      "product-type": "application",
+      "build-phases": ["compile-sources", "frameworks", "resources"],
+      "build-settings": {
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "PRODUCT_BUNDLE_IDENTIFIER": "dev.nix-code.app",
+        "INFOPLIST_KEY_CFBundleDisplayName": "nix-code",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "SDKROOT": "macosx",
+        "SUPPORTED_PLATFORMS": "macosx",
+        "MACOSX_DEPLOYMENT_TARGET": "15.0",
+        "SWIFT_VERSION": "6.0",
+        "CODE_SIGN_STYLE": "Manual",
+        "CODE_SIGN_IDENTITY": "-",
+        "DEVELOPMENT_TEAM": "",
+        "ENABLE_PREVIEWS": "YES",
+        "ENABLE_APP_SANDBOX": "NO",
+        "ENABLE_HARDENED_RUNTIME": "NO",
+      },
+    },
+  ],
+}
