@@ -53,6 +53,10 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   process.
 - The `claude` version is pinned in Nix; a version mismatch warns. Fixtures are re-recorded with
   cheap Haiku scenarios on every bump. The spike transcripts are the first fixtures.
+- The CLI starts turns by itself: when a command the model left running finishes after the
+  turn ended, it sends `task_notification` and runs a turn to tell the model. The server gives
+  any provider work that arrives with no turn running a turn of its own, recorded with what
+  prompted it (`origin`), so it is shown and the thread counts as running.
 
 ## Agent CLIs
 
@@ -155,6 +159,8 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   connection per host and shows them as one set of views, each thread, login and project
   carrying its host. Servers never talk to each other, and there is no coordinator. A server
   names itself with `NIX_CODE_HOST_NAME`, or the machine's host name.
+- Forgetting a host is local: the device drops its connection and token. The server keeps
+  listing the device until `nix-code devices revoke`.
 
 ## Looking at the app
 

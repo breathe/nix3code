@@ -180,9 +180,11 @@ impl Core {
         host.client.start();
         if let Some(mut changes) = host.client.changes() {
             let tx = self.tx.clone();
-            let h = host.clone();
+            // Weak, so forgetting the host lets it go.
+            let h = Arc::downgrade(&host);
             tokio::spawn(async move {
                 while let Some(change) = changes.recv().await {
+                    let Some(h) = h.upgrade() else { return };
                     let out = match change {
                         nc_client::Change::Shell => Change::Shell,
                         nc_client::Change::Thread(id) => Change::Thread { id },
@@ -252,6 +254,23 @@ impl Core {
             }
         }
         core
+    }
+
+    /// Stop talking to a host and delete this device's token for it. The server still lists
+    /// the device until it is revoked there (`nix-code devices revoke`).
+    pub fn forget_host(&self, host_id: String) {
+        let _rt = runtime().enter();
+        let host = {
+            let mut hosts = self.hosts.lock().unwrap();
+            let Some(i) = hosts.iter().position(|h| h.id == host_id) else {
+                return;
+            };
+            hosts.remove(i)
+        };
+        host.client.stop();
+        let _ = std::fs::remove_dir_all(self.dir.join("hosts").join(&host.id));
+        let _ = self.tx.send(Change::Hosts);
+        let _ = self.tx.send(Change::Shell);
     }
 
     /// The hosts this device is enrolled with, in the order they were added.

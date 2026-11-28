@@ -118,6 +118,7 @@ struct Inner {
     notify: Arc<Notify>,
     changes: Mutex<Option<mpsc::UnboundedReceiver<Change>>>,
     changes_tx: mpsc::UnboundedSender<Change>,
+    supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// Views change at most this often; streamed text would otherwise redraw per token.
@@ -143,6 +144,7 @@ impl Client {
             notify: Arc::new(Notify::new()),
             changes: Mutex::new(Some(changes)),
             changes_tx,
+            supervisor: Mutex::default(),
         });
         tokio::spawn(notifier(Arc::downgrade(&inner), inner.notify.clone()));
         Client { inner }
@@ -181,7 +183,18 @@ impl Client {
 
     /// Keep a connection open from now on, reconnecting with backoff.
     pub fn start(&self) {
-        tokio::spawn(supervise(self.inner.clone()));
+        let task = tokio::spawn(supervise(self.inner.clone()));
+        if let Some(old) = self.inner.supervisor.lock().unwrap().replace(task) {
+            old.abort();
+        }
+    }
+
+    /// Disconnect for good (the host is being forgotten).
+    pub fn stop(&self) {
+        if let Some(task) = self.inner.supervisor.lock().unwrap().take() {
+            task.abort();
+        }
+        self.inner.conn.lock().unwrap().take();
     }
 
     pub fn connection(&self) -> (Connection, Option<String>) {

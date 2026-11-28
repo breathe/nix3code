@@ -157,6 +157,7 @@ func shortAge(_ unixMs: Int64) -> String {
 /// The hosts this Mac is enrolled with, whether each is reachable, and a way to add one.
 struct HostList: View {
     @Environment(AppModel.self) private var model
+    @State private var forgetting: HostView?
 
     var body: some View {
         @Bindable var model = model
@@ -169,6 +170,10 @@ struct HostList: View {
                     Text(label(host.connection)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 .help(host.address)
+                .contentShape(Rectangle())
+                .contextMenu {
+                    Button("Forget \(host.name)…") { forgetting = host }
+                }
             }
             Button { model.addingHost = true } label: { Label("Add a host…", systemImage: "plus") }
                 .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
@@ -177,6 +182,15 @@ struct HostList: View {
         .padding(.vertical, 9)
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
+        .confirmationDialog(
+            "Forget \(forgetting?.name ?? "this host")?",
+            isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
+            presenting: forgetting
+        ) { host in
+            Button("Forget", role: .destructive) { model.forget(host: host.id) }
+        } message: { _ in
+            Text("Its threads leave this Mac's list; nothing on the host is deleted. To use it again, enroll again.")
+        }
         .sheet(isPresented: $model.addingHost) {
             EnrollView(adding: true).frame(width: 520, height: 420)
         }

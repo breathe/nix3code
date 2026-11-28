@@ -73,6 +73,10 @@ final class AppModel {
                 switch change {
                 case .hosts:
                     self.hosts = core.hosts()
+                    // NIX_CODE_FORGET: a test run forgets this host once it is online.
+                    if let name = self.env["NIX_CODE_FORGET"], let host = self.hosts.first(where: { $0.name == name && $0.connection.state == .online }) {
+                        self.forget(host: host.id)
+                    }
                 case .shell:
                     self.shell = core.shell()
                     if let id = self.selection { self.thread = core.thread(id: id) }
@@ -155,6 +159,12 @@ final class AppModel {
                 selection = id
             }
         }
+    }
+
+    func forget(host: String) {
+        guard let core else { return }
+        if thread?.info.hostId == host { selection = nil }
+        core.forgetHost(hostId: host)
     }
 
     func listDir(host: String, _ path: String?) async -> DirListingView? {
