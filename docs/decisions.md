@@ -112,9 +112,16 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   server started are refused, since the replay memory doesn't survive a restart.
 - Subscribers get logged events and streamed deltas on one ordered channel, so a client never
   sees a turn end before the text that preceded it.
-- `max-framework` is a tagged node (`tag:server`): it can't enrol as a user, and the tailnet
-  doesn't let it open connections to user devices. Cross-machine checks run with the server
-  there and the Mac as the client.
+- Identity in this tailnet: the user's devices sign in as the user (an Apple private-relay
+  login); servers like `max-framework` join as `tag:server` through the Google
+  workload-identity installer in `nixos-home/infra/tailscale`. The policy there lets members
+  reach everything and lets tagged servers reach nothing, which is all nix-code needs: clients
+  connect in, the server only answers, and whois goes to the local daemon. A later
+  server-to-server feature would add one narrow grant.
+- A tagged server has no Tailscale user of its own (LocalAPI says `tagged-devices`), so it is
+  given its owner once with `nix-code serve --owner <login>`, kept in `<home>/owner`; a
+  different `--owner` later is refused. Verified with the server on `max-framework` and the
+  Mac enrolling over the tailnet.
 - A thread's own agent archiving or settling its thread takes effect when its turn ends. T3 Code
   defers settle this way but not archive, which kills the agent mid-call.
 
