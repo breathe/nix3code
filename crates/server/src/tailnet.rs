@@ -34,8 +34,10 @@ pub trait Identify: Send + Sync + 'static {
 #[derive(Debug, Clone)]
 pub struct SelfNode {
     pub ips: Vec<IpAddr>,
-    /// The login of the user this node belongs to: the server's owner.
+    /// The login of the user this node belongs to. For a tagged node this is Tailscale's
+    /// placeholder (`tagged-devices`): such a node has no owner of its own.
     pub login: String,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +90,7 @@ impl LocalApi {
         Ok(SelfNode {
             ips: me.tailscale_ips.unwrap_or_default(),
             login,
+            tags: me.tags.unwrap_or_default(),
         })
     }
 
@@ -302,4 +305,6 @@ struct StatusSelf {
     user_id: u64,
     #[serde(rename = "TailscaleIPs", default)]
     tailscale_ips: Option<Vec<IpAddr>>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
 }

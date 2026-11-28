@@ -1,6 +1,8 @@
 //! `nix-code`: the server, and the local half of device enrolment.
 //!
-//!   nix-code serve [--port N]          serve on this node's tailnet address
+//!   nix-code serve [--port N] [--owner LOGIN]
+//!                                      serve on this node's tailnet address; a tagged node
+//!                                      (a server joined by tag) needs --owner once
 //!   nix-code devices list
 //!   nix-code devices approve <code>    approve the device showing this code
 //!   nix-code devices revoke <key>      revoke a device by (a prefix of) its key
@@ -62,11 +64,16 @@ fn now_ms() -> i64 {
 }
 
 async fn serve(rest: &[&str]) -> Result<(), Error> {
-    let port = match rest {
-        [] => DEFAULT_PORT,
-        ["--port", p] => p.parse()?,
-        _ => return Err("serve takes only --port N".into()),
-    };
+    let mut port = DEFAULT_PORT;
+    let mut owner_arg = None;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match (*a, it.next()) {
+            ("--port", Some(p)) => port = p.parse()?,
+            ("--owner", Some(o)) => owner_arg = Some(o.to_string()),
+            _ => return Err("serve takes --port N and --owner LOGIN".into()),
+        }
+    }
     let home = home();
     std::fs::create_dir_all(&home)?;
     let claude = PathBuf::from(
@@ -88,6 +95,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
         .find(|ip| matches!(ip, IpAddr::V4(_)))
         .copied()
         .ok_or("this node has no tailnet IPv4 address")?;
+    let owner = owner(&home, &me, owner_arg)?;
 
     let cfg = Config {
         home: home.clone(),
@@ -106,17 +114,56 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
         engine: engine.clone(),
         authority,
         verifier,
-        owner: me.login.clone(),
+        owner: owner.clone(),
         identify,
     });
 
     let addr = SocketAddr::new(ip, port);
     let socket = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, owner = %me.login, home = %home.display(), "serving");
+    tracing::info!(%addr, %owner, home = %home.display(), "serving");
     listener::serve(socket, server, shutdown_signal()).await?;
     tracing::info!("shutting down: leaving running turns for the next start");
     engine.shutdown().await;
     Ok(())
+}
+
+/// Who may enrol devices. A user-owned node belongs to its Tailscale user. A tagged node (a
+/// server joined by tag, with no user of its own) is told once with `--owner` and remembers it
+/// in `<home>/owner`; a later `--owner` that differs is refused rather than silently handing
+/// the server to someone else.
+fn owner(
+    home: &Path,
+    me: &nc_server::tailnet::SelfNode,
+    arg: Option<String>,
+) -> Result<String, Error> {
+    let file = home.join("owner");
+    let saved = std::fs::read_to_string(&file)
+        .ok()
+        .map(|s| s.trim().to_owned());
+    if me.tags.is_empty() {
+        if let Some(arg) = arg.filter(|a| *a != me.login) {
+            return Err(format!(
+                "this node belongs to {}; --owner {arg} doesn't match",
+                me.login
+            )
+            .into());
+        }
+        return Ok(me.login.clone());
+    }
+    match (saved, arg) {
+        (Some(s), Some(a)) if s != a => Err(format!("this server's owner is {s} ({}); refusing --owner {a}", file.display()).into()),
+        (Some(s), _) => Ok(s),
+        (None, Some(a)) => {
+            std::fs::write(&file, &a)?;
+            tracing::info!(owner = %a, tags = ?me.tags, "tagged node: recorded the owner");
+            Ok(a)
+        }
+        (None, None) => Err(format!(
+            "this node is tagged ({}) and has no user of its own; start it once with --owner <your tailnet login>",
+            me.tags.join(", ")
+        )
+        .into()),
+    }
 }
 
 async fn shutdown_signal() {
