@@ -19,6 +19,8 @@ pub struct SpawnConfig {
     /// The pinned binary, by absolute path. Never looked up on `PATH`.
     pub claude: PathBuf,
     pub cwd: PathBuf,
+    /// Extra directories the agent may work in (`--add-dir`).
+    pub add_dirs: Vec<PathBuf>,
     /// The provider account's directory, passed as `CLAUDE_CONFIG_DIR`. The macOS keychain item
     /// is keyed by this exact string, so the caller always passes the same canonical form.
     pub config_dir: PathBuf,
@@ -57,6 +59,9 @@ impl SpawnConfig {
             "--mcp-config",
             r#"{"mcpServers":{}}"#,
         ]);
+        for dir in &self.add_dirs {
+            cmd.arg("--add-dir").arg(dir);
+        }
         match &self.start {
             Start::New { session_id } => cmd.args(["--session-id", session_id]),
             Start::Resume { session_id } => cmd.args(["--resume", session_id]),
@@ -126,6 +131,7 @@ mod tests {
         let cfg = SpawnConfig {
             claude: "/nix/store/x-claude/bin/claude".into(),
             cwd: "/tmp".into(),
+            add_dirs: vec!["/src/lib".into()],
             config_dir: "/Users/me/.nix-code/accounts/a".into(),
             model: "haiku".into(),
             permission_mode: "default".into(),

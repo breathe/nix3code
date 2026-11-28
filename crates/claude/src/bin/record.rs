@@ -61,6 +61,7 @@ async fn main() {
             let cfg = SpawnConfig {
                 claude: claude.clone(),
                 cwd: scratch.clone(),
+                add_dirs: vec![],
                 config_dir: config_dir.clone(),
                 model: "haiku".into(),
                 permission_mode: "default".into(),

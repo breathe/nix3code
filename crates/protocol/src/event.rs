@@ -25,6 +25,9 @@ pub enum Event {
         /// The provider's session id, chosen up front so a crash before the first reply can
         /// still be resumed.
         provider_session_id: String,
+        /// Extra directories the agent may work in, beside the project's.
+        #[serde(default)]
+        add_dirs: Vec<String>,
     },
     TurnStarted {
         thread_id: String,

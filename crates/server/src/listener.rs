@@ -267,6 +267,7 @@ impl From<EngineError> for Fail {
     fn from(e: EngineError) -> Self {
         let code = match e {
             EngineError::NotFound(_) => ErrorCode::NotFound,
+            EngineError::Invalid(_) => ErrorCode::BadRequest,
             EngineError::Busy(_) => ErrorCode::Busy,
             EngineError::NotRunning(_) => ErrorCode::NotRunning,
             EngineError::Provider(_) => ErrorCode::Provider,
@@ -399,6 +400,27 @@ async fn run(
             ok(ops::Created {
                 id: e.create_thread(&a.project_id, &a.account_id, &a.title, &a.model)?,
             })
+        }
+        "thread.start" => {
+            let a: ops::ThreadStart = args(&cmd.body)?;
+            let (thread_id, turn_id) = e
+                .start_thread(
+                    std::path::Path::new(&a.path),
+                    &a.add_dirs,
+                    &a.account_id,
+                    &a.model,
+                    &a.text,
+                )
+                .await?;
+            ok(ops::Started { thread_id, turn_id })
+        }
+        "catalog" => {
+            let _: ops::Catalog = args(&cmd.body)?;
+            ok(e.catalog())
+        }
+        "fs.list" => {
+            let a: ops::FsList = args(&cmd.body)?;
+            ok(e.list_dir(a.path.as_deref().map(std::path::Path::new))?)
         }
         "thread.send" => {
             let a: ops::ThreadSend = args(&cmd.body)?;

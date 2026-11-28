@@ -37,6 +37,9 @@ pub struct Thread {
     pub title: String,
     pub model: String,
     pub provider_session_id: String,
+    /// Extra directories the agent may work in, beside the project's.
+    #[serde(default)]
+    pub add_dirs: Vec<String>,
     pub status: ThreadStatus,
     pub active_turn_id: Option<String>,
     /// Approvals waiting on the user.

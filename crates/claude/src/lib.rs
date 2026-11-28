@@ -3,6 +3,7 @@
 //! observed, and `docs/decisions.md` for the choices.
 
 mod assemble;
+pub mod catalog;
 pub mod events;
 mod session;
 mod spawn;

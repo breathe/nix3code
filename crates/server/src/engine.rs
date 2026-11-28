@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nc_claude::{Block, BlockKey, Decision, DeltaKind, Session, SpawnConfig, Start, Transport};
 use nc_protocol::{
-    Delta, Event, ItemKind, Outcome, Resolution, Shell, Stored, ThreadDetail, ToolCall,
+    Delta, Event, ItemKind, Outcome, Resolution, Shell, Stored, ThreadDetail, ToolCall, wire::ops,
 };
 use nc_store::Store;
 use tokio::sync::{broadcast, mpsc};
@@ -60,6 +60,8 @@ const CLEAN_SHUTDOWN: &str = "clean-shutdown";
 pub enum Error {
     Store(nc_store::Error),
     NotFound(String),
+    /// The request can't be done as asked.
+    Invalid(String),
     /// The thread already has a running turn.
     Busy(String),
     /// The thread has no running turn, or no such open request.
@@ -73,6 +75,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Store(e) => write!(f, "{e}"),
             Error::NotFound(what) => write!(f, "not found: {what}"),
+            Error::Invalid(why) => write!(f, "{why}"),
             Error::Busy(t) => write!(f, "thread {t} is already running a turn"),
             Error::NotRunning(what) => write!(f, "not running: {what}"),
             Error::Provider(e) => write!(f, "provider: {e}"),
@@ -253,9 +256,112 @@ impl Engine {
         Ok(id)
     }
 
+    /// What this server can run: each provider and the models its pinned CLI offers.
+    pub fn catalog(&self) -> ops::CatalogReply {
+        ops::CatalogReply {
+            host: hostname(),
+            providers: vec![ops::Provider {
+                kind: "claude".into(),
+                name: "Claude".into(),
+                default_model: nc_claude::catalog::DEFAULT_MODEL.into(),
+                models: nc_claude::catalog::models()
+                    .into_iter()
+                    .map(|m| ops::Model {
+                        id: m.id,
+                        name: m.name,
+                        description: m.description,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    /// The directories inside `path` (the home directory when `None`).
+    pub fn list_dir(&self, path: Option<&Path>) -> Result<ops::DirListing> {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+        let path = path.unwrap_or(&home);
+        if !path.is_absolute() {
+            return Err(Error::NotFound(format!(
+                "absolute path, got {}",
+                path.display()
+            )));
+        }
+        let mut dirs: Vec<String> = std::fs::read_dir(path)
+            .map_err(|e| Error::NotFound(format!("directory {}: {e}", path.display())))?
+            .filter_map(|e| e.ok())
+            // Follows symlinks, so a linked directory can be chosen too.
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        dirs.sort_by_key(|n| n.to_lowercase());
+        Ok(ops::DirListing {
+            path: path.to_string_lossy().into_owned(),
+            parent: path.parent().map(|p| p.to_string_lossy().into_owned()),
+            home: home.to_string_lossy().into_owned(),
+            dirs,
+        })
+    }
+
+    /// Start a thread with its first message. `path` becomes a project if it isn't one yet;
+    /// the title is the message's first line. Returns the thread and turn ids.
+    pub async fn start_thread(
+        &self,
+        path: &Path,
+        add_dirs: &[String],
+        account_id: &str,
+        model: &str,
+        text: &str,
+    ) -> Result<(String, String)> {
+        if text.trim().is_empty() {
+            return Err(Error::Invalid("a thread starts with a message".into()));
+        }
+        for dir in add_dirs {
+            let dir = Path::new(dir);
+            if !dir.is_absolute() || !dir.is_dir() {
+                return Err(Error::NotFound(format!("directory {}", dir.display())));
+            }
+        }
+        let wanted = path.to_string_lossy();
+        let existing = self
+            .shell()?
+            .projects
+            .into_iter()
+            .find(|p| p.path == wanted);
+        let project_id = match existing {
+            Some(p) => p.id,
+            None => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| wanted.clone().into_owned());
+                self.add_project(path, &name)?
+            }
+        };
+        let thread_id =
+            self.create_thread_in(&project_id, account_id, &title_of(text), model, add_dirs)?;
+        let turn_id = self.send(&thread_id, text).await?;
+        Ok((thread_id, turn_id))
+    }
+
     /// Add a Claude account. Its directory defaults to `<home>/accounts/<id>`; an existing one
     /// (already signed in) can be adopted instead.
     pub fn add_account(&self, label: &str, config_dir: Option<PathBuf>) -> Result<String> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(Error::Invalid("a login needs a name".into()));
+        }
+        // A provider and a login name identify an account: "Claude (work)".
+        if self
+            .shell()?
+            .accounts
+            .iter()
+            .any(|a| a.provider == "claude" && a.label == label)
+        {
+            return Err(Error::Invalid(format!(
+                "a Claude login named {label} already exists"
+            )));
+        }
         let id = new_id();
         let dir = config_dir.unwrap_or_else(|| self.inner.cfg.home.join("accounts").join(&id));
         if !dir.is_absolute() {
@@ -281,6 +387,17 @@ impl Engine {
         title: &str,
         model: &str,
     ) -> Result<String> {
+        self.create_thread_in(project_id, account_id, title, model, &[])
+    }
+
+    pub fn create_thread_in(
+        &self,
+        project_id: &str,
+        account_id: &str,
+        title: &str,
+        model: &str,
+        add_dirs: &[String],
+    ) -> Result<String> {
         let shell = self.shell()?;
         if !shell.projects.iter().any(|p| p.id == project_id) {
             return Err(Error::NotFound(format!("project {project_id}")));
@@ -296,6 +413,7 @@ impl Engine {
             title: title.to_owned(),
             model: model.to_owned(),
             provider_session_id: new_id(),
+            add_dirs: add_dirs.to_vec(),
         }])?;
         Ok(id)
     }
@@ -467,6 +585,7 @@ impl Engine {
         let mut cfg = SpawnConfig {
             claude: self.inner.cfg.claude.clone(),
             cwd: PathBuf::from(&project.path),
+            add_dirs: thread.add_dirs.iter().map(PathBuf::from).collect(),
             config_dir: PathBuf::from(&account.config_dir),
             model: thread.model.clone(),
             permission_mode: self.inner.cfg.permission_mode.clone(),
@@ -904,6 +1023,30 @@ fn materialize(inner: &Inner, thread_id: &str, st: &mut TurnState, item_id: &str
     );
 }
 
+/// A thread's title: the first line of its first message, kept short.
+fn title_of(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or_default().trim();
+    let mut title: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        title.push('…');
+    }
+    title
+}
+
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; gethostname writes a NUL-terminated name.
+    #[allow(unsafe_code)]
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..end]).into_owned();
+    if ok && !name.is_empty() {
+        name.trim_end_matches(".local").to_owned()
+    } else {
+        "server".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -932,6 +1075,7 @@ mod tests {
             title: String::new(),
             model: "haiku".into(),
             provider_session_id: "s".into(),
+            add_dirs: vec![],
             status: ThreadStatus::Idle,
             active_turn_id: None,
             pending_requests: 0,

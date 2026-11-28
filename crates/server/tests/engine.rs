@@ -489,3 +489,84 @@ async fn a_graceful_shutdown_mid_turn_is_continued_and_not_counted_as_a_crash() 
         "the marker is used once"
     );
 }
+
+#[tokio::test]
+async fn starting_a_thread_from_a_directory_and_a_message() {
+    let w = World::new("start");
+    let fake = Fake::default();
+    fake.script(vec![Step::Text("ok".into())]);
+    fake.script(vec![Step::Text("ok".into())]);
+    let e = w.engine(&fake);
+    let mut rx = e.subscribe();
+    let a = e.add_account("work", None).unwrap();
+    let extra = w.project.join("lib");
+    std::fs::create_dir_all(&extra).unwrap();
+    let extra = extra.to_string_lossy().into_owned();
+
+    let long = format!("Fix the flaky test {}\nand more detail", "x".repeat(80));
+    let (t, _) = e
+        .start_thread(&w.project, std::slice::from_ref(&extra), &a, "haiku", &long)
+        .await
+        .unwrap();
+    until(&mut rx, "the turn's end", turn_ended).await;
+    let shell = e.shell().unwrap();
+    assert_eq!(shell.projects.len(), 1);
+    assert_eq!(shell.projects[0].name, "project");
+    let thread = &shell.threads[0];
+    assert_eq!(thread.id, t);
+    assert_eq!(thread.add_dirs, [extra]);
+    assert_eq!(
+        thread.title.chars().count(),
+        61,
+        "60 characters and an ellipsis"
+    );
+    assert!(thread.title.starts_with("Fix the flaky test"));
+
+    // The same directory again reuses the project.
+    e.start_thread(&w.project, &[], &a, "haiku", "second")
+        .await
+        .unwrap();
+    assert_eq!(e.shell().unwrap().projects.len(), 1);
+
+    // Refusals: no message, a directory that isn't there, a second login of the same name.
+    assert!(
+        e.start_thread(&w.project, &[], &a, "haiku", "  ")
+            .await
+            .is_err()
+    );
+    assert!(
+        e.start_thread(&w.project, &["/nowhere/at/all".into()], &a, "haiku", "x")
+            .await
+            .is_err()
+    );
+    assert!(e.add_account("work", None).is_err());
+    assert!(e.add_account("home", None).is_ok());
+}
+
+#[test]
+fn the_catalog_and_directory_listing() {
+    let w = World::new("catalog");
+    let e = w.engine(&Fake::default());
+    let c = e.catalog();
+    assert_eq!(c.providers[0].kind, "claude");
+    assert!(c.providers[0].models.iter().any(|m| m.id == "haiku"));
+    assert!(
+        c.providers[0]
+            .models
+            .iter()
+            .any(|m| m.id == c.providers[0].default_model)
+    );
+
+    std::fs::create_dir_all(w.project.join("b")).unwrap();
+    std::fs::create_dir_all(w.project.join("A")).unwrap();
+    std::fs::create_dir_all(w.project.join(".hidden")).unwrap();
+    std::fs::write(w.project.join("file.txt"), "").unwrap();
+    let l = e.list_dir(Some(&w.project)).unwrap();
+    assert_eq!(l.dirs, ["A", "b"]);
+    assert_eq!(
+        l.parent.as_deref(),
+        w.project.parent().and_then(|p| p.to_str())
+    );
+    assert!(e.list_dir(Some(std::path::Path::new("relative"))).is_err());
+    assert!(e.list_dir(None).is_ok());
+}

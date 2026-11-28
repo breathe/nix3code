@@ -42,6 +42,7 @@ impl Shell {
                 title,
                 model,
                 provider_session_id,
+                add_dirs,
             } => self.threads.push(Thread {
                 id: thread_id.clone(),
                 project_id: project_id.clone(),
@@ -49,6 +50,7 @@ impl Shell {
                 title: title.clone(),
                 model: model.clone(),
                 provider_session_id: provider_session_id.clone(),
+                add_dirs: add_dirs.clone(),
                 status: ThreadStatus::Idle,
                 active_turn_id: None,
                 pending_requests: 0,

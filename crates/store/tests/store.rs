@@ -27,6 +27,7 @@ fn setup() -> Vec<Event> {
             title: "Fix the build".into(),
             model: "haiku".into(),
             provider_session_id: "s-1".into(),
+            add_dirs: vec![],
         },
     ]
 }

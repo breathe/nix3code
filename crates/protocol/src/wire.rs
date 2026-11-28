@@ -124,6 +124,67 @@ pub mod ops {
         pub model: String,
     }
 
+    /// Start a thread with its first message, in a directory on the server. The directory
+    /// becomes a project if it isn't one yet, and the title comes from the message.
+    /// → [`Started`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadStart {
+        pub path: String,
+        #[serde(default)]
+        pub add_dirs: Vec<String>,
+        pub account_id: String,
+        pub model: String,
+        pub text: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Started {
+        pub thread_id: String,
+        pub turn_id: String,
+    }
+
+    /// What this server can run. → [`CatalogReply`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+    pub struct Catalog {}
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct CatalogReply {
+        pub host: String,
+        pub providers: Vec<Provider>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Provider {
+        /// Matches [`crate::Account::provider`].
+        pub kind: String,
+        pub name: String,
+        pub default_model: String,
+        pub models: Vec<Model>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Model {
+        pub id: String,
+        pub name: String,
+        pub description: String,
+    }
+
+    /// The directories inside a directory on the server (`None`: the home directory), for
+    /// choosing where a thread runs. → [`DirListing`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+    pub struct FsList {
+        pub path: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DirListing {
+        pub path: String,
+        pub parent: Option<String>,
+        pub home: String,
+        /// Names, sorted, without hidden ones.
+        pub dirs: Vec<String>,
+    }
+
     /// → [`Created`] (the turn)
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct ThreadSend {

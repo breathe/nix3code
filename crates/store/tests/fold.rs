@@ -30,6 +30,7 @@ fn batches() -> Vec<Vec<Event>> {
             title: "one".into(),
             model: "haiku".into(),
             provider_session_id: "s".into(),
+            add_dirs: vec![],
         }],
         vec![Event::ThreadCreated {
             thread_id: "t2".into(),
@@ -38,6 +39,7 @@ fn batches() -> Vec<Vec<Event>> {
             title: "two".into(),
             model: "haiku".into(),
             provider_session_id: "s2".into(),
+            add_dirs: vec![],
         }],
         vec![
             Event::TurnStarted {

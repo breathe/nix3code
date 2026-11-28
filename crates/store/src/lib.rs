@@ -22,6 +22,7 @@ pub use trust::{Device, ENROLMENT_TTL_MS, Enrolment};
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_trust.sql"),
+    include_str!("migrations/003_add_dirs.sql"),
 ];
 
 #[derive(Debug)]
@@ -272,7 +273,7 @@ impl Store {
     fn threads<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Thread>> {
         let sql = format!(
             "SELECT id, project_id, account_id, title, model, provider_session_id, status, active_turn_id, last_seq, created_at, updated_at,
-               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending')
+               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending'), add_dirs
              FROM threads WHERE {filter}"
         );
         Ok(self
@@ -292,6 +293,7 @@ impl Store {
                     created_at: r.get(9)?,
                     updated_at: r.get(10)?,
                     pending_requests: r.get(11)?,
+                    add_dirs: json_col(r, 12)?.unwrap_or_default(),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -340,11 +342,12 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             title,
             model,
             provider_session_id,
+            add_dirs,
         } => {
             tx.execute(
-                "INSERT INTO threads (id, project_id, account_id, title, model, provider_session_id, status, last_seq, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?8, ?8)",
-                params![thread_id, project_id, account_id, title, model, provider_session_id, seq, at],
+                "INSERT INTO threads (id, project_id, account_id, title, model, provider_session_id, status, last_seq, created_at, updated_at, add_dirs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?8, ?8, ?9)",
+                params![thread_id, project_id, account_id, title, model, provider_session_id, seq, at, serde_json::to_string(add_dirs)?],
             )?;
         }
         Event::TurnStarted {
