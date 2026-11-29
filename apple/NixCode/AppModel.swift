@@ -178,7 +178,26 @@ final class AppModel {
         guard let core else { return nil }
         var id: String?
         await run { id = try await core.addAccount(hostId: host, label: label, configDir: configDir) }
+        // The new login, and whether it is signed in, arrive with the shell.
+        shell = core.shell()
         return id
+    }
+
+    /// What went wrong, for a view that says so itself rather than through the app's alert.
+    struct Failure: Error { let message: String }
+
+    func startSignIn(host: String, account: String) async -> Result<String, Failure> {
+        guard let core else { return .failure(Failure(message: "The app has no device key.")) }
+        do { return .success(try await core.startSignIn(hostId: host, accountId: account)) } catch { return .failure(Failure(message: "\(error)")) }
+    }
+
+    func finishSignIn(host: String, account: String, code: String) async -> Result<Bool, Failure> {
+        guard let core else { return .failure(Failure(message: "The app has no device key.")) }
+        do {
+            let signedIn = try await core.finishSignIn(hostId: host, accountId: account, code: code)
+            shell = core.shell()
+            return .success(signedIn)
+        } catch { return .failure(Failure(message: "\(error)")) }
     }
 
     private func run(_ action: () async throws -> Void) async {

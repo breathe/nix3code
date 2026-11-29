@@ -270,6 +270,26 @@ impl Client {
         .await
     }
 
+    /// Start the provider's sign-in for a login; returns the page to open.
+    pub async fn login_start(&self, account_id: &str) -> Result<String> {
+        let r: ops::LoginStarted = decode(
+            self.call("account.login.start", json!({ "account_id": account_id }))
+                .await?,
+        )?;
+        Ok(r.url)
+    }
+
+    /// Hand the sign-in the code its page showed.
+    pub async fn login_finish(&self, account_id: &str, code: &str) -> Result<ops::LoginState> {
+        decode(
+            self.call(
+                "account.login.finish",
+                json!({ "account_id": account_id, "code": code }),
+            )
+            .await?,
+        )
+    }
+
     pub async fn create_thread(
         &self,
         project_id: &str,

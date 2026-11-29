@@ -81,6 +81,12 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   is a provider switch with context handoff, not a resume.
 - Sign-in runs the provider's own login inside that account's directory, with the URL or device
   code shown in whichever client started it.
+  For Claude the server runs `claude auth login` in the directory (it needs no terminal),
+  hands the page it prints to the app, and writes the code that page ends with to its stdin.
+  `open` and `xdg-open` resolve to no-ops on that process's PATH, so no browser opens on the
+  server: the page opens on the device in the user's hand. Whether a login is signed in comes
+  from `claude auth status --json`, asked when a login is added, after a sign-in and at
+  start, and recorded as an event when it changes, so every client shows it.
 - The account directory starts empty: none of the user's global agents, skills, plugins or hooks
   load. Anything shared is opted into per account.
 - Accounts are a resource in the trust model: tokens carry the accounts they may use, and an
@@ -119,6 +125,10 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   Streamed text reaches the log in 100 ms batches, so a crash loses at most the last batch;
   the CLI doesn't keep a cut-short reply either, so the continuation redoes that part. Keeping `claude` alive across server restarts (a per-session holder
   process) is deferred.
+- An owner's enrolled device holds `right("*")`: every operation the server has, including
+  ones added after it enrolled, so a new operation never forces a device to enroll again.
+  Narrowing is still by appended checks, and operations the server doesn't know are refused
+  before the policy runs.
 - Enrollment: a device whose Tailscale login matches the server node's owner shows a short code;
   it is enrolled once `nix-code devices approve <code>` runs on the server host (a local write
   to the store, not a network auth path). Tagged nodes can't enroll as users. Enrollment runs on

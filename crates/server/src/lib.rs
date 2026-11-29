@@ -4,5 +4,6 @@
 pub mod engine;
 pub mod listener;
 pub mod tailnet;
+pub mod testkit;
 
 pub use engine::{Config, Engine, Error, Launcher, ProcessLauncher, Push};

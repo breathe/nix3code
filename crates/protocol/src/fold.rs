@@ -34,7 +34,19 @@ impl Shell {
                 provider: provider.clone(),
                 label: label.clone(),
                 config_dir: config_dir.clone(),
+                signed_in: None,
+                email: None,
             }),
+            Event::AccountChecked {
+                account_id,
+                signed_in,
+                email,
+            } => {
+                if let Some(a) = self.accounts.iter_mut().find(|a| &a.id == account_id) {
+                    a.signed_in = Some(*signed_in);
+                    a.email = email.clone();
+                }
+            }
             Event::ThreadCreated {
                 thread_id,
                 project_id,
@@ -248,6 +260,7 @@ impl ThreadDetail {
             }
             Event::ProjectAdded { .. }
             | Event::AccountAdded { .. }
+            | Event::AccountChecked { .. }
             | Event::ThreadCreated { .. } => {}
         }
     }

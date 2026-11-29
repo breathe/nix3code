@@ -138,6 +138,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     };
     let engine = Engine::open(cfg, Arc::new(ProcessLauncher))?;
     engine.recover().await?;
+    engine.check_accounts();
 
     let authority = root_key(&home.join("root.key"))?;
     let verifier = Verifier::new(authority.public(), unix_now());

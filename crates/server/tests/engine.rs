@@ -19,6 +19,15 @@ impl Launcher for FakeLauncher {
     fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
         Ok(self.0.launch(&cfg.start))
     }
+
+    fn auth(
+        &self,
+        _: &Config,
+        config_dir: &std::path::Path,
+        args: &[&str],
+    ) -> Option<tokio::process::Command> {
+        Some(nc_server::testkit::fake_auth(config_dir, args))
+    }
 }
 
 struct World {
@@ -526,6 +535,34 @@ async fn output_after_a_background_command_finishes_gets_its_own_turn() {
         .map(|i| (i.kind, i.text.as_str()))
         .collect();
     assert_eq!(second, [(ItemKind::AssistantText, "The build passed")]);
+}
+
+/// Signing a login in: the server runs the provider's sign-in, hands back its page, takes
+/// the code the page shows, and records that the login is signed in.
+#[tokio::test]
+async fn signing_a_login_in_with_the_code_from_its_page() {
+    let w = World::new("login");
+    let e = w.engine(&Fake::default());
+    let a = e.add_account("work", None).unwrap();
+    assert!(!e.check_account(&a).await.unwrap().signed_in);
+    assert_eq!(e.shell().unwrap().accounts[0].signed_in, Some(false));
+
+    // A wrong code leaves it signed out, and the attempt is over.
+    let url = e.login_start(&a).await.unwrap();
+    assert!(url.starts_with("https://claude.example/"), "{url}");
+    assert!(!e.login_finish(&a, "wrong").await.unwrap().signed_in);
+    assert!(e.login_finish(&a, "again").await.is_err());
+
+    e.login_start(&a).await.unwrap();
+    let state = e
+        .login_finish(&a, nc_server::testkit::GOOD_CODE)
+        .await
+        .unwrap();
+    assert!(state.signed_in);
+    assert_eq!(state.email.as_deref(), Some("fixture@example.com"));
+    let account = &e.shell().unwrap().accounts[0];
+    assert_eq!(account.signed_in, Some(true));
+    assert_eq!(account.email.as_deref(), Some("fixture@example.com"));
 }
 
 #[tokio::test]

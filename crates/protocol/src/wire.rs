@@ -115,6 +115,37 @@ pub mod ops {
         pub config_dir: Option<String>,
     }
 
+    /// Ask the provider whether the login is signed in. → [`LoginState`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct AccountCheck {
+        pub account_id: String,
+    }
+
+    /// Start the provider's own sign-in for this login, on the server. → [`LoginStarted`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct AccountLoginStart {
+        pub account_id: String,
+    }
+
+    /// The page to sign in on, in any browser. It ends by showing a code.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct LoginStarted {
+        pub url: String,
+    }
+
+    /// Hand the sign-in the code its page showed. → [`LoginState`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct AccountLoginFinish {
+        pub account_id: String,
+        pub code: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct LoginState {
+        pub signed_in: bool,
+        pub email: Option<String>,
+    }
+
     /// → [`Created`]
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct ThreadCreate {

@@ -66,7 +66,22 @@ final class Walkthrough: XCTestCase {
         name.tap()
         name.typeText("phone")
         app.buttons["login.add"].tap()
-        gone(name)
+
+        // A new login signs in: a wrong code is refused, the right one finishes it.
+        let code = app.textFields["signin.code"]
+        wait(code)
+        shot("sign-in")
+        code.tap()
+        code.typeText("wrong")
+        app.buttons["signin.finish"].tap()
+        wait(app.staticTexts["Claude didn't accept that code."])
+        shot("sign-in-refused")
+        app.buttons["Start again"].tap()
+        wait(code)
+        code.tap()
+        code.typeText("good-code")
+        app.buttons["signin.finish"].tap()
+        gone(code)
         wait(button(containing: "Claude (phone)"))
 
         button(containing: "model", identifier: "draft.model").tap()
@@ -154,7 +169,21 @@ final class Walkthrough: XCTestCase {
         name.click()
         name.typeText("desk")
         app.buttons["login.add"].click()
-        gone(name)
+
+        let code = app.textFields["signin.code"]
+        wait(code)
+        shot("sign-in")
+        code.click()
+        code.typeText("wrong")
+        app.buttons["signin.finish"].click()
+        wait(app.staticTexts["Claude didn't accept that code."])
+        shot("sign-in-refused")
+        app.buttons["Start again"].click()
+        wait(code)
+        code.click()
+        code.typeText("good-code")
+        app.buttons["signin.finish"].click()
+        gone(code)
 
         app.menuButtons["draft.model"].click()
         shot("model-menu")

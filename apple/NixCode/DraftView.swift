@@ -11,6 +11,7 @@ struct DraftView: View {
     @State private var addDirs: [String] = []
     @State private var picking: Picking?
     @State private var addingLogin = false
+    @State private var signingIn = false
 
     private enum Picking: Identifiable {
         case directory, extra
@@ -38,6 +39,9 @@ struct DraftView: View {
         .navigationTitle("New thread")
         .inlineTitle()
         .sheet(isPresented: $addingLogin) { AddLoginSheet(host: hostId, hostName: hostName) { account = $0 } }
+        .sheet(isPresented: $signingIn) {
+            if let chosenAccount { SignInView(host: hostId, account: chosenAccount.id, name: chosenAccount.name) }
+        }
         .onAppear(perform: defaults)
         .onChange(of: model.shell) { defaults() }
         .onChange(of: model.hosts) { defaults() }
@@ -124,9 +128,13 @@ struct DraftView: View {
             ForEach(accounts, id: \.id) { a in
                 Button { account = a.id } label: {
                     if a.id == account { Label(a.name, systemImage: "checkmark") } else { Text(a.name) }
+                    if !a.signedIn { Text("signed out") } else if let email = a.email { Text(email) }
                 }
             }
             if !accounts.isEmpty { Divider() }
+            if let chosenAccount, !chosenAccount.signedIn {
+                Button("Sign in to \(chosenAccount.name)…") { signingIn = true }
+            }
             Button("Add a login…") { addingLogin = true }
         } label: {
             Label(chosenAccount?.name ?? "Add a login", systemImage: "person.crop.circle")
@@ -158,7 +166,8 @@ struct DraftView: View {
     private var missing: String? {
         if host == nil { return "Choose the host to run on." }
         if directory.isEmpty { return "Choose the folder on \(hostName) to work in." }
-        if chosenAccount == nil { return "Add a login to run the thread with." }
+        guard let chosenAccount else { return "Add a login to run the thread with." }
+        if !chosenAccount.signedIn { return "\(chosenAccount.name) is signed out. Sign in from its menu." }
         if chosenModel == nil { return "Waiting for \(hostName) to say which models it has…" }
         return nil
     }
@@ -177,60 +186,5 @@ struct DraftView: View {
         if chosenModel == nil, let provider { modelId = provider.defaultModel }
         if directory.isEmpty, let recent = model.shell?.threads.first(where: { $0.info.hostId == hostId })?.info.projectPath,
            !recent.isEmpty { directory = recent }
-    }
-}
-
-/// Add a login: a provider account under a name of your choosing.
-struct AddLoginSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    let host: String
-    let hostName: String
-    let added: (String) -> Void
-    @State private var label = ""
-    @State private var existing = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Add a Claude login").font(.headline)
-            Text("A login is a Claude account under a name you choose, such as “work” or “home”. Threads show it as Claude (\(label.isEmpty ? "name" : label)).")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            // Not a Form: on the phone that hides the field names and fills the sheet with grey.
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
-                GridRow {
-                    Text("Name").gridColumnAlignment(.trailing)
-                    TextField("Name", text: $label, prompt: Text("work"))
-                        .accessibilityIdentifier("login.name")
-                }
-                GridRow {
-                    Text("Signed-in folder")
-                    TextField("Signed-in folder", text: $existing, prompt: Text("optional, on \(hostName)"))
-                        .accessibilityIdentifier("login.folder")
-                }
-            }
-            .textFieldStyle(.roundedBorder)
-            .noAutocapitalization()
-            Text("Leave the folder empty to create a new one, then sign in on \(hostName) with\nCLAUDE_CONFIG_DIR=<folder> claude auth login")
-                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Add") {
-                    Task {
-                        let dir = existing.trimmingCharacters(in: .whitespaces)
-                        if let id = await model.addAccount(host: host, label: label, configDir: dir.isEmpty ? nil : dir) {
-                            added(id)
-                            dismiss()
-                        }
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(label.trimmingCharacters(in: .whitespaces).isEmpty)
-                .accessibilityIdentifier("login.add")
-            }
-        }
-        .padding(20)
-        .panelSize(width: 460, height: nil)
-        .presentationDetents([.medium])
     }
 }

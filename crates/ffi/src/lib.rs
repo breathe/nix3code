@@ -415,6 +415,28 @@ impl Core {
         Ok(on_runtime(async move { c.add_account(&label, config_dir.as_deref()).await }).await?)
     }
 
+    /// Start signing a login in to its provider, on its host. Returns the page to open in any
+    /// browser; it ends by showing a code for [`Core::finish_sign_in`].
+    pub async fn start_sign_in(&self, host_id: String, account_id: String) -> Result<String> {
+        let c = self.host(&host_id)?.client.clone();
+        Ok(on_runtime(async move { c.login_start(&account_id).await }).await?)
+    }
+
+    /// Give the sign-in its code. True once the login is signed in.
+    pub async fn finish_sign_in(
+        &self,
+        host_id: String,
+        account_id: String,
+        code: String,
+    ) -> Result<bool> {
+        let c = self.host(&host_id)?.client.clone();
+        Ok(
+            on_runtime(async move { c.login_finish(&account_id, &code).await })
+                .await?
+                .signed_in,
+        )
+    }
+
     /// Start a thread on a host with its first message. Returns the thread's id.
     pub async fn start_thread(
         &self,
@@ -587,6 +609,10 @@ pub struct AccountView {
     pub label: String,
     /// "Claude (work)".
     pub name: String,
+    /// False when the provider says this login is signed out, so threads can't run with it.
+    /// A login that hasn't been checked yet counts as signed in.
+    pub signed_in: bool,
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -842,6 +868,8 @@ fn shell_view(s: &nc_protocol::Shell, host: &Host) -> ShellView {
                 provider: a.provider.clone(),
                 label: a.label.clone(),
                 name: account_name(a, catalog),
+                signed_in: a.signed_in.unwrap_or(true),
+                email: a.email.clone(),
             })
             .collect(),
     }

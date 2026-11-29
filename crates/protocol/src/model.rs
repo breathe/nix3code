@@ -18,6 +18,11 @@ pub struct Account {
     pub provider: String,
     pub label: String,
     pub config_dir: String,
+    /// Whether the provider says this login is signed in; `None` until it has been asked.
+    #[serde(default)]
+    pub signed_in: Option<bool>,
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -106,6 +106,50 @@ fn a_right_the_token_lacks_is_refused() {
     ));
 }
 
+/// An owner's device holds every right, including operations added after it enrolled; a
+/// holder can still narrow it, and operations the server doesn't have stay refused.
+#[test]
+fn an_owner_token_allows_every_operation_and_still_narrows() {
+    let c = case();
+    let token = c
+        .auth
+        .issue(ME, &c.device.public_key(), nc_trust::ALL_RIGHTS)
+        .unwrap();
+    for name in OPERATIONS {
+        let o = op(name, Some("t1"));
+        assert_eq!(
+            send(&c, &token, &signed(&c, &c.device, &token, &o), &me(), &o).unwrap(),
+            ME,
+            "{name}"
+        );
+    }
+    let unknown = op("server.shutdown", None);
+    assert!(matches!(
+        send(
+            &c,
+            &token,
+            &signed(&c, &c.device, &token, &unknown),
+            &me(),
+            &unknown,
+        ),
+        Err(Refusal::UnknownOperation(_))
+    ));
+    let narrow = attenuate(
+        &token,
+        c.auth.public(),
+        &[Restriction::Operations(vec!["thread.subscribe".into()])],
+    )
+    .unwrap();
+    let o = op("thread.send", Some("t1"));
+    denied(send(
+        &c,
+        &narrow,
+        &signed(&c, &c.device, &narrow, &o),
+        &me(),
+        &o,
+    ));
+}
+
 #[test]
 fn unknown_operations_are_refused_before_the_policy() {
     let c = case();

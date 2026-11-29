@@ -29,6 +29,15 @@ impl Launcher for FakeLauncher {
     fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
         Ok(self.0.launch(&cfg.start))
     }
+
+    fn auth(
+        &self,
+        _: &Config,
+        config_dir: &std::path::Path,
+        args: &[&str],
+    ) -> Option<tokio::process::Command> {
+        Some(nc_server::testkit::fake_auth(config_dir, args))
+    }
 }
 
 struct Me;

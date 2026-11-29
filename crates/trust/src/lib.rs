@@ -35,6 +35,9 @@ pub const OPERATIONS: &[&str] = &[
     "thread.unsubscribe",
     "project.add",
     "account.add",
+    "account.check",
+    "account.login.start",
+    "account.login.finish",
     "thread.create",
     "thread.start",
     "catalog",
@@ -43,6 +46,10 @@ pub const OPERATIONS: &[&str] = &[
     "thread.interrupt",
     "request.respond",
 ];
+
+/// The rights of an owner's enrolled device: everything, so a server that gains an operation
+/// doesn't strand the devices already enrolled.
+pub const ALL_RIGHTS: &[&str] = &["*"];
 
 /// What a device without a token may do: enroll, nothing else.
 pub const ENROLL_OPERATIONS: &[&str] = &["enroll.start", "enroll.poll"];
@@ -53,6 +60,9 @@ pub const POLICY: &str = r#"
 // service tokens (not in phase 1), so there is no rule that lets a tag stand in for a user.
 peer_ok($u) <- user($u), peer_user($u);
 allow if user($u), peer_ok($u), device($k), request_key($k), operation($op), right($op);
+// An enrolled owner device holds `right("*")`: every operation the server has, including ones
+// added after the token was issued. Appended checks still narrow it.
+allow if user($u), peer_ok($u), device($k), request_key($k), right("*");
 deny if true;
 "#;
 
@@ -125,7 +135,8 @@ impl Authority {
         self.root.public()
     }
 
-    /// The token for an enrolled device: its user, its key, and its rights. The binding to the
+    /// The token for an enrolled device: its user, its key, and its rights (`ALL_RIGHTS` for the
+    /// owner's own devices). The binding to the
     /// key is a check in the token itself, so no verifier policy can drop it.
     pub fn issue(&self, user: &str, device_key: &[u8], rights: &[&str]) -> Result<String, Refusal> {
         let rights: String = rights

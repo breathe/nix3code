@@ -53,14 +53,15 @@
         "SWIFT_VERSION": "6.0",
         "TARGETED_DEVICE_FAMILY": "1,2",
       },
-    },
-    {
+    }, {
       "name": "NixCodeUITests",
       "id": "NIXCODEUITESTSTARGET",
       "product": "Products/NixCodeUITests.xctest",
       "product-type": "bundle.ui-testing",
       "test-host-target": "NixCode",
-      "dependencies": [ "NixCode" ],
+      "dependencies": [
+        "NixCode",
+      ],
       "build-phases": [
         "compile-sources",
         "frameworks",

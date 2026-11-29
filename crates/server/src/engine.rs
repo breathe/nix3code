@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,6 +17,7 @@ use nc_protocol::{
     Delta, Event, ItemKind, Outcome, Resolution, Shell, Stored, ThreadDetail, ToolCall, wire::ops,
 };
 use nc_store::Store;
+use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc};
 
 /// Sent as the user message of a turn that continues one cut short by a restart.
@@ -31,6 +33,12 @@ const FLUSH_EVERY: Duration = Duration::from_millis(100);
 /// Starts provider processes. Tests pass a fake.
 pub trait Launcher: Send + Sync + 'static {
     fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport>;
+
+    /// `claude auth <args>` for the login in `config_dir`, ready to spawn with piped stdin
+    /// and stdout. `None` when there is no real CLI to ask (most tests).
+    fn auth(&self, _cfg: &Config, _config_dir: &Path, _args: &[&str]) -> Option<Command> {
+        None
+    }
 }
 
 pub struct ProcessLauncher;
@@ -39,7 +47,50 @@ impl Launcher for ProcessLauncher {
     fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
         cfg.spawn()
     }
+
+    fn auth(&self, cfg: &Config, config_dir: &Path, args: &[&str]) -> Option<Command> {
+        let mut cmd = Command::new(&cfg.claude);
+        cmd.arg("auth").args(args).env_clear();
+        for (k, v) in nc_claude::child_env(&cfg.env) {
+            // `open` and `xdg-open` resolve to no-ops first: the sign-in page is shown by the
+            // app that asked, not opened in a browser on the server.
+            if k == "PATH" {
+                cmd.env("PATH", format!("{}:{v}", shims(&cfg.home).display()));
+            } else {
+                cmd.env(k, v);
+            }
+        }
+        cmd.env("CLAUDE_CONFIG_DIR", config_dir);
+        Some(cmd)
+    }
 }
+
+fn shims(home: &Path) -> PathBuf {
+    home.join("shims")
+}
+
+/// Write the no-op browser openers `claude auth login` finds first on its PATH.
+fn write_shims(home: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = shims(home);
+    std::fs::create_dir_all(&dir)?;
+    for name in ["open", "xdg-open"] {
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// A `claude auth login` waiting for the code its page shows.
+struct Login {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    /// Held so the process can keep writing.
+    _stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Config {
     /// nix-code's home: the database and the account directories live here.
@@ -122,6 +173,8 @@ struct Inner {
     runs: Mutex<HashMap<String, Arc<Session>>>,
     /// Set by a graceful shutdown: provider exits are expected, not failures.
     shutting_down: AtomicBool,
+    /// Sign-ins in progress, by account.
+    logins: tokio::sync::Mutex<HashMap<String, Login>>,
 }
 
 fn now_ms() -> i64 {
@@ -140,6 +193,7 @@ impl Engine {
     pub fn open(cfg: Config, launcher: Arc<dyn Launcher>) -> Result<Engine> {
         std::fs::create_dir_all(&cfg.home)?;
         let store = Store::open(&cfg.home.join("state.sqlite"))?;
+        write_shims(&cfg.home)?;
         Ok(Engine {
             inner: Arc::new(Inner {
                 cfg,
@@ -148,6 +202,7 @@ impl Engine {
                 pushes: broadcast::channel(8192).0,
                 runs: Mutex::default(),
                 shutting_down: AtomicBool::new(false),
+                logins: tokio::sync::Mutex::default(),
             }),
         })
     }
@@ -384,6 +439,130 @@ impl Engine {
             config_dir: dir.to_string_lossy().into_owned(),
         }])?;
         Ok(id)
+    }
+
+    fn account(&self, id: &str) -> Result<nc_protocol::Account> {
+        self.shell()?
+            .accounts
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| Error::NotFound(format!("account {id}")))
+    }
+
+    /// Ask the provider whether a login is signed in, and record the answer if it changed.
+    pub async fn check_account(&self, id: &str) -> Result<ops::LoginState> {
+        let account = self.account(id)?;
+        let known = ops::LoginState {
+            signed_in: account.signed_in.unwrap_or(false),
+            email: account.email.clone(),
+        };
+        let dir = Path::new(&account.config_dir);
+        let Some(mut cmd) = self
+            .inner
+            .launcher
+            .auth(&self.inner.cfg, dir, &["status", "--json"])
+        else {
+            return Ok(known);
+        };
+        cmd.stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(AUTH_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| Error::Provider("claude auth status did not answer".into()))??;
+        let status = nc_claude::auth::parse_status(&String::from_utf8_lossy(&out.stdout));
+        let state = ops::LoginState {
+            signed_in: status.signed_in,
+            email: status.email,
+        };
+        if account.signed_in != Some(state.signed_in) || account.email != state.email {
+            self.inner.append(vec![Event::AccountChecked {
+                account_id: id.to_owned(),
+                signed_in: state.signed_in,
+                email: state.email.clone(),
+            }])?;
+        }
+        Ok(state)
+    }
+
+    /// Check every login, in the background (at start).
+    pub fn check_accounts(&self) {
+        let Ok(shell) = self.shell() else { return };
+        for account in shell.accounts {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = engine.check_account(&account.id).await {
+                    tracing::warn!(error = %e, login = %account.label, "sign-in check failed");
+                }
+            });
+        }
+    }
+
+    /// Start the provider's sign-in for a login and return the page to open. The process
+    /// waits for the code that page ends with; see [`Engine::login_finish`].
+    pub async fn login_start(&self, id: &str) -> Result<String> {
+        use tokio::io::AsyncBufReadExt as _;
+        let account = self.account(id)?;
+        let dir = Path::new(&account.config_dir);
+        let Some(mut cmd) = self.inner.launcher.auth(&self.inner.cfg, dir, &["login"]) else {
+            return Err(Error::Invalid("this server can't sign in to Claude".into()));
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let mut lines =
+            tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+        let find = async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(url) = nc_claude::auth::find_url(&line) {
+                    return Some(url.to_owned());
+                }
+            }
+            None
+        };
+        let url = tokio::time::timeout(AUTH_TIMEOUT, find)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| Error::Provider("claude auth login gave no sign-in page".into()))?;
+        // Replacing an earlier attempt drops it, which kills its process.
+        self.inner.logins.lock().await.insert(
+            id.to_owned(),
+            Login {
+                child,
+                stdin,
+                _stdout: lines,
+            },
+        );
+        Ok(url)
+    }
+
+    /// Give the waiting sign-in its code, let it finish, and say whether the login is now
+    /// signed in.
+    pub async fn login_finish(&self, id: &str, code: &str) -> Result<ops::LoginState> {
+        use tokio::io::AsyncWriteExt as _;
+        let login = self.inner.logins.lock().await.remove(id);
+        let Some(mut login) = login else {
+            return Err(Error::Invalid(
+                "no sign-in is waiting for a code; start again".into(),
+            ));
+        };
+        login
+            .stdin
+            .write_all(format!("{}\n", code.trim()).as_bytes())
+            .await?;
+        login.stdin.flush().await?;
+        // It exits once it has stored the credentials (or refused the code).
+        if tokio::time::timeout(AUTH_TIMEOUT, login.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = login.child.kill().await;
+        }
+        self.check_account(id).await
     }
 
     pub fn create_thread(

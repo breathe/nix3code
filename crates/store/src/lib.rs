@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003_add_dirs.sql"),
     include_str!("migrations/004_enrollments.sql"),
     include_str!("migrations/005_turn_origin.sql"),
+    include_str!("migrations/006_account_sign_in.sql"),
 ];
 
 #[derive(Debug)]
@@ -186,7 +187,7 @@ impl Store {
         let accounts = self
             .conn
             .prepare(
-                "SELECT id, provider, label, config_dir FROM accounts ORDER BY created_at, id",
+                "SELECT id, provider, label, config_dir, signed_in, email FROM accounts ORDER BY created_at, id",
             )?
             .query_map([], |r| {
                 Ok(Account {
@@ -194,6 +195,8 @@ impl Store {
                     provider: r.get(1)?,
                     label: r.get(2)?,
                     config_dir: r.get(3)?,
+                    signed_in: r.get(4)?,
+                    email: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -336,6 +339,16 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             tx.execute(
                 "INSERT INTO accounts (id, provider, label, config_dir, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![account_id, provider, label, config_dir, at],
+            )?;
+        }
+        Event::AccountChecked {
+            account_id,
+            signed_in,
+            email,
+        } => {
+            tx.execute(
+                "UPDATE accounts SET signed_in = ?2, email = ?3 WHERE id = ?1",
+                params![account_id, signed_in, email],
             )?;
         }
         Event::ThreadCreated {

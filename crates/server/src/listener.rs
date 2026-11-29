@@ -18,9 +18,7 @@ use nc_protocol::wire::{
     COMMAND_METHOD, Command, ErrorCode, ServerFrame, UPGRADE_METHOD, WS_PATH, header, ops,
 };
 use nc_protocol::{Event, Stored};
-use nc_trust::{
-    Authority, ENROLL_OPERATIONS, OPERATIONS, Operation, Peer, Proof, Refusal, Verifier, unix_now,
-};
+use nc_trust::{Authority, ENROLL_OPERATIONS, Operation, Peer, Proof, Refusal, Verifier, unix_now};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
@@ -391,9 +389,24 @@ async fn run(
         }
         "account.add" => {
             let a: ops::AccountAdd = args(&cmd.body)?;
-            ok(ops::Created {
-                id: e.add_account(&a.label, a.config_dir.map(Into::into))?,
+            let id = e.add_account(&a.label, a.config_dir.map(Into::into))?;
+            // An adopted directory may already be signed in; say so from the start.
+            let _ = e.check_account(&id).await;
+            ok(ops::Created { id })
+        }
+        "account.check" => {
+            let a: ops::AccountCheck = args(&cmd.body)?;
+            ok(e.check_account(&a.account_id).await?)
+        }
+        "account.login.start" => {
+            let a: ops::AccountLoginStart = args(&cmd.body)?;
+            ok(ops::LoginStarted {
+                url: e.login_start(&a.account_id).await?,
             })
+        }
+        "account.login.finish" => {
+            let a: ops::AccountLoginFinish = args(&cmd.body)?;
+            ok(e.login_finish(&a.account_id, &a.code).await?)
         }
         "thread.create" => {
             let a: ops::ThreadCreate = args(&cmd.body)?;
@@ -511,7 +524,7 @@ fn enroll_poll(server: &Server, caller: &Caller, a: ops::EnrollPoll) -> Result<V
     }
     let token = server
         .authority
-        .issue(&e.user, &e.device_key, OPERATIONS)
+        .issue(&e.user, &e.device_key, nc_trust::ALL_RIGHTS)
         .map_err(|r| Fail(ErrorCode::Internal, r.to_string()))?;
     let ids = nc_trust::revocation_ids(&token, server.authority.public())
         .map_err(|r| Fail(ErrorCode::Internal, r.to_string()))?;

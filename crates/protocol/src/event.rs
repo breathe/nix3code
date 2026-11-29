@@ -16,6 +16,13 @@ pub enum Event {
         label: String,
         config_dir: String,
     },
+    /// The provider said whether this login is signed in (asked when it is added, after a
+    /// sign-in, and when the server starts). Recorded only when the answer changes.
+    AccountChecked {
+        account_id: String,
+        signed_in: bool,
+        email: Option<String>,
+    },
     ThreadCreated {
         thread_id: String,
         project_id: String,
@@ -99,7 +106,7 @@ impl Event {
     pub fn thread_id(&self) -> Option<&str> {
         use Event::*;
         match self {
-            ProjectAdded { .. } | AccountAdded { .. } => None,
+            ProjectAdded { .. } | AccountAdded { .. } | AccountChecked { .. } => None,
             ThreadCreated { thread_id, .. }
             | TurnStarted { thread_id, .. }
             | ItemStarted { thread_id, .. }
@@ -118,6 +125,7 @@ impl Event {
         match self {
             ProjectAdded { .. } => "project_added",
             AccountAdded { .. } => "account_added",
+            AccountChecked { .. } => "account_checked",
             ThreadCreated { .. } => "thread_created",
             TurnStarted { .. } => "turn_started",
             ItemStarted { .. } => "item_started",
