@@ -11,9 +11,12 @@ final class Walkthrough: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
         app.launchEnvironment["NIX_CODE_AUTO_ENROLL"] = env["NIX_CODE_SERVERS"] ?? ""
+        // On the Mac, a scratch data directory: never the user's own enrollments.
+        if let data = env["NIX_CODE_APP_DATA"] { app.launchEnvironment["NIX_CODE_APP_DATA"] = data }
         app.launch()
     }
 
+    #if os(iOS)
     @MainActor
     func testWalkthrough() throws {
         // The list, with threads from both hosts.
@@ -104,6 +107,86 @@ final class Walkthrough: XCTestCase {
         shot("forgotten")
     }
 
+    #else
+    /// The same journey on the Mac, where menus, the folder popover and the host's context
+    /// menu are different controls.
+    @MainActor
+    func testWalkthrough() throws {
+        wait(app.staticTexts["Waiting on you"], 40)
+        wait(button(containing: "Upgrade the kernel module build"))
+        shot("list")
+
+        button(containing: "Install the server as a launchd service").click()
+        wait(app.buttons["Allow"])
+        shot("approval")
+        app.buttons["Allow"].click()
+        gone(app.buttons["Allow"])
+        shot("approved")
+
+        app.buttons["New Thread"].firstMatch.click()
+        wait(app.staticTexts["What should Claude work on?"])
+        shot("draft")
+
+        app.menuButtons["draft.host"].click()
+        shot("host-menu")
+        app.menuItems.containing(NSPredicate(format: "title CONTAINS %@", "macbook")).firstMatch.click()
+
+        app.buttons["draft.folder"].click()
+        let path = app.textFields["Path on macbook"]
+        wait(path)
+        shot("folders")
+        app.buttons["Home folder"].click()
+        wait(app.buttons["folder.src"])
+        app.buttons["folder.src"].click()
+        wait(app.buttons["folder.website"])
+        app.buttons["folder.website"].click()
+        wait(app.buttons["Choose website"])
+        shot("folders-website")
+        app.buttons["Choose website"].click()
+        gone(path)
+
+        app.menuButtons["draft.login"].click()
+        shot("login-menu")
+        app.menuItems["Add a login…"].click()
+        let name = app.textFields["login.name"]
+        wait(name)
+        shot("add-login")
+        name.click()
+        name.typeText("desk")
+        app.buttons["login.add"].click()
+        gone(name)
+
+        app.menuButtons["draft.model"].click()
+        shot("model-menu")
+        app.menuItems.containing(NSPredicate(format: "title CONTAINS %@", "Haiku")).firstMatch.click()
+        shot("draft-filled")
+
+        let message = app.textFields["Describe the task…"].exists ? app.textFields["Describe the task…"] : app.textViews.firstMatch
+        message.click()
+        message.typeText("Say hi")
+        app.buttons["Send"].click()
+        wait(app.staticTexts["ok"], 20)
+        shot("sent")
+
+        let second = app.staticTexts["max-framework"].firstMatch
+        wait(second)
+        second.rightClick()
+        shot("host-context")
+        app.menuItems.containing(NSPredicate(format: "title CONTAINS %@", "Forget max-framework")).firstMatch.click()
+        wait(app.buttons["Forget"])
+        shot("forget-confirm")
+        app.buttons["Forget"].click()
+        gone(button(containing: "Upgrade the kernel module build"))
+        shot("forgotten")
+
+        button(containing: "Add a host").click()
+        wait(app.staticTexts["Add a host"])
+        shot("add-host")
+        app.buttons["Cancel"].click()
+        gone(app.staticTexts["Add a host"])
+    }
+    #endif
+
     // MARK: Helpers
 
     private var hostMenu: XCUIElement { app.buttons["draft.host"] }
@@ -128,15 +211,23 @@ final class Walkthrough: XCTestCase {
         }
     }
 
+    #if os(iOS)
     private func back() {
         app.navigationBars.buttons.element(boundBy: 0).tap()
     }
+    #endif
 
     /// Saves the screen as `<NIX_CODE_SHOTS>/NN-name.png`.
     private func shot(_ name: String) {
         step += 1
         guard let dir = env["NIX_CODE_SHOTS"] else { return }
         let file = URL(fileURLWithPath: dir).appendingPathComponent(String(format: "%02d-%@.png", step, name))
-        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: file)
+        // On the Mac only the app's own window: never the rest of the screen.
+        #if os(macOS)
+        let image = app.windows.firstMatch.screenshot()
+        #else
+        let image = XCUIScreen.main.screenshot()
+        #endif
+        try? image.pngRepresentation.write(to: file)
     }
 }

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Click through the Mac app against the fixture servers (fake Claude, canned threads). A UI
+# test does the clicking and saves a picture of the app's window at each step.
+#
+#   scripts/test-mac
+#
+# Pictures land in apple/build/renders/mac-walk/NN-<step>.png. Unlike scripts/test-ios this
+# drives the real pointer and keyboard for about a minute, and needs the screen unlocked. The
+# app runs on a scratch data directory, never your own.
+set -euo pipefail
+[ -n "${NIX_CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
+cd "$(dirname "$0")/.."
+
+shots="$PWD/apple/build/renders/mac-walk"
+work=$(mktemp -d)
+port=7393
+rm -rf "$shots" && mkdir -p "$shots"
+
+scripts/build-apple >/dev/null
+cargo build -q -p nc-server --example fixture
+
+server_pid= server2_pid=
+cleanup() {
+  [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
+  [ -n "$server2_pid" ] && kill "$server2_pid" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+target/debug/examples/fixture "$work/home" $port macbook >"$work/server.log" 2>&1 &
+server_pid=$!
+target/debug/examples/fixture "$work/home2" $((port - 1)) max-framework small >"$work/server2.log" 2>&1 &
+server2_pid=$!
+for log in server.log server2.log; do
+  for _ in $(seq 1 120); do grep -q ready "$work/$log" && break; sleep 0.25; done
+  grep -q ready "$work/$log" || { cat "$work/$log" >&2; exit 1; }
+done
+
+cd apple
+TEST_RUNNER_NIX_CODE_SERVERS="127.0.0.1:$port,127.0.0.1:$((port - 1))" TEST_RUNNER_NIX_CODE_SHOTS="$shots" \
+  TEST_RUNNER_NIX_CODE_APP_DATA="$work/app" \
+  xcodebuild test -project NixCode.xcodeproj -scheme NixCode -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath DerivedData -only-testing:NixCodeUITests 2>&1 \
+  | grep -E "error:|Test Case|never appeared|still there|\*\* TEST|Executed" || true
+ls "$shots"
