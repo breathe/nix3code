@@ -91,7 +91,7 @@ final class AppModel {
     /// NIX_CODE_OPEN picks what a test run shows: a thread by title, or `+` for a new thread.
     private var opened = false
     private func openRequested() {
-        guard !opened, let want = env["NIX_CODE_OPEN"], let shell else { return }
+        guard !opened, let want = env["NIX_CODE_OPEN"], !want.isEmpty, let shell else { return }
         if want == "+" {
             opened = true
             composing = true

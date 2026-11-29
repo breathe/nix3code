@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Screenshot the iPhone app in a simulator of its own, against the fixture servers (fake
+# Claude, canned threads). The simulator runs headless, so this works with the screen locked.
+#
+#   scripts/render-ios [screen...]     default: the list, a few threads and the draft
+#
+# A screen is a thread title prefix, `+` for the new-thread draft, or `list`. Images land in
+# apple/build/renders/ios-<name>.png.
+set -euo pipefail
+[ -n "${NIX_CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
+cd "$(dirname "$0")/.."
+
+out=apple/build/renders
+work=$(mktemp -d)
+port=7397
+bundle=dev.nix-code.app
+sim=nix-code-render
+mkdir -p "$out"
+
+scripts/build-apple debug ios >/dev/null
+(cd apple && xcodebuild build -project NixCode.xcodeproj -scheme NixCode -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath DerivedData -quiet 2>&1 | grep -E "error|warning: " || true)
+cargo build -q -p nc-server --example fixture
+
+udid=$(xcrun simctl list devices | grep "$sim" | grep -oE "[0-9A-F-]{36}" | head -1 || true)
+if [ -z "$udid" ]; then
+  runtime=$(xcrun simctl list runtimes | grep -oE "com.apple.CoreSimulator.SimRuntime.iOS-[0-9-]+" | tail -1)
+  udid=$(xcrun simctl create "$sim" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
+fi
+xcrun simctl boot "$udid" 2>/dev/null || true
+xcrun simctl bootstatus "$udid" >/dev/null
+
+server_pid= server2_pid=
+cleanup() {
+  xcrun simctl terminate "$udid" $bundle 2>/dev/null || true
+  [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
+  [ -n "$server2_pid" ] && kill "$server2_pid" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+target/debug/examples/fixture "$work/home" $port macbook >"$work/server.log" 2>&1 &
+server_pid=$!
+target/debug/examples/fixture "$work/home2" $((port - 1)) max-framework small >"$work/server2.log" 2>&1 &
+server2_pid=$!
+for log in server.log server2.log; do
+  for _ in $(seq 1 120); do grep -q ready "$work/$log" && break; sleep 0.25; done
+  grep -q ready "$work/$log" || { cat "$work/$log" >&2; exit 1; }
+done
+
+# A fresh install each run: the fixture servers are new, so old enrollments mean nothing.
+xcrun simctl uninstall "$udid" $bundle 2>/dev/null || true
+xcrun simctl install "$udid" apple/DerivedData/Build/Products/Debug-iphonesimulator/NixCode.app
+
+# shot <name> <screen> [dark]
+shot() {
+  local name=$1 screen=$2 dark=${3:-}
+  xcrun simctl ui "$udid" appearance "${dark:-light}" >/dev/null
+  xcrun simctl terminate "$udid" $bundle 2>/dev/null || true
+  SIMCTL_CHILD_NIX_CODE_AUTO_ENROLL="127.0.0.1:$port,127.0.0.1:$((port - 1))" \
+    SIMCTL_CHILD_NIX_CODE_OPEN="$([ "$screen" = list ] || echo "$screen")" \
+    xcrun simctl launch "$udid" $bundle >/dev/null
+  sleep 5
+  xcrun simctl io "$udid" screenshot "$out/ios-$name.png" >/dev/null 2>&1
+  echo "$out/ios-$name.png"
+}
+
+screens=("$@")
+if [ ${#screens[@]} -eq 0 ]; then
+  shot list list
+  shot list-dark list dark
+  shot draft "+"
+  shot markdown "Explain"
+  shot tools "Fix the flaky"
+  shot approval "Install the server"
+  shot running "Refactor"
+else
+  for s in "${screens[@]}"; do
+    case "$s" in list) n=list ;; +) n=draft ;; *) n=$(echo "$s" | tr -c 'A-Za-z0-9\n' '-' | tr 'A-Z' 'a-z') ;; esac
+    shot "$n" "$s"
+  done
+fi

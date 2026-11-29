@@ -2,7 +2,10 @@
 # Build the Rust client core for the Apple apps: the static library, its Swift bindings, and
 # the XCFramework Xcode links. Xcode never runs cargo, so a Swift edit never rebuilds Rust.
 #
-#   nix develop -c scripts/build-apple [debug|release]
+#   nix develop -c scripts/build-apple [debug|release] [ios]
+#
+# `ios` adds the iPhone and simulator slices. Once they are there they are kept up to date on
+# every run; a Mac-only checkout never pays for them.
 #
 # Writes apple/build/NixCodeCore.xcframework and apple/NixCode/Generated/nc_ffi.swift (both
 # ignored by git). Outputs are replaced only when their content changes, and the XCFramework
@@ -20,9 +23,12 @@ out="$root/apple/build"
 xcf="$out/NixCodeCore.xcframework"
 headers="$out/headers/nc_ffiFFI"           # per-module subdirectory: no module.modulemap clashes
 swift_dst="$root/apple/NixCode/Generated/nc_ffi.swift"
-# Phase 1 is macOS only; add aarch64-apple-ios(-sim) here (and a slice below) for iOS.
 targets=(aarch64-apple-darwin)
 slices=(macos-arm64)
+if [[ "${2:-}" == ios || -d "$xcf/ios-arm64" ]]; then
+  targets+=(aarch64-apple-ios aarch64-apple-ios-sim)
+  slices+=(ios-arm64 ios-arm64-simulator)
+fi
 
 cargo_profile="$profile"
 [[ "$profile" == debug ]] && cargo_profile=dev
@@ -45,7 +51,9 @@ replace_if_changed "$gen/nc_ffiFFI.h" "$headers/nc_ffiFFI.h"
 replace_if_changed "$gen/nc_ffiFFI.modulemap" "$headers/module.modulemap"
 replace_if_changed "$gen/nc_ffi.swift" "$swift_dst"
 
-if [[ -d "$xcf" ]] && diff -rq "$out/headers" "$xcf/${slices[0]}/Headers" >/dev/null; then
+have_all=1
+for s in "${slices[@]}"; do [[ -d "$xcf/$s" ]] || have_all=; done
+if [[ -n "$have_all" ]] && diff -rq "$out/headers" "$xcf/${slices[0]}/Headers" >/dev/null; then
   for i in "${!libs[@]}"; do replace_if_changed "${libs[$i]}" "$xcf/${slices[$i]}/libnc_ffi.a"; done
   exit 0
 fi

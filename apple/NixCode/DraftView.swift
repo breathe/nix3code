@@ -33,9 +33,10 @@ struct DraftView: View {
             Spacer()
             Spacer()
         }
-        .padding(24)
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("New thread")
+        .inlineTitle()
         .sheet(isPresented: $addingLogin) { AddLoginSheet(host: hostId, hostName: hostName) { account = $0 } }
         .onAppear(perform: defaults)
         .onChange(of: model.shell) { defaults() }
@@ -63,7 +64,7 @@ struct DraftView: View {
             } label: {
                 Label(hostName, systemImage: "server.rack")
             }
-            .menuStyle(.borderlessButton).fixedSize()
+            .macMenu()
             .help("The host this thread runs on")
             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
             Button { picking = .directory } label: {
@@ -127,7 +128,7 @@ struct DraftView: View {
         } label: {
             Label(chosenAccount?.name ?? "Add a login", systemImage: "person.crop.circle")
         }
-        .menuStyle(.borderlessButton).fixedSize()
+        .macMenu()
         .help("Which login runs this thread")
     }
 
@@ -142,7 +143,7 @@ struct DraftView: View {
         } label: {
             Label(chosenModel?.name ?? "Model", systemImage: "cpu")
         }
-        .menuStyle(.borderlessButton).fixedSize()
+        .macMenu()
         .help(chosenModel?.description ?? "Which model")
         .disabled(provider == nil)
     }

@@ -20,28 +20,56 @@ struct RootView: View {
 
 struct MainView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var width
 
     var body: some View {
-        @Bindable var model = model
+        if width == .compact { stack } else { split }
+    }
+
+    /// The Mac and iPad: the thread list beside the open thread.
+    private var split: some View {
         NavigationSplitView {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280)
-                .toolbar {
-                    Button { model.composing = true } label: { Label("New Thread", systemImage: "square.and.pencil") }
-                        .keyboardShortcut("n")
-                        .help("New thread (⌘N)")
-                        .disabled(model.shell == nil)
-                }
+                .toolbar { newThread }
         } detail: {
-            if model.composing {
-                DraftView()
-            } else if let thread = model.thread {
-                ThreadDetailView(thread: thread)
+            if model.composing || model.thread != nil {
+                detail
             } else {
                 ContentUnavailableView("No thread selected", systemImage: "text.bubble",
-                                       description: Text("Pick a thread, or start one with ⌘N."))
+                                       description: Text("Pick a thread, or start a new one."))
             }
         }
+    }
+
+    /// The phone: the thread list, which pushes the open thread.
+    private var stack: some View {
+        NavigationStack {
+            Sidebar()
+                .navigationTitle("Threads")
+                .toolbar { newThread }
+                .navigationDestination(isPresented: Binding(
+                    get: { model.composing || model.selection != nil },
+                    set: { if !$0 { model.composing = false; model.selection = nil } }
+                )) { detail }
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        if model.composing {
+            DraftView()
+        } else if let thread = model.thread {
+            ThreadDetailView(thread: thread)
+        } else {
+            ProgressView()
+        }
+    }
+
+    private var newThread: some View {
+        Button { model.composing = true } label: { Label("New Thread", systemImage: "square.and.pencil") }
+            .keyboardShortcut("n")
+            .help("New thread (⌘N)")
+            .disabled(model.shell == nil)
     }
 }
 
@@ -127,6 +155,7 @@ struct ThreadRowView: View {
                     Text(shortAge(row.updatedAt)).font(.caption).foregroundStyle(.tertiary).monospacedDigit()
                 case .running:
                     ProgressView().controlSize(.mini)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2 }
                 case .waiting:
                     Image(systemName: "hand.raised.fill").font(.caption).foregroundStyle(.orange)
                 }

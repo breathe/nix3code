@@ -22,7 +22,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   `Changes` pull stream. The app re-reads a view (shell, thread, connection) when told it
   changed; changes are coalesced to at most one per view per 33 ms. Views carry presentation
   decided in Rust (tool summaries, result text, turn notes), so Swift only draws.
-- `scripts/build-apple` builds only the macOS slice in phase 1; the iOS targets are in the
+- `scripts/build-apple` builds only the macOS slice unless asked (see iPhone); the iOS targets are in the
   flake for phase 3. The client's state (server, token) lives in the app's data directory next
   to the Secure Enclave key blob.
 
@@ -169,6 +169,18 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   draws its own window into the file (`NIX_CODE_SNAPSHOT`), so it needs no permissions and
   works with the screen locked. The sidebar's rows go to a second file, because the sidebar's
   glass doesn't draw into a bitmap; popovers and menus aren't captured.
+
+## iPhone
+
+- One Xcode target builds for the Mac, the iPhone and the simulator; the same views run on
+  all three. What differs sits in `Platform.swift`, and the layout follows the width: a split
+  view where there is room, a list that pushes the open thread on a phone.
+- `scripts/build-apple debug ios` adds the iPhone and simulator slices of the core; once
+  present they are kept up to date, so a Mac-only checkout never builds them.
+- The simulator has no Secure Enclave. A software key stands in, compiled only for the
+  simulator, so no build that can run on a device contains it.
+- `scripts/render-ios` screenshots the app in a headless simulator of its own
+  (`nix-code-render`) against the fixture servers, like `scripts/render-app` for the Mac.
 
 ## Checked against T3 Code's tests (phase 1)
 

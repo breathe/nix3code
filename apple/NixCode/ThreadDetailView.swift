@@ -23,12 +23,14 @@ struct ThreadDetailView: View {
                     .frame(maxWidth: .infinity)
                     .textSelection(.enabled)
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .onChange(of: thread) { scroll.scrollTo("end", anchor: .bottom) }
                 .onAppear { scroll.scrollTo("end", anchor: .bottom) }
             }
             ThreadComposer(running: thread.state != .idle, info: thread.info)
         }
         .navigationTitle(thread.title)
+        .inlineTitle()
     }
 }
 
@@ -38,20 +40,23 @@ struct ThreadHeader: View {
     let host: String
 
     var body: some View {
-        HStack(spacing: 14) {
+        // Scrolls sideways when the window or the phone is too narrow for all of it.
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 14) {
             Label(host, systemImage: "server.rack")
             Label(info.addDirs.isEmpty ? info.projectName : "\(info.projectName) +\(info.addDirs.count)", systemImage: "folder")
                 .help(([info.projectPath] + info.addDirs).joined(separator: "\n"))
             Label(info.accountName, systemImage: "person.crop.circle")
             Label(info.modelName, systemImage: "cpu")
-            Spacer()
+          }
+          .fixedSize()
+          .padding(.horizontal, 20)
+          .padding(.vertical, 7)
         }
         .labelStyle(.titleAndIcon)
         .font(.callout)
         .foregroundStyle(.secondary)
         .lineLimit(1)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 7)
     }
 }
 
@@ -179,10 +184,15 @@ struct ApprovalCard: View {
                 .font(.headline).foregroundStyle(.orange)
             if !request.summary.isEmpty { Text(request.summary).font(.callout) }
             Code(text: request.input)
-            HStack {
+            HStack(spacing: 10) {
                 Button("Deny") { model.respond(request.id, allow: false) }
+                    .buttonStyle(.bordered)
                 Button("Allow") { model.respond(request.id, allow: true) }.keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
             }
+            #if os(iOS)
+            .controlSize(.large)
+            #endif
         }
         .padding(12)
         .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
@@ -245,7 +255,11 @@ struct ComposerBox<Choices: View>: View {
         .background(.background, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator))
         .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+        // On the Mac, typing starts at once. On the phone that would raise the keyboard over
+        // the thread before it has been read.
+        #if os(macOS)
         .onAppear { focused = true }
+        #endif
     }
 
     private var ready: Bool {

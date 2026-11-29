@@ -1,0 +1,47 @@
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// The few things that differ between the Mac and the phone.
+@MainActor
+enum Platform {
+    /// What this device calls itself, as the default label when enrolling.
+    static var deviceName: String {
+        #if os(macOS)
+        Host.current().localizedName ?? "Mac"
+        #else
+        UIDevice.current.name
+        #endif
+    }
+
+    /// "Mac", "iPhone" or "iPad", for sentences about this device.
+    static var deviceKind: String {
+        #if os(macOS)
+        "Mac"
+        #else
+        UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        #endif
+    }
+}
+
+extension View {
+    /// On the phone, a pushed screen's title sits in the bar rather than large below it.
+    func inlineTitle() -> some View {
+        #if os(macOS)
+        self
+        #else
+        navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+
+    /// A menu drawn as its label alone. The Mac needs to be told, and to keep its size; the
+    /// phone draws menus that way already and must be free to shrink.
+    @ViewBuilder func macMenu() -> some View {
+        #if os(macOS)
+        menuStyle(.borderlessButton).fixedSize()
+        #else
+        lineLimit(1)
+        #endif
+    }
+}
