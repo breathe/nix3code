@@ -6,7 +6,8 @@
 //!   nix-code devices list
 //!   nix-code devices approve <code>    approve the device showing this code
 //!   nix-code devices revoke <key>      revoke a device by (a prefix of) its key
-//!   nix-code service install           run the server as a launchd user agent (macOS)
+//!   nix-code service install           run the server at login: a launchd user agent on
+//!                                      macOS, a systemd user service on Linux
 //!   nix-code service uninstall
 //!
 //! State lives in `$NIX_CODE_HOME` (default `~/.nix-code`). The agent binary is the pinned
