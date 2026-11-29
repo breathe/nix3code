@@ -461,6 +461,12 @@ impl Core {
         Ok(on_runtime(async move { c.send(&thread_id, &text).await }).await?)
     }
 
+    /// Withdraw a message that is waiting for the running turn to end.
+    pub async fn unqueue(&self, thread_id: String, message_id: String) -> Result<()> {
+        let c = self.host_of(&thread_id)?.client.clone();
+        Ok(on_runtime(async move { c.unqueue(&thread_id, &message_id).await }).await?)
+    }
+
     pub async fn interrupt(&self, thread_id: String) -> Result<()> {
         let c = self.host_of(&thread_id)?.client.clone();
         Ok(on_runtime(async move { c.interrupt(&thread_id).await }).await?)
@@ -768,6 +774,14 @@ pub struct ThreadView {
     pub turns: Vec<TurnView>,
     pub items: Vec<ItemView>,
     pub requests: Vec<RequestView>,
+    /// Messages sent during the running turn, waiting to be the next turns; oldest first.
+    pub queued: Vec<QueuedView>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct QueuedView {
+    pub id: String,
+    pub text: String,
 }
 
 fn thread_state(s: ThreadStatus) -> ThreadState {
@@ -973,6 +987,14 @@ fn thread_view(
                     RequestStatus::Denied => RequestState::Denied,
                     RequestStatus::Expired => RequestState::Expired,
                 },
+            })
+            .collect(),
+        queued: d
+            .queued
+            .iter()
+            .map(|q| QueuedView {
+                id: q.id.clone(),
+                text: q.text.clone(),
             })
             .collect(),
     }

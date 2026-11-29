@@ -377,8 +377,8 @@ async fn commands_are_refused_when_they_dont_fit() {
     ));
     e.send(&t, "one").await.unwrap();
     assert!(matches!(
-        e.send(&t, "two").await,
-        Err(nc_server::Error::Busy(_))
+        e.unqueue(&t, "no-such-message"),
+        Err(nc_server::Error::NotFound(_))
     ));
     assert!(matches!(
         e.respond(&t, "no-such-request", true).await,
@@ -537,6 +537,56 @@ async fn output_after_a_background_command_finishes_gets_its_own_turn() {
     assert_eq!(second, [(ItemKind::AssistantText, "The build passed")]);
 }
 
+/// Messages sent while a turn runs wait their turn, in order; one can be withdrawn; and
+/// interrupting the running turn moves on to the next.
+#[tokio::test]
+async fn messages_sent_during_a_turn_queue_and_run_in_order() {
+    let w = World::new("queue");
+    let fake = Fake::default();
+    fake.script(vec![Step::Hang("working".into())]);
+    fake.script(vec![Step::Text("second done".into())]);
+    fake.script(vec![Step::Text("fourth done".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+    let mut rx = e.subscribe();
+    e.send(&t, "first").await.unwrap();
+    until(&mut rx, "streamed text", |e| {
+        matches!(e, Event::ItemTextAppended { .. })
+    })
+    .await;
+    e.send(&t, "second").await.unwrap();
+    let third = e.send(&t, "third").await.unwrap();
+    e.send(&t, "fourth").await.unwrap();
+    let d = e.thread(&t).unwrap().unwrap();
+    assert_eq!(d.turns.len(), 1, "nothing starts while the first turn runs");
+    let waiting: Vec<_> = d.queued.iter().map(|q| q.text.as_str()).collect();
+    assert_eq!(waiting, ["second", "third", "fourth"]);
+
+    e.unqueue(&t, &third).unwrap();
+    e.interrupt(&t).await.unwrap();
+    for n in ["first", "second", "fourth"] {
+        until(&mut rx, n, turn_ended).await;
+    }
+    // The last message leaves the queue just after its turn starts; let that land.
+    for _ in 0..100 {
+        if e.thread(&t).unwrap().unwrap().queued.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let d = e.thread(&t).unwrap().unwrap();
+    assert!(d.queued.is_empty());
+    assert_eq!(d.thread.status, ThreadStatus::Idle);
+    let said: Vec<_> = d
+        .items
+        .iter()
+        .filter(|i| i.kind == ItemKind::UserText)
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(said, ["first", "second", "fourth"]);
+    assert_eq!(fake.prompts(), ["first", "second", "fourth"]);
+}
+
 /// Signing a login in: the server runs the provider's sign-in, hands back its page, takes
 /// the code the page shows, and records that the login is signed in.
 #[tokio::test]
@@ -618,8 +668,8 @@ async fn starting_a_thread_from_a_directory_and_a_message() {
     assert!(e.add_account("home", None).is_ok());
 }
 
-#[test]
-fn the_catalog_and_directory_listing() {
+#[tokio::test]
+async fn the_catalog_and_directory_listing() {
     let w = World::new("catalog");
     let e = w.engine(&Fake::default());
     let c = e.catalog();

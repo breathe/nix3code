@@ -16,6 +16,7 @@ struct ThreadDetailView: View {
                             TurnSection(turn: turn, items: thread.items.filter { $0.turnId == turn.id },
                                         requests: thread.requests)
                         }
+                        ForEach(thread.queued, id: \.id) { QueuedRow(message: $0) }
                         Color.clear.frame(height: 1).id("end")
                     }
                     .padding(20)
@@ -108,6 +109,31 @@ struct TurnSection: View {
 func duration(from start: Int64, to end: Int64) -> String {
     let seconds = max(0, Int((end - start) / 1000))
     return seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(String(format: "%02d", seconds % 60))s"
+}
+
+/// A message sent while Claude was working: it becomes the next turn. It can be withdrawn.
+struct QueuedRow: View {
+    @Environment(AppModel.self) private var model
+    let message: QueuedView
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 3) {
+            Text(message.text)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Label("Queued", systemImage: "clock").font(.caption).foregroundStyle(.secondary)
+                Button { model.unqueue(message.id) } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help("Don't send this")
+                    .accessibilityLabel("Remove queued message")
+            }
+        }
+        .frame(maxWidth: 620, alignment: .trailing)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
 }
 
 struct ItemRow: View {
@@ -243,10 +269,12 @@ struct ComposerBox<Choices: View>: View {
                         .help("Stop (⌘.)")
                         .accessibilityLabel("Stop")
                         .keyboardShortcut(".", modifiers: .command)
-                } else {
+                }
+                // While Claude works, a typed message can still be sent: it queues.
+                if !running || ready {
                     Button(action: send) { Image(systemName: "arrow.up").fontWeight(.semibold).frame(width: 14, height: 14) }
                         .buttonStyle(.borderedProminent).clipShape(Circle())
-                        .help("Send (⌘↩)")
+                        .help(running ? "Send when Claude finishes (⌘↩)" : "Send (⌘↩)")
                         .accessibilityLabel("Send")
                         .keyboardShortcut(.return, modifiers: .command)
                         .disabled(!ready)
@@ -265,7 +293,7 @@ struct ComposerBox<Choices: View>: View {
     }
 
     private var ready: Bool {
-        canSend && !running && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        canSend && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 

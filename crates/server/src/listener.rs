@@ -441,6 +441,11 @@ async fn run(
                 id: e.send(&a.thread_id, &a.text).await?,
             })
         }
+        "thread.unqueue" => {
+            let a: ops::ThreadUnqueue = args(&cmd.body)?;
+            e.unqueue(&a.thread_id, &a.message_id)?;
+            ok(())
+        }
         "thread.interrupt" => {
             let a: ops::ThreadInterrupt = args(&cmd.body)?;
             e.interrupt(&a.thread_id).await?;

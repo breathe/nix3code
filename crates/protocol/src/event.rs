@@ -36,6 +36,18 @@ pub enum Event {
         #[serde(default)]
         add_dirs: Vec<String>,
     },
+    /// A message sent while a turn was running. It waits, and becomes the next turn's message
+    /// once the thread is idle.
+    MessageQueued {
+        thread_id: String,
+        message_id: String,
+        text: String,
+    },
+    /// A queued message left the queue: its turn started, or it was withdrawn.
+    MessageUnqueued {
+        thread_id: String,
+        message_id: String,
+    },
     TurnStarted {
         thread_id: String,
         turn_id: String,
@@ -108,6 +120,8 @@ impl Event {
         match self {
             ProjectAdded { .. } | AccountAdded { .. } | AccountChecked { .. } => None,
             ThreadCreated { thread_id, .. }
+            | MessageQueued { thread_id, .. }
+            | MessageUnqueued { thread_id, .. }
             | TurnStarted { thread_id, .. }
             | ItemStarted { thread_id, .. }
             | ItemTextAppended { thread_id, .. }
@@ -127,6 +141,8 @@ impl Event {
             AccountAdded { .. } => "account_added",
             AccountChecked { .. } => "account_checked",
             ThreadCreated { .. } => "thread_created",
+            MessageQueued { .. } => "message_queued",
+            MessageUnqueued { .. } => "message_unqueued",
             TurnStarted { .. } => "turn_started",
             ItemStarted { .. } => "item_started",
             ItemTextAppended { .. } => "item_text_appended",

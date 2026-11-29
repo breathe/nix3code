@@ -152,6 +152,15 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - A thread's own agent archiving or settling its thread takes effect when its turn ends. T3 Code
   defers settle this way but not archive, which kills the agent mid-call.
 
+## Messages during a turn
+
+- A message sent while a turn runs is queued on the server (`MessageQueued`), shown as waiting,
+  and can be withdrawn. When the thread goes idle, however the turn ended, the oldest queued
+  message starts the next turn. So stopping a turn moves on to what was queued: to stop
+  everything, withdraw the queued messages first.
+- A turn cut short by a restart is continued first; the queue follows. Reordering, editing in
+  place and steering into the running turn are not built.
+
 ## Starting a thread
 
 - A thread starts from three choices and a message: **where** (a host, a directory on it, and

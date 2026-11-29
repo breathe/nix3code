@@ -139,6 +139,11 @@ final class AppModel {
         Task { await run { _ = try await core.send(threadId: id, text: text) } }
     }
 
+    func unqueue(_ messageId: String) {
+        guard let core, let id = selection else { return }
+        Task { await run { try await core.unqueue(threadId: id, messageId: messageId) } }
+    }
+
     func interrupt() {
         guard let core, let id = selection else { return }
         Task { await run { try await core.interrupt(threadId: id) } }

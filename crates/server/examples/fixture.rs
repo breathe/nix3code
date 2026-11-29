@@ -355,6 +355,11 @@ async fn populate(w: &World, src: &Path) {
         .respond(&running, &d.requests[0].id, true)
         .await
         .unwrap();
+    // A message sent while it works waits in the queue.
+    w.engine
+        .send(&running, "Then update the tests to match")
+        .await
+        .unwrap();
 }
 
 #[tokio::main]

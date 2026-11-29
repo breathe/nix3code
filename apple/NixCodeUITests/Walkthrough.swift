@@ -34,6 +34,19 @@ final class Walkthrough: XCTestCase {
         shot("approved")
         back()
 
+        // A message sent while Claude works waits in the queue, and can be withdrawn.
+        button(containing: "Refactor the markdown parser").tap()
+        wait(app.staticTexts["Then update the tests to match"])
+        let reply = app.textFields["Reply…"].exists ? app.textFields["Reply…"] : app.textViews.firstMatch
+        reply.tap()
+        reply.typeText("And run them")
+        app.buttons["Send"].tap()
+        wait(app.staticTexts["And run them"])
+        shot("queued")
+        app.buttons.matching(identifier: "Remove queued message").element(boundBy: 1).tap()
+        gone(app.staticTexts["And run them"])
+        back()
+
         // A new thread: host, folder, login, model.
         app.buttons["New Thread"].tap()
         wait(app.staticTexts["What should Claude work on?"])

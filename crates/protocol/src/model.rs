@@ -150,4 +150,13 @@ pub struct ThreadDetail {
     /// In thread order.
     pub items: Vec<Item>,
     pub requests: Vec<Request>,
+    /// Messages waiting for the running turn to end, oldest first.
+    #[serde(default)]
+    pub queued: Vec<QueuedMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    pub id: String,
+    pub text: String,
 }

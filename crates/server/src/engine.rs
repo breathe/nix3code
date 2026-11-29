@@ -175,6 +175,8 @@ struct Inner {
     shutting_down: AtomicBool,
     /// Sign-ins in progress, by account.
     logins: tokio::sync::Mutex<HashMap<String, Login>>,
+    /// Threads that may have gone idle with messages queued; the queue runner reads this.
+    idle: mpsc::UnboundedSender<String>,
 }
 
 fn now_ms() -> i64 {
@@ -189,12 +191,14 @@ fn new_id() -> String {
 }
 
 impl Engine {
-    /// Open the store under `cfg.home`. Call [`Engine::recover`] next.
+    /// Open the store under `cfg.home`. Call [`Engine::recover`] next. Needs a tokio runtime:
+    /// it starts the task that runs queued messages.
     pub fn open(cfg: Config, launcher: Arc<dyn Launcher>) -> Result<Engine> {
         std::fs::create_dir_all(&cfg.home)?;
         let store = Store::open(&cfg.home.join("state.sqlite"))?;
         write_shims(&cfg.home)?;
-        Ok(Engine {
+        let (idle, mut went_idle) = mpsc::unbounded_channel::<String>();
+        let engine = Engine {
             inner: Arc::new(Inner {
                 cfg,
                 launcher,
@@ -203,8 +207,19 @@ impl Engine {
                 runs: Mutex::default(),
                 shutting_down: AtomicBool::new(false),
                 logins: tokio::sync::Mutex::default(),
+                idle,
             }),
-        })
+        };
+        // The queue runner: when a thread goes idle, its oldest queued message starts a turn.
+        // It ends with the engine, whose drop closes the channel.
+        let weak = Arc::downgrade(&engine.inner);
+        tokio::spawn(async move {
+            while let Some(thread_id) = went_idle.recv().await {
+                let Some(inner) = weak.upgrade() else { break };
+                Engine { inner }.run_queue(&thread_id).await;
+            }
+        });
+        Ok(engine)
     }
 
     /// End the turns a previous process left running, and continue them where allowed.
@@ -243,6 +258,10 @@ impl Engine {
             } else {
                 tracing::warn!(thread = %thread.id, "not continuing: too many restarts in a row");
             }
+        }
+        // Messages queued before the stop still get their turn.
+        for thread in self.shell()?.threads {
+            let _ = self.inner.idle.send(thread.id);
         }
         Ok(())
     }
@@ -603,9 +622,67 @@ impl Engine {
         Ok(id)
     }
 
-    /// Start a turn with a user message. Returns the turn id.
+    /// Send a user message. An idle thread starts a turn with it (and the turn's id comes
+    /// back); a busy one queues it to be the next turn (and the queued message's id does).
     pub async fn send(&self, thread_id: &str, text: &str) -> Result<String> {
-        self.start_turn(thread_id, text, None).await
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if detail.thread.active_turn_id.is_none() && detail.queued.is_empty() {
+            match self.start_turn(thread_id, text, None).await {
+                // A turn began in between: queue behind it.
+                Err(Error::Busy(_)) => {}
+                other => return other,
+            }
+        }
+        let message_id = new_id();
+        self.inner.append(vec![Event::MessageQueued {
+            thread_id: thread_id.to_owned(),
+            message_id: message_id.clone(),
+            text: text.to_owned(),
+        }])?;
+        // The turn may have ended while this was being queued.
+        let _ = self.inner.idle.send(thread_id.to_owned());
+        Ok(message_id)
+    }
+
+    /// Withdraw a queued message before its turn starts.
+    pub fn unqueue(&self, thread_id: &str, message_id: &str) -> Result<()> {
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if !detail.queued.iter().any(|q| q.id == message_id) {
+            return Err(Error::NotFound(format!("queued message {message_id}")));
+        }
+        self.inner.append(vec![Event::MessageUnqueued {
+            thread_id: thread_id.to_owned(),
+            message_id: message_id.to_owned(),
+        }])?;
+        Ok(())
+    }
+
+    /// If the thread is idle and has messages queued, start a turn with the oldest.
+    async fn run_queue(&self, thread_id: &str) {
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(Some(detail)) = self.thread(thread_id) else {
+            return;
+        };
+        let Some(next) = detail.queued.first() else {
+            return;
+        };
+        if detail.thread.active_turn_id.is_some() {
+            return;
+        }
+        // A turn that fails to start still shows the message, so it has left the queue.
+        if let Err(Error::Busy(_)) = self.start_turn(thread_id, &next.text, None).await {
+            return;
+        }
+        let _ = self.inner.append(vec![Event::MessageUnqueued {
+            thread_id: thread_id.to_owned(),
+            message_id: next.id.clone(),
+        }]);
     }
 
     pub async fn interrupt(&self, thread_id: &str) -> Result<()> {
@@ -886,6 +963,17 @@ impl Inner {
         let mut store = self.store.lock().unwrap();
         let last = store.append(at, &events)?;
         let first = last + 1 - events.len() as u64;
+        for event in &events {
+            // A turn ended by a restart is followed by its continuation; `recover` wakes the
+            // queue itself once that is settled.
+            if let Event::TurnEnded {
+                thread_id, cause, ..
+            } = event
+                && !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown"))
+            {
+                let _ = self.idle.send(thread_id.clone());
+            }
+        }
         for (i, event) in events.into_iter().enumerate() {
             let _ = self.pushes.send(Push::Event(Stored {
                 seq: first + i as u64,
@@ -1329,6 +1417,7 @@ mod tests {
             turns,
             items: vec![],
             requests: vec![],
+            queued: vec![],
         }
     }
 

@@ -338,6 +338,16 @@ impl Client {
         .await
     }
 
+    /// Withdraw a message queued behind the running turn.
+    pub async fn unqueue(&self, thread_id: &str, message_id: &str) -> Result<()> {
+        self.call(
+            "thread.unqueue",
+            json!({ "thread_id": thread_id, "message_id": message_id }),
+        )
+        .await
+        .map(drop)
+    }
+
     pub async fn interrupt(&self, thread_id: &str) -> Result<()> {
         self.call("thread.interrupt", json!({ "thread_id": thread_id }))
             .await

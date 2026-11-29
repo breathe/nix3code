@@ -223,6 +223,13 @@ pub mod ops {
         pub text: String,
     }
 
+    /// Withdraw a message that is waiting for the running turn to end.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadUnqueue {
+        pub thread_id: String,
+        pub message_id: String,
+    }
+
     /// → null
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct ThreadInterrupt {

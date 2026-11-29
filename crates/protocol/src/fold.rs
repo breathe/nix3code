@@ -258,6 +258,15 @@ impl ThreadDetail {
                     i.status = ItemStatus::Aborted;
                 }
             }
+            Event::MessageQueued {
+                message_id, text, ..
+            } => self.queued.push(crate::QueuedMessage {
+                id: message_id.clone(),
+                text: text.clone(),
+            }),
+            Event::MessageUnqueued { message_id, .. } => {
+                self.queued.retain(|q| &q.id != message_id)
+            }
             Event::ProjectAdded { .. }
             | Event::AccountAdded { .. }
             | Event::AccountChecked { .. }

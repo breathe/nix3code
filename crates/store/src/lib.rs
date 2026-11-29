@@ -26,6 +26,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/004_enrollments.sql"),
     include_str!("migrations/005_turn_origin.sql"),
     include_str!("migrations/006_account_sign_in.sql"),
+    include_str!("migrations/007_queued.sql"),
 ];
 
 #[derive(Debug)]
@@ -126,7 +127,7 @@ impl Store {
     /// Drop every projection and replay the whole log into it.
     pub fn rebuild(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute_batch("DELETE FROM requests; DELETE FROM items; DELETE FROM turns; DELETE FROM threads; DELETE FROM accounts; DELETE FROM projects;")?;
+        tx.execute_batch("DELETE FROM queued; DELETE FROM requests; DELETE FROM items; DELETE FROM turns; DELETE FROM threads; DELETE FROM accounts; DELETE FROM projects;")?;
         let log: Vec<(u64, i64, String)> = tx
             .prepare("SELECT seq, at, data FROM events ORDER BY seq")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -263,11 +264,22 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let queued = self
+            .conn
+            .prepare("SELECT id, text FROM queued WHERE thread_id = ?1 ORDER BY seq")?
+            .query_map([id], |r| {
+                Ok(nc_protocol::QueuedMessage {
+                    id: r.get(0)?,
+                    text: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Some(ThreadDetail {
             thread,
             turns,
             items,
             requests,
+            queued,
         }))
     }
 
@@ -492,6 +504,25 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             tx.execute(
                 "UPDATE threads SET status = 'waiting' WHERE id = ?1",
                 [thread_id],
+            )?;
+        }
+        Event::MessageQueued {
+            thread_id,
+            message_id,
+            text,
+        } => {
+            tx.execute(
+                "INSERT INTO queued (id, thread_id, text, seq) VALUES (?1, ?2, ?3, ?4)",
+                params![message_id, thread_id, text, seq],
+            )?;
+        }
+        Event::MessageUnqueued {
+            thread_id,
+            message_id,
+        } => {
+            tx.execute(
+                "DELETE FROM queued WHERE id = ?1 AND thread_id = ?2",
+                params![message_id, thread_id],
             )?;
         }
         Event::RequestResolved {

@@ -43,6 +43,7 @@ pub const OPERATIONS: &[&str] = &[
     "catalog",
     "fs.list",
     "thread.send",
+    "thread.unqueue",
     "thread.interrupt",
     "request.respond",
 ];
