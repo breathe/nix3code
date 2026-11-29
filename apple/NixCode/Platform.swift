@@ -44,4 +44,23 @@ extension View {
         lineLimit(1)
         #endif
     }
+
+    /// A popover or sheet's size. The Mac needs one; the phone presents them as sheets that
+    /// size themselves.
+    @ViewBuilder func panelSize(width: CGFloat, height: CGFloat?) -> some View {
+        #if os(macOS)
+        frame(width: width, height: height)
+        #else
+        frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        #endif
+    }
+
+    /// Names, paths and addresses are typed as they are: no capital letters, no corrections.
+    @ViewBuilder func noAutocapitalization() -> some View {
+        #if os(macOS)
+        self
+        #else
+        textInputAutocapitalization(.never).autocorrectionDisabled()
+        #endif
+    }
 }

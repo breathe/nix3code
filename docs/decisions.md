@@ -181,6 +181,13 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   simulator, so no build that can run on a device contains it.
 - `scripts/render-ios` screenshots the app in a headless simulator of its own
   (`nix-code-render`) against the fixture servers, like `scripts/render-app` for the Mac.
+- `scripts/test-ios` runs a UI test (`apple/NixCodeUITests`) in that simulator: it taps
+  through the list, an approval, the new-thread screen with its menus, folder browser and
+  sheets, sends a message and forgets a host, saving a screenshot at each step. This is how
+  interaction is checked without a person, and without the Mac's screen being unlocked.
+- `scripts/run-ios` builds for a connected iPhone, installs and launches. The team id comes
+  from the untracked `apple/.team`; Xcode manages the profile. Signing reads Xcode's account
+  token from the keychain, which only works while the Mac is unlocked.
 
 ## Checked against T3 Code's tests (phase 1)
 

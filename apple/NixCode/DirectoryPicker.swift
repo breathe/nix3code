@@ -18,12 +18,15 @@ struct DirectoryPicker: View {
                 Button { go(listing?.parent) } label: { Image(systemName: "chevron.up") }
                     .disabled(listing?.parent == nil)
                     .help("Up one folder")
+                    .accessibilityLabel("Up one folder")
                 Button { go(nil) } label: { Image(systemName: "house") }
                     .help("Home folder")
+                    .accessibilityLabel("Home folder")
                 TextField("Path on \(hostName)", text: $typed)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.callout, design: .monospaced))
                     .onSubmit { go(typed) }
+                    .noAutocapitalization()
             }
             .padding(10)
 
@@ -55,6 +58,7 @@ struct DirectoryPicker: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("folder.\(name)")
                 }
             }
             .listStyle(.plain)
@@ -76,7 +80,7 @@ struct DirectoryPicker: View {
             }
             .padding(10)
         }
-        .frame(width: 440, height: 420)
+        .panelSize(width: 440, height: 420)
         .task { go(start) }
     }
 

@@ -20,11 +20,20 @@ struct EnrollView: View {
                 HStack { ProgressView().controlSize(.small); Text("Waiting for approval…").foregroundStyle(.secondary) }
             } else {
                 Text("Its key stays in this \(Platform.deviceKind)'s Secure Enclave.").foregroundStyle(.secondary)
-                Form {
-                    TextField("Server", text: $server, prompt: Text("host:7341"))
-                    TextField("This device", text: $label)
+                // Not a Form: on the phone that hides the field names.
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                    GridRow {
+                        Text("Server").gridColumnAlignment(.trailing)
+                        TextField("Server", text: $server, prompt: Text("host:7341"))
+                            .noAutocapitalization()
+                            .accessibilityIdentifier("enroll.server")
+                    }
+                    GridRow {
+                        Text("This device")
+                        TextField("This device", text: $label)
+                    }
                 }
-                .formStyle(.grouped)
+                .textFieldStyle(.roundedBorder)
                 .frame(maxWidth: 420)
                 Button("Enroll") { model.enroll(server: server.trimmingCharacters(in: .whitespaces), label: label) }
                     .keyboardShortcut(.defaultAction)

@@ -218,10 +218,10 @@ struct HostList: View {
         ) { host in
             Button("Forget", role: .destructive) { model.forget(host: host.id) }
         } message: { _ in
-            Text("Its threads leave this Mac's list; nothing on the host is deleted. To use it again, enroll again.")
+            Text("Its threads leave this \(Platform.deviceKind)'s list; nothing on the host is deleted. To use it again, enroll again.")
         }
         .sheet(isPresented: $model.addingHost) {
-            EnrollView(adding: true).frame(width: 520, height: 420)
+            EnrollView(adding: true).panelSize(width: 520, height: 420)
         }
     }
 

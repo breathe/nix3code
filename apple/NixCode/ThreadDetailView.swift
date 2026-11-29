@@ -241,11 +241,13 @@ struct ComposerBox<Choices: View>: View {
                     Button(action: stop) { Image(systemName: "stop.fill").frame(width: 14, height: 14) }
                         .buttonStyle(.borderedProminent).tint(.red).clipShape(Circle())
                         .help("Stop (⌘.)")
+                        .accessibilityLabel("Stop")
                         .keyboardShortcut(".", modifiers: .command)
                 } else {
                     Button(action: send) { Image(systemName: "arrow.up").fontWeight(.semibold).frame(width: 14, height: 14) }
                         .buttonStyle(.borderedProminent).clipShape(Circle())
                         .help("Send (⌘↩)")
+                        .accessibilityLabel("Send")
                         .keyboardShortcut(.return, modifiers: .command)
                         .disabled(!ready)
                 }

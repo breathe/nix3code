@@ -65,12 +65,14 @@ struct DraftView: View {
                 Label(hostName, systemImage: "server.rack")
             }
             .macMenu()
+            .accessibilityIdentifier("draft.host")
             .help("The host this thread runs on")
             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
             Button { picking = .directory } label: {
                 Label(directory.isEmpty ? "Choose a folder…" : short(directory), systemImage: "folder")
             }
             .help(directory.isEmpty ? "Where on the server the thread runs" : directory)
+            .accessibilityIdentifier("draft.folder")
             .popover(item: $picking, arrowEdge: .bottom) { which in
                 DirectoryPicker(host: hostId, hostName: hostName,
                                 start: which == .directory && !directory.isEmpty ? directory : nil,
@@ -94,6 +96,7 @@ struct DraftView: View {
             Button { picking = .extra } label: { Image(systemName: "plus") }
                 .buttonStyle(.borderless)
                 .help("Add another folder the thread may work in")
+                .accessibilityLabel("Add another folder")
                 .disabled(directory.isEmpty)
             Spacer()
         }
@@ -130,6 +133,7 @@ struct DraftView: View {
         }
         .macMenu()
         .help("Which login runs this thread")
+        .accessibilityIdentifier("draft.login")
     }
 
     private var modelMenu: some View {
@@ -145,6 +149,7 @@ struct DraftView: View {
         }
         .macMenu()
         .help(chosenModel?.description ?? "Which model")
+        .accessibilityIdentifier("draft.model")
         .disabled(provider == nil)
     }
 
@@ -190,10 +195,21 @@ struct AddLoginSheet: View {
             Text("Add a Claude login").font(.headline)
             Text("A login is a Claude account under a name you choose, such as “work” or “home”. Threads show it as Claude (\(label.isEmpty ? "name" : label)).")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Form {
-                TextField("Name", text: $label, prompt: Text("work"))
-                TextField("Signed-in folder", text: $existing, prompt: Text("optional: a folder on \(hostName) already signed in"))
+            // Not a Form: on the phone that hides the field names and fills the sheet with grey.
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                GridRow {
+                    Text("Name").gridColumnAlignment(.trailing)
+                    TextField("Name", text: $label, prompt: Text("work"))
+                        .accessibilityIdentifier("login.name")
+                }
+                GridRow {
+                    Text("Signed-in folder")
+                    TextField("Signed-in folder", text: $existing, prompt: Text("optional, on \(hostName)"))
+                        .accessibilityIdentifier("login.folder")
+                }
             }
+            .textFieldStyle(.roundedBorder)
+            .noAutocapitalization()
             Text("Leave the folder empty to create a new one, then sign in on \(hostName) with\nCLAUDE_CONFIG_DIR=<folder> claude auth login")
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             HStack {
@@ -210,9 +226,11 @@ struct AddLoginSheet: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(label.trimmingCharacters(in: .whitespaces).isEmpty)
+                .accessibilityIdentifier("login.add")
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .panelSize(width: 460, height: nil)
+        .presentationDetents([.medium])
     }
 }
