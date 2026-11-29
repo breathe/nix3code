@@ -80,24 +80,28 @@ final class Walkthrough: XCTestCase {
         shot("sent")
         back()
 
-        // Forget the second host: its threads leave the list.
-        wait(app.staticTexts["max-framework"])
-        app.staticTexts["max-framework"].press(forDuration: 1.0)
-        wait(button(containing: "Forget max-framework"))
-        shot("host-context")
-        button(containing: "Forget max-framework").tap()
+        // The hosts sheet: forget the second host and its threads leave the list.
+        app.buttons["Hosts"].tap()
+        let second = app.staticTexts["max-framework"]
+        wait(second)
+        shot("hosts")
+        second.swipeLeft()
         wait(app.buttons["Forget"])
-        shot("forget-confirm")
         app.buttons["Forget"].tap()
-        gone(button(containing: "Upgrade the kernel module build"))
-        shot("forgotten")
+        wait(app.staticTexts["Forget max-framework?"])
+        shot("forget-confirm")
+        app.buttons.matching(identifier: "Forget").element(boundBy: 0).tap()
+        gone(second)
+        shot("hosts-after")
 
-        // Adding a host opens the enrollment screen as a sheet.
+        // Adding a host swaps the sheet for the enrollment screen.
         button(containing: "Add a host").tap()
         wait(app.staticTexts["Add a host"])
         shot("add-host")
         app.buttons["Cancel"].tap()
         gone(app.staticTexts["Add a host"])
+        gone(button(containing: "Upgrade the kernel module build"))
+        shot("forgotten")
     }
 
     // MARK: Helpers

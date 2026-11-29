@@ -22,8 +22,16 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.horizontalSizeClass) private var width
 
+    @State private var showingHosts = false
+
     var body: some View {
-        if width == .compact { stack } else { split }
+        @Bindable var model = model
+        Group {
+            if width == .compact { stack } else { split }
+        }
+        .sheet(isPresented: $model.addingHost) {
+            EnrollView(adding: true).panelSize(width: 520, height: 420)
+        }
     }
 
     /// The Mac and iPad: the thread list beside the open thread.
@@ -45,9 +53,15 @@ struct MainView: View {
     /// The phone: the thread list, which pushes the open thread.
     private var stack: some View {
         NavigationStack {
-            Sidebar()
+            Sidebar(showsHosts: false)
                 .navigationTitle("Threads")
-                .toolbar { newThread }
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button { showingHosts = true } label: { Label("Hosts", systemImage: "server.rack") }
+                    }
+                    ToolbarItem(placement: .primaryAction) { newThread }
+                }
+                .sheet(isPresented: $showingHosts) { HostsSheet() }
                 .navigationDestination(isPresented: Binding(
                     get: { model.composing || model.selection != nil },
                     set: { if !$0 { model.composing = false; model.selection = nil } }
@@ -76,6 +90,8 @@ struct MainView: View {
 /// Threads that need attention first, then the rest under their projects.
 struct Sidebar: View {
     @Environment(AppModel.self) private var model
+    /// The phone keeps its hosts behind a button, to leave the list its full height.
+    var showsHosts = true
 
     var body: some View {
         let threads = model.shell?.threads ?? []
@@ -85,7 +101,7 @@ struct Sidebar: View {
                 ContentUnavailableView("No threads yet", systemImage: "square.and.pencil", description: Text("Start one with ⌘N."))
             }
         }
-        .safeAreaInset(edge: .bottom) { HostList() }
+        .safeAreaInset(edge: .bottom) { if showsHosts { HostList() } }
     }
 
 }
@@ -220,26 +236,72 @@ struct HostList: View {
         } message: { _ in
             Text("Its threads leave this \(Platform.deviceKind)'s list; nothing on the host is deleted. To use it again, enroll again.")
         }
-        .sheet(isPresented: $model.addingHost) {
-            EnrollView(adding: true).panelSize(width: 520, height: 420)
-        }
     }
+}
 
-    private func color(_ state: ConnectionState) -> Color {
-        switch state {
-        case .online: .green
-        case .connecting: .yellow
-        case .offline: .gray
-        case .refused: .red
-        }
+private func color(_ state: ConnectionState) -> Color {
+    switch state {
+    case .online: .green
+    case .connecting: .yellow
+    case .offline: .gray
+    case .refused: .red
     }
+}
 
-    private func label(_ connection: ConnectionView) -> String {
-        switch connection.state {
-        case .online: ""
-        case .connecting: "connecting…"
-        case .offline: "offline"
-        case .refused: connection.message ?? "refused"
+private func label(_ connection: ConnectionView) -> String {
+    switch connection.state {
+    case .online: ""
+    case .connecting: "connecting…"
+    case .offline: "offline"
+    case .refused: connection.message ?? "refused"
+    }
+}
+
+/// The phone's hosts, as a sheet: each with its state and address, a way to forget one, and a
+/// way to add one.
+struct HostsSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var forgetting: HostView?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(model.hosts, id: \.id) { host in
+                    HStack(spacing: 10) {
+                        Circle().fill(color(host.connection.state)).frame(width: 9, height: 9)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(host.name)
+                            Text(host.address).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(label(host.connection)).font(.callout).foregroundStyle(.secondary)
+                    }
+                    .swipeActions {
+                        Button("Forget", role: .destructive) { forgetting = host }
+                    }
+                    .accessibilityIdentifier("host.\(host.name)")
+                }
+                Button {
+                    // One sheet at a time: this one goes before the enrollment screen comes.
+                    dismiss()
+                    model.addingHost = true
+                } label: { Label("Add a host…", systemImage: "plus") }
+            }
+            .navigationTitle("Hosts")
+            .inlineTitle()
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .confirmationDialog(
+                "Forget \(forgetting?.name ?? "this host")?",
+                isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
+                titleVisibility: .visible,
+                presenting: forgetting
+            ) { host in
+                Button("Forget", role: .destructive) { model.forget(host: host.id) }
+            } message: { _ in
+                Text("Its threads leave this \(Platform.deviceKind)'s list; nothing on the host is deleted. To use it again, enroll again.")
+            }
         }
+        .presentationDetents([.medium, .large])
     }
 }
