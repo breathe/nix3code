@@ -8,8 +8,21 @@
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
+  # Checks with evidence, and the gate main must pass: see docs/decisions.md, "provable". The
+  # repository is private, so it is fetched with Git's own credentials.
+  inputs.provable = {
+    url = "git+https://github.com/breathe/provable";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
   outputs =
-    { nixpkgs, fenix, ... }:
+    {
+      self,
+      nixpkgs,
+      fenix,
+      provable,
+      ...
+    }:
     let
       systems = [
         "aarch64-darwin"
@@ -60,6 +73,38 @@
         pkgs.clang
       ];
 
+      # What the Rust workspace reads: nothing else changes a build or a check's key.
+      source = nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = nixpkgs.lib.fileset.unions [
+          ./Cargo.toml
+          ./Cargo.lock
+          ./.cargo
+          ./crates
+          ./nix/agents/claude/manifest.json
+        ];
+      };
+      # What the tests read when they run: the recorded Claude sessions they replay.
+      testData = nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = nixpkgs.lib.fileset.unions [
+          ./Cargo.toml
+          ./crates/claude/fixtures
+        ];
+      };
+
+      # What provable's checks run with: the pinned Rust and a linker from Nix, and nothing of
+      # the machine's. provable is not in it, so a new provable does not run every check again.
+      checkShell =
+        pkgs:
+        pkgs.mkShell {
+          packages = [
+            (toolchainFor pkgs)
+            pkgs.cargo-nextest
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
+        };
+
       # What every Nix build of the workspace shares.
       workspaceFor =
         pkgs:
@@ -74,16 +119,7 @@
         platform.buildRustPackage (
           {
             version = "0.1.0";
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                ./Cargo.toml
-                ./Cargo.lock
-                ./.cargo
-                ./crates
-                ./nix/agents/claude/manifest.json
-              ];
-            };
+            src = source;
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
             # nixpkgs' cargo hook forces the system SQLite; use the bundled one, as dev builds do,
@@ -140,6 +176,30 @@
         // agents pkgs
       );
 
+      # provable's checks: `fmt`, `clippy`, `compile`, and one `tests.<binary>` for each test
+      # binary, which runs again only when that binary or the recorded sessions change.
+      #   nix develop -c provable check
+      provable.checks = forAllSystems (
+        pkgs:
+        provable.lib.cargo {
+          inherit pkgs;
+          src = source;
+          data = testData;
+          shell = checkShell pkgs;
+          cargoLock = ./Cargo.lock;
+        }
+      );
+
+      # What a commit must meet before it counts as main: its checks passed on the Mac. Linux
+      # joins once a pass made on max-framework can be read here.
+      #   nix develop -c provable gate main
+      provable.targets.main.checks.aarch64-darwin = [
+        "fmt"
+        "clippy"
+        "compile"
+        "tests"
+      ];
+
       devShells = forAllSystems (
         pkgs:
         let
@@ -158,6 +218,8 @@
               pkgs.nixfmt
             ]
             ++ builtins.attrValues (agents pkgs)
+            # provable is private and only the Mac can fetch it, so only its shell has it.
+            ++ pkgs.lib.optionals isDarwin [ provable.packages.${pkgs.stdenv.hostPlatform.system}.provable ]
             ++ pkgs.lib.optionals isLinux (linuxLinker pkgs ++ [ pkgs.pkg-config ]);
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";

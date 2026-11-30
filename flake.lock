@@ -38,10 +38,32 @@
         "type": "github"
       }
     },
+    "provable": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "rust-overlay": "rust-overlay"
+      },
+      "locked": {
+        "lastModified": 1796011483,
+        "narHash": "sha256-MAVCUi0etTn8U95NTtriuGSNSu2B1NLoyGrBGmdR8Dc=",
+        "ref": "refs/heads/main",
+        "rev": "5f67d11ef6bf297de6315c23962e832a32535b97",
+        "revCount": 64,
+        "type": "git",
+        "url": "https://github.com/breathe/provable"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://github.com/breathe/provable"
+      }
+    },
     "root": {
       "inputs": {
         "fenix": "fenix",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "provable": "provable"
       }
     },
     "rust-analyzer-src": {
@@ -58,6 +80,27 @@
         "owner": "rust-lang",
         "ref": "nightly",
         "repo": "rust-analyzer",
+        "type": "github"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "provable",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795522582,
+        "narHash": "sha256-2UgrrjTeYt4UMmsjdcUjhxSnCGYOlzMuGuk7dRB5Kq4=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "639e209cc8eecd0c307fd95c8aabc011bf047c41",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
         "type": "github"
       }
     }

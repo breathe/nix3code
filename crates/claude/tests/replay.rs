@@ -5,13 +5,18 @@ use std::path::PathBuf;
 use nc_claude::testkit::{self, Driver, fixture, replay};
 use nc_claude::{Event, Session};
 
+/// The crate's folder where the tests run, which need not be where they were built.
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("run by cargo or nextest"))
+}
+
 async fn replay_scenario(name: &str) {
     let runs = testkit::SCENARIOS
         .iter()
         .find(|(n, _)| *n == name)
         .expect("known scenario")
         .1;
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let dir = manifest_dir().join("fixtures");
     for run in 0..runs {
         let path = dir.join(testkit::fixture_name(name, run, runs));
         let lines = fixture::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -71,7 +76,7 @@ fn every_scenario_has_a_test() {
 /// the deny scenario against the allow fixture answers "deny" where "allow" was recorded.
 #[tokio::test]
 async fn replay_detects_a_different_answer() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/allow.ndjson");
+    let path = manifest_dir().join("fixtures/allow.ndjson");
     let (t, fake) = replay::transport(fixture::load(&path).unwrap());
     let (session, events, _) = Session::start(t, None).await.unwrap();
     let mut d = Driver::new(session, events);
