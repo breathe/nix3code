@@ -9,9 +9,9 @@
   };
 
   # Checks with evidence, and the gate main must pass: see docs/decisions.md, "provable". The
-  # repository is private, so it is fetched with Git's own credentials.
+  # repository is private, so it is fetched over SSH with the key each machine already has.
   inputs.provable = {
-    url = "git+https://github.com/breathe/provable";
+    url = "git+ssh://git@github.com/breathe/provable";
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
@@ -296,8 +296,7 @@
               pkgs.nixfmt
             ]
             ++ builtins.attrValues (agents pkgs)
-            # provable is private and only the Mac can fetch it, so only its shell has it.
-            ++ pkgs.lib.optionals isDarwin [ provable.packages.${pkgs.stdenv.hostPlatform.system}.provable ]
+            ++ [ provable.packages.${pkgs.stdenv.hostPlatform.system}.provable ]
             ++ pkgs.lib.optionals isLinux (linuxLinker pkgs ++ [ pkgs.pkg-config ]);
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";

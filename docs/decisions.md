@@ -202,9 +202,9 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - The server is not offered. An offer is one content-addressed store path, and the server
   needs its closure (the pinned `claude`, its wrapper's tools, libiconv), which an offer does
   not hold. That waits for provable to offer a build entry.
-- provable is a private repository: the Mac fetches it with Git's credentials and
-  max-framework cannot, so only the Mac's dev shell has the command. Nothing Linux evaluates
-  touches the input.
+- provable is a private repository, so the input is `git+ssh`: the Mac and max-framework each
+  fetch it with the SSH key they already hold for GitHub, and both dev shells have the
+  command. No deploy key or token was added for it.
 - Tests find their recorded sessions through `CARGO_MANIFEST_DIR` read when they run, since a
   check runs a test binary somewhere other than where it was built.
 
