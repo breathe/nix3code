@@ -189,6 +189,25 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   works with the screen locked. The sidebar's rows go to a second file, because the sidebar's
   glass doesn't draw into a bitmap; popovers and menus aren't captured.
 
+## provable
+
+- The flake declares its checks for provable (`../provable`): `fmt`, `clippy`, `compile`, one
+  `tests.<binary>` per test binary, and on the Mac `core` (the Rust client core and its Swift
+  bindings) and `app` (Xcode builds the Mac app around `core`; a host check, since Xcode is
+  outside Nix). `nix develop -c provable check` runs what changed; `provable gate main`
+  judges a commit from those passes. `nix flake check` stays, and is what Linux runs.
+- The `main` target's channel offers `app` on the Mac: the built `NixCode.app`, published to
+  `refs/provable/channel/main` when the gate admits a commit, for a home configuration to
+  follow.
+- The server is not offered. An offer is one content-addressed store path, and the server
+  needs its closure (the pinned `claude`, its wrapper's tools, libiconv), which an offer does
+  not hold. That waits for provable to offer a build entry.
+- provable is a private repository: the Mac fetches it with Git's credentials and
+  max-framework cannot, so only the Mac's dev shell has the command. Nothing Linux evaluates
+  touches the input.
+- Tests find their recorded sessions through `CARGO_MANIFEST_DIR` read when they run, since a
+  check runs a test binary somewhere other than where it was built.
+
 ## iPhone
 
 - One Xcode target builds for the Mac, the iPhone and the simulator; the same views run on
