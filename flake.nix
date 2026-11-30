@@ -105,6 +105,75 @@
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
         };
 
+      # The Mac app as two checks, because it needs two toolchains that must not mix. `core`
+      # builds the Rust client core and its Swift bindings with the pinned Rust; `app`, a host
+      # check, has Xcode wrap that in an XCFramework and build the app around it.
+      appChecks =
+        pkgs:
+        let
+          # The crates as real folders: nixpkgs' vendor directory links to each crate, and
+          # uniffi's templates find their configuration by a path that breaks across a link.
+          vendor = pkgs.runCommand "nix-code-vendor" { } ''
+            cp -rL ${pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; }} $out
+          '';
+          offline = pkgs.lib.escapeShellArgs [
+            "--config"
+            ''source.crates-io.replace-with="vendored"''
+            "--config"
+            ''source.vendored.directory="${vendor}"''
+            "--offline"
+          ];
+          core = pkgs.writeShellScript "nix-code-core" ''
+            set -euo pipefail
+            target=aarch64-apple-darwin
+            cargo build -p nc-ffi --lib --release --target $target ${offline}
+            lib="$CARGO_TARGET_DIR/$target/release/libnc_ffi.a"
+            cargo run -p nc-ffi --release --features bindgen --bin uniffi-bindgen ${offline} -- \
+              generate --library "$lib" --language swift --out-dir "$TMPDIR/gen" >/dev/null
+            mkdir -p "$OUT/headers/nc_ffiFFI"
+            cp "$lib" "$OUT/libnc_ffi.a"
+            cp "$TMPDIR/gen/nc_ffi.swift" "$OUT/nc_ffi.swift"
+            cp "$TMPDIR/gen/nc_ffiFFI.h" "$OUT/headers/nc_ffiFFI/nc_ffiFFI.h"
+            cp "$TMPDIR/gen/nc_ffiFFI.modulemap" "$OUT/headers/nc_ffiFFI/module.modulemap"
+          '';
+          app = pkgs.writeShellScript "nix-code-app" ''
+            set -euo pipefail
+            mkdir -p build NixCode/Generated
+            cp "$CORE/nc_ffi.swift" NixCode/Generated/nc_ffi.swift
+            /usr/bin/xcodebuild -create-xcframework -library "$CORE/libnc_ffi.a" \
+              -headers "$CORE/headers" -output build/NixCodeCore.xcframework >/dev/null
+            /usr/bin/xcodebuild build -project NixCode.xcodeproj -scheme NixCode \
+              -configuration Release -destination 'platform=macOS,arch=arm64' \
+              -derivedDataPath "$TMPDIR/derived" -quiet
+            cp -R "$TMPDIR/derived/Build/Products/Release/NixCode.app" "$OUT/NixCode.app"
+          '';
+        in
+        {
+          core = provable.lib.check {
+            command = [ core ];
+            inputs = source;
+            shell = checkShell pkgs;
+            cache = [ "CARGO_TARGET_DIR" ];
+            cacheSlot = "core";
+            outputs = "OUT";
+          };
+          app = provable.lib.check {
+            command = [ app ];
+            inputs = nixpkgs.lib.fileset.toSource {
+              root = ./apple;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./apple/NixCode
+                ./apple/NixCodeUITests
+                ./apple/NixCode.xcodeproj/project.xcproj
+              ];
+            };
+            host = true;
+            consumes.CORE = "core";
+            outputs = "OUT";
+            timeout = 1800;
+          };
+        };
+
       # What every Nix build of the workspace shares.
       workspaceFor =
         pkgs:
@@ -188,17 +257,26 @@
           shell = checkShell pkgs;
           cargoLock = ./Cargo.lock;
         }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin (appChecks pkgs)
       );
 
       # What a commit must meet before it counts as main: its checks passed on the Mac. Linux
       # joins once a pass made on max-framework can be read here.
       #   nix develop -c provable gate main
-      provable.targets.main.checks.aarch64-darwin = [
-        "fmt"
-        "clippy"
-        "compile"
-        "tests"
-      ];
+      provable.targets.main = {
+        checks.aarch64-darwin = [
+          "fmt"
+          "clippy"
+          "compile"
+          "tests"
+          "core"
+          "app"
+        ];
+        # What an admitted commit offers this Mac to install: the app, as Xcode built it.
+        channel.aarch64-darwin = {
+          app = "app";
+        };
+      };
 
       devShells = forAllSystems (
         pkgs:
