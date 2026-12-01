@@ -199,6 +199,12 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - The `main` target's channel offers `app` on the Mac: the built `NixCode.app`, published to
   `refs/provable/channel/main` when the gate admits a commit, for a home configuration to
   follow.
+- It also offers `ios`, the iPhone app, built by the checks `core-ios` and `ios` (both host
+  checks: Xcode compiles the C for iOS and signs). It is signed for development by the team
+  named in `~/.nix-code/team`, which stays out of the repository; the check fails if the
+  build was signed by any other team. Its profile holds every phone registered with that
+  team. Its build number is derived from what it is built of, so the home configuration
+  that puts it on the phones can tell which build each has.
 - The server is not offered. An offer is one content-addressed store path, and the server
   needs its closure (the pinned `claude`, its wrapper's tools, libiconv), which an offer does
   not hold. That waits for provable to offer a build entry.

@@ -105,7 +105,8 @@
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
         };
 
-      # The Mac app as two checks, because it needs two toolchains that must not mix. `core`
+      # The Mac app and the iPhone app, each as two checks, because each needs two toolchains
+      # that must not mix. `core`
       # builds the Rust client core and its Swift bindings with the pinned Rust; `app`, a host
       # check, has Xcode wrap that in an XCFramework and build the app around it.
       appChecks =
@@ -136,6 +137,15 @@
             cp "$TMPDIR/gen/nc_ffiFFI.h" "$OUT/headers/nc_ffiFFI/nc_ffiFFI.h"
             cp "$TMPDIR/gen/nc_ffiFFI.modulemap" "$OUT/headers/nc_ffiFFI/module.modulemap"
           '';
+          # What Xcode builds either app from, beside the core.
+          appSource = nixpkgs.lib.fileset.toSource {
+            root = ./apple;
+            fileset = nixpkgs.lib.fileset.unions [
+              ./apple/NixCode
+              ./apple/NixCodeUITests
+              ./apple/NixCode.xcodeproj/project.xcproj
+            ];
+          };
           app = pkgs.writeShellScript "nix-code-app" ''
             set -euo pipefail
             mkdir -p build NixCode/Generated
@@ -146,6 +156,51 @@
               -configuration Release -destination 'platform=macOS,arch=arm64' \
               -derivedDataPath "$TMPDIR/derived" -quiet
             cp -R "$TMPDIR/derived/Build/Products/Release/NixCode.app" "$OUT/NixCode.app"
+          '';
+          # The same core for an iPhone. A host check: the C in its dependencies is compiled
+          # for iOS by Xcode's compiler, which only the machine has; cargo is still the pinned one.
+          coreIos = pkgs.writeShellScript "nix-code-core-ios" ''
+            set -euo pipefail
+            export PATH="${toolchainFor pkgs}/bin:$PATH" CARGO_HOME="$TMPDIR/cargo"
+            target=aarch64-apple-ios
+            cargo build -p nc-ffi --lib --release --target $target ${offline}
+            lib="$CARGO_TARGET_DIR/$target/release/libnc_ffi.a"
+            cargo run -p nc-ffi --release --features bindgen --bin uniffi-bindgen ${offline} -- \
+              generate --library "$lib" --language swift --out-dir "$TMPDIR/gen" >/dev/null
+            mkdir -p "$OUT/headers/nc_ffiFFI"
+            cp "$lib" "$OUT/libnc_ffi.a"
+            cp "$TMPDIR/gen/nc_ffi.swift" "$OUT/nc_ffi.swift"
+            cp "$TMPDIR/gen/nc_ffiFFI.h" "$OUT/headers/nc_ffiFFI/nc_ffiFFI.h"
+            cp "$TMPDIR/gen/nc_ffiFFI.modulemap" "$OUT/headers/nc_ffiFFI/module.modulemap"
+          '';
+          # The iPhone app, signed for the phones registered with the development team. The team
+          # id stays out of the repository: it is read from ~/.nix-code/team. The build number is
+          # derived from what the app is built of, so a phone's installed build says which it has.
+          ios = pkgs.writeShellScript "nix-code-ios" ''
+            set -euo pipefail
+            export USER="''${USER:-$(/usr/bin/id -un)}" LOGNAME="''${LOGNAME:-$(/usr/bin/id -un)}"
+            team=$(cat "$HOME/.nix-code/team" 2>/dev/null || true)
+            [ -n "$team" ] || { echo "put your development team id in ~/.nix-code/team" >&2; exit 1; }
+            mkdir -p build NixCode/Generated
+            cp "$CORE/nc_ffi.swift" NixCode/Generated/nc_ffi.swift
+            hash=$( (/usr/bin/find NixCode NixCode.xcodeproj -type f -print0 | LC_ALL=C /usr/bin/sort -z \
+              | /usr/bin/xargs -0 /usr/bin/shasum -a 256; /usr/bin/shasum -a 256 < "$CORE/libnc_ffi.a") \
+              | /usr/bin/shasum -a 256 | /usr/bin/cut -c1-7)
+            version=$((16#$hash))
+            /usr/bin/xcodebuild -create-xcframework -library "$CORE/libnc_ffi.a" \
+              -headers "$CORE/headers" -output build/NixCodeCore.xcframework >/dev/null
+            /usr/bin/xcodebuild build -project NixCode.xcodeproj -scheme NixCode \
+              -configuration Release -destination 'generic/platform=iOS' \
+              -derivedDataPath "$TMPDIR/derived" -allowProvisioningUpdates \
+              CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY="Apple Development" \
+              DEVELOPMENT_TEAM="$team" CURRENT_PROJECT_VERSION="$version" -quiet
+            app="$TMPDIR/derived/Build/Products/Release-iphoneos/NixCode.app"
+            # Signed by that team and no other, whatever identities the keychain holds.
+            signed=$(/usr/bin/security cms -D -i "$app/embedded.mobileprovision" \
+              | /usr/bin/plutil -extract TeamIdentifier.0 raw -o - -)
+            [ "$signed" = "$team" ] || { echo "signed by team $signed, not the one in ~/.nix-code/team" >&2; exit 1; }
+            /usr/bin/ditto "$app" "$OUT/NixCode.app"
+            echo "NixCode for iPhone, build $version"
           '';
         in
         {
@@ -159,16 +214,25 @@
           };
           app = provable.lib.check {
             command = [ app ];
-            inputs = nixpkgs.lib.fileset.toSource {
-              root = ./apple;
-              fileset = nixpkgs.lib.fileset.unions [
-                ./apple/NixCode
-                ./apple/NixCodeUITests
-                ./apple/NixCode.xcodeproj/project.xcproj
-              ];
-            };
+            inputs = appSource;
             host = true;
             consumes.CORE = "core";
+            outputs = "OUT";
+            timeout = 1800;
+          };
+          core-ios = provable.lib.check {
+            command = [ coreIos ];
+            inputs = source;
+            host = true;
+            cache = [ "CARGO_TARGET_DIR" ];
+            outputs = "OUT";
+            timeout = 1800;
+          };
+          ios = provable.lib.check {
+            command = [ ios ];
+            inputs = appSource;
+            host = true;
+            consumes.CORE = "core-ios";
             outputs = "OUT";
             timeout = 1800;
           };
@@ -271,10 +335,14 @@
           "tests"
           "core"
           "app"
+          "core-ios"
+          "ios"
         ];
-        # What an admitted commit offers this Mac to install: the app, as Xcode built it.
+        # What an admitted commit offers this Mac to install: the Mac app as Xcode built it, and
+        # the iPhone app for it to put on the phones.
         channel.aarch64-darwin = {
           app = "app";
+          ios = "ios";
         };
       };
 
