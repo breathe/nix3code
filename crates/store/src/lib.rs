@@ -76,6 +76,19 @@ impl Store {
         Self::init(Connection::open(path)?)
     }
 
+    /// How many turns the database at `path` marks running, read without opening it as a
+    /// store: nothing is migrated or written, so any build may ask while a server of
+    /// another build runs on it.
+    pub fn running_turns(path: &Path) -> Result<usize> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM threads WHERE active_turn_id IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn open_in_memory() -> Result<Store> {
         Self::init(Connection::open_in_memory()?)
     }

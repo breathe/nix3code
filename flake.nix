@@ -327,6 +327,22 @@
       # What a commit must meet before it counts as main: its checks passed on the Mac. Linux
       # joins once a pass made on max-framework can be read here.
       #   nix develop -c provable gate main
+      # What `provable build` builds, pushes to the binary cache and signs: the server, whose
+      # closure holds the pinned agent. The cache and the signing key belong to a machine (the
+      # dev shell names them); the keys here are the machines' that may build.
+      provable.builds.aarch64-darwin.server = server (
+        import nixpkgs {
+          system = "aarch64-darwin";
+          config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) unfree;
+        }
+      );
+      # This Mac's folder until there is a cache both machines reach; provable wants a URL
+      # declared wherever keys are. The dev shell's PROVABLE_BINARY_CACHE is what is used.
+      provable.binaryCache.url = "file:///Users/ncohen/.local/share/provable/binary-cache";
+      provable.binaryCache.publicKeys = [
+        "m5-max-toast-build-1:uHf1KcNWBuq1v4+GXp6KslPsFmCAGI9+ldHvHjdzY+4="
+      ];
+
       provable.targets.main = {
         checks.aarch64-darwin = [
           "fmt"
@@ -338,12 +354,15 @@
           "core-ios"
           "ios"
         ];
-        # What an admitted commit offers this Mac to install: the Mac app as Xcode built it, and
-        # the iPhone app for it to put on the phones.
+        # What an admitted commit offers this Mac to install: the Mac app as Xcode built it, the
+        # iPhone app for it to put on the phones, and the server.
         channel.aarch64-darwin = {
           app = "app";
           ios = "ios";
+          server.build = "server";
         };
+        # The server, built and held by the binary cache with all it runs.
+        builds.aarch64-darwin = [ "server" ];
       };
 
       devShells = forAllSystems (
@@ -369,6 +388,12 @@
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
             # Scripts check this to refuse running outside the dev shell (and its pinned Rust).
+            # This machine's binary cache and build signing key, for `provable build` and `gate`.
+            shellHook = ''
+              if [ -z "''${PROVABLE_BINARY_CACHE:-}" ] && [ -f "$HOME/.config/provable/build-signing.key" ]; then
+                export PROVABLE_BINARY_CACHE="file://$HOME/.local/share/provable/binary-cache?secret-key=$HOME/.config/provable/build-signing.key"
+              fi
+            '';
             NIX_CODE_DEV_SHELL = "1";
             # The pinned agent the dev server runs, by store path (never a PATH lookup).
             NIX_CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";

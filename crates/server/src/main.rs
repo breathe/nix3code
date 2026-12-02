@@ -46,11 +46,12 @@ async fn main() {
         ["devices", "list"] => devices_list(),
         ["devices", "approve", code] => devices_approve(code),
         ["devices", "revoke", key] => devices_revoke(key),
+        ["turns"] => turns(),
         ["service", "install"] => service_install(),
         ["service", "uninstall"] => service::uninstall(),
         _ => {
             eprintln!(
-                "usage: nix-code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | service install | service uninstall"
+                "usage: nix-code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | turns | service install | service uninstall"
             );
             std::process::exit(2);
         }
@@ -282,6 +283,22 @@ fn store() -> Result<Store, Error> {
         .into());
     }
     Ok(Store::open(&path)?)
+}
+
+/// Says how many turns are running and exits 75 when any is: what puts a new build into
+/// place asks first, so a restart never ends an agent's turn.
+fn turns() -> Result<(), Error> {
+    let path = home().join("state.sqlite");
+    let running = if path.exists() {
+        Store::running_turns(&path)?
+    } else {
+        0
+    };
+    println!("{running} running");
+    if running > 0 {
+        std::process::exit(75);
+    }
+    Ok(())
 }
 
 fn devices_list() -> Result<(), Error> {

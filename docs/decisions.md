@@ -205,9 +205,16 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   build was signed by any other team. Its profile holds every phone registered with that
   team. Its build number is derived from what it is built of, so the home configuration
   that puts it on the phones can tell which build each has.
-- The server is not offered. An offer is one content-addressed store path, and the server
-  needs its closure (the pinned `claude`, its wrapper's tools, libiconv), which an offer does
-  not hold. That waits for provable to offer a build entry.
+- The server is offered on the Mac as a build (`server`): `provable build` builds the
+  `nix-code` package, pushes it with its closure (the pinned `claude`, its wrapper's tools)
+  to a binary cache and signs it, and the gate admits a commit only when the cache holds it.
+  The cache and the signing key belong to the machine, so the dev shell names them
+  (`PROVABLE_BINARY_CACHE`); the flake declares only the public keys of the machines that
+  build. Linux is not offered yet: provable admits an offer only for the gating machine's
+  system.
+- `nix-code turns` says how many turns are running and exits 75 when any is, reading the
+  database without migrating it. What installs a new server asks the new build first, so a
+  restart never ends a turn.
 - provable is a private repository, so the input is `git+ssh`: the Mac and max-framework each
   fetch it with the SSH key they already hold for GitHub, and both dev shells have the
   command. No deploy key or token was added for it.

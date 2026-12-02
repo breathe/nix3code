@@ -397,3 +397,20 @@ fn refuses_a_newer_schema() {
     assert!(matches!(Store::open(&path), Err(Error::Invariant(_))));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn running_turns_are_counted_without_opening_the_store() {
+    let dir = std::env::temp_dir().join(format!("nc-store-turns-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.sqlite");
+    let mut s = Store::open(&path).unwrap();
+    s.append(1, &setup()).unwrap();
+    assert_eq!(Store::running_turns(&path).unwrap(), 0);
+    s.append(2, &turn("u1")).unwrap();
+    assert_eq!(
+        Store::running_turns(&path).unwrap(),
+        1,
+        "asked while the store is open elsewhere"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
