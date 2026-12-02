@@ -346,6 +346,8 @@
         channelKeys = [
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIFjhoC0tGTTr45003dHZCn5cj6rzDw1S1KswgomtAD4"
         ];
+        # The gate pushes the channel there, so another machine can follow it.
+        channelRemote = "origin";
         checks.aarch64-darwin = [
           "fmt"
           "clippy"
