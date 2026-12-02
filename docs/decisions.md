@@ -212,6 +212,11 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   (`PROVABLE_BINARY_CACHE`); the flake declares only the public keys of the machines that
   build. Linux is not offered yet: provable admits an offer only for the gating machine's
   system.
+- The channel is signed. The `main` target lists the key allowed to move it
+  (`channelKeys`), the gate signs each channel commit with it, and a follower pins the same
+  key, so it follows only what this gate admitted. The key belongs to the machine that
+  gates and is named by the dev shell (`PROVABLE_CHANNEL_KEY`).
+  `nix develop -c provable admit main` checks, builds and gates HEAD in one step.
 - `nix-code turns` says how many turns are running and exits 75 when any is, reading the
   database without migrating it. What installs a new server asks the new build first, so a
   restart never ends a turn.

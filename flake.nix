@@ -336,14 +336,16 @@
           config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) unfree;
         }
       );
-      # This Mac's folder until there is a cache both machines reach; provable wants a URL
-      # declared wherever keys are. The dev shell's PROVABLE_BINARY_CACHE is what is used.
-      provable.binaryCache.url = "file:///Users/ncohen/.local/share/provable/binary-cache";
       provable.binaryCache.publicKeys = [
         "m5-max-toast-build-1:uHf1KcNWBuq1v4+GXp6KslPsFmCAGI9+ldHvHjdzY+4="
       ];
 
       provable.targets.main = {
+        # The gate signs the channel's commit with this key (held by the machine that gates),
+        # and a follower pins it: only what this gate admitted is followed.
+        channelKeys = [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIFjhoC0tGTTr45003dHZCn5cj6rzDw1S1KswgomtAD4"
+        ];
         checks.aarch64-darwin = [
           "fmt"
           "clippy"
@@ -388,10 +390,14 @@
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
             # Scripts check this to refuse running outside the dev shell (and its pinned Rust).
-            # This machine's binary cache and build signing key, for `provable build` and `gate`.
+            # This machine's binary cache, its build signing key and the channel's key, for
+            # `provable admit` (and `build` and `gate`).
             shellHook = ''
               if [ -z "''${PROVABLE_BINARY_CACHE:-}" ] && [ -f "$HOME/.config/provable/build-signing.key" ]; then
                 export PROVABLE_BINARY_CACHE="file://$HOME/.local/share/provable/binary-cache?secret-key=$HOME/.config/provable/build-signing.key"
+              fi
+              if [ -z "''${PROVABLE_CHANNEL_KEY:-}" ] && [ -f "$HOME/.config/provable/channel-nix-code-main" ]; then
+                export PROVABLE_CHANNEL_KEY="$HOME/.config/provable/channel-nix-code-main"
               fi
             '';
             NIX_CODE_DEV_SHELL = "1";
