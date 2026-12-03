@@ -330,15 +330,24 @@
       # What `provable build` builds, pushes to the binary cache and signs: the server, whose
       # closure holds the pinned agent. The cache and the signing key belong to a machine (the
       # dev shell names them); the keys here are the machines' that may build.
-      provable.builds.aarch64-darwin.server = server (
-        import nixpkgs {
-          system = "aarch64-darwin";
-          config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) unfree;
-        }
-      );
-      provable.binaryCache.publicKeys = [
-        "m5-max-toast-build-1:uHf1KcNWBuq1v4+GXp6KslPsFmCAGI9+ldHvHjdzY+4="
-      ];
+      provable.builds = nixpkgs.lib.genAttrs [ "aarch64-darwin" "x86_64-linux" ] (system: {
+        server = server (
+          import nixpkgs {
+            inherit system;
+            config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) unfree;
+          }
+        );
+      });
+      provable.binaryCache = {
+        publicKeys = [
+          "m5-max-toast-build-1:uHf1KcNWBuq1v4+GXp6KslPsFmCAGI9+ldHvHjdzY+4="
+          "max-framework-build-1:FVUoVHxNExNOvGs3NNL/aGX6iwuu0FeldvE7pePaYI4="
+        ];
+        # The cache is private. provable reaches it only as these authorities, which a machine
+        # holds as a credentials file of its own (the dev shell names it).
+        readAuthority = "nix-cache-read";
+        writeAuthority = "nix-cache-write";
+      };
 
       provable.targets.main = {
         # The gate signs the channel's commit with this key (held by the machine that gates),
@@ -365,8 +374,12 @@
           ios = "ios";
           server.build = "server";
         };
-        # The server, built and held by the binary cache with all it runs.
+        # And a Linux machine the server alone.
+        channel.x86_64-linux.server.build = "server";
+        # The server, built and held by the binary cache with all it runs. Each system's is
+        # built on a machine of that system; the gate only asks the cache for it.
         builds.aarch64-darwin = [ "server" ];
+        builds.x86_64-linux = [ "server" ];
       };
 
       devShells = forAllSystems (
@@ -392,11 +405,17 @@
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
             # Scripts check this to refuse running outside the dev shell (and its pinned Rust).
-            # This machine's binary cache, its build signing key and the channel's key, for
-            # `provable admit` (and `build` and `gate`).
+            # The binary cache, this machine's credential for it, its build signing key and the
+            # channel's key, for `provable admit` (and `build` and `gate`). The cache is the
+            # tailnet's private one; a machine without a credential for it uses a folder.
             shellHook = ''
               if [ -z "''${PROVABLE_BINARY_CACHE:-}" ] && [ -f "$HOME/.config/provable/build-signing.key" ]; then
-                export PROVABLE_BINARY_CACHE="file://$HOME/.local/share/provable/binary-cache?secret-key=$HOME/.config/provable/build-signing.key"
+                if [ -f "$HOME/.config/provable/nix-cache.credentials" ]; then
+                  export PROVABLE_BINARY_CACHE="s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache&secret-key=$HOME/.config/provable/build-signing.key"
+                  export PROVABLE_AUTHORITIES="nix-cache-read=$HOME/.config/provable/nix-cache.credentials,nix-cache-write=$HOME/.config/provable/nix-cache.credentials"
+                else
+                  export PROVABLE_BINARY_CACHE="file://$HOME/.local/share/provable/binary-cache?secret-key=$HOME/.config/provable/build-signing.key"
+                fi
               fi
               if [ -z "''${PROVABLE_CHANNEL_KEY:-}" ] && [ -f "$HOME/.config/provable/channel-nix-code-main" ]; then
                 export PROVABLE_CHANNEL_KEY="$HOME/.config/provable/channel-nix-code-main"

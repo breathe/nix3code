@@ -212,6 +212,12 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   (`PROVABLE_BINARY_CACHE`); the flake declares only the public keys of the machines that
   build. Linux is not offered yet: provable admits an offer only for the gating machine's
   system.
+- Built servers live in the tailnet's private binary cache (an S3 store on max-framework).
+  provable reaches it only as the authorities the flake names (`readAuthority`,
+  `writeAuthority`); each machine holds its own credentials file for them, named by the dev
+  shell. The Mac and max-framework each build the server for their own system
+  (`nix develop -c provable build`) and sign it with their own key; the gate, on the Mac,
+  asks the cache for both.
 - The channel is signed. The `main` target lists the key allowed to move it
   (`channelKeys`), the gate signs each channel commit with it, and a follower pins the same
   key, so it follows only what this gate admitted. The key belongs to the machine that
