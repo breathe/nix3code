@@ -55,35 +55,40 @@ pub fn routes(env: &[(String, String)]) -> Result<Routes, String> {
     }
 }
 
+/// That an authority may be given to a domain's agents: it is for a family of tools, and
+/// the machine has it in the domain of the same name. A route of another party's is never
+/// given, whatever it is called.
+fn belongs(
+    domain: &Domain,
+    authority: &DomainAuthority,
+    routed: Option<&str>,
+) -> Result<(), String> {
+    if delivery(&authority.family).is_none() {
+        return Err(format!("{} is not a family of tools", authority.family));
+    }
+    match routed {
+        Some(d) if d == domain.name => Ok(()),
+        Some(other) => Err(format!(
+            "the authority {} belongs to the domain {other}",
+            authority.name
+        )),
+        None => Err(format!(
+            "the authority {} belongs to no domain on this machine",
+            authority.name
+        )),
+    }
+}
+
 /// One of a domain's authorities as this machine has it, or why it has not.
 pub fn acquire(
     routes: &Routes,
     domain: &Domain,
     authority: &DomainAuthority,
 ) -> Result<Acquired, String> {
-    if delivery(&authority.family).is_none() {
-        return Err(format!("{} is not a family of tools", authority.family));
-    }
-    let acquired = routes.acquire(&authority.name).map_err(|refusal| match refusal {
-        // provable's own words name its command line; here the routes file is the place.
-        provable_trust::Refusal::NoRoute { authority, .. } => format!(
-            "this machine's routes file names no authority {authority} (the file {ROUTES} names in the login shell)"
-        ),
-        other => other.to_string(),
-    })?;
-    // A route of another party's is never given, whatever it is called.
-    if acquired.domain.as_deref() != Some(domain.name.as_str()) {
-        return Err(match &acquired.domain {
-            Some(other) => format!(
-                "the authority {} belongs to the domain {other}",
-                authority.name
-            ),
-            None => format!(
-                "the authority {} belongs to no domain on this machine",
-                authority.name
-            ),
-        });
-    }
+    let acquired = routes
+        .acquire(&authority.name)
+        .map_err(|refusal| refusal.to_string())?;
+    belongs(domain, authority, acquired.domain.as_deref())?;
     Ok(acquired)
 }
 
@@ -94,16 +99,18 @@ pub fn check(domain: &Domain, env: &[(String, String)]) -> ops::DomainChecked {
         .authorities
         .iter()
         .map(|a| {
-            let had = routes
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|r| acquire(r, domain, a));
+            // Asked without using it: nothing is unsealed and no hardware is asked.
+            let had = routes.as_ref().map_err(Clone::clone).and_then(|r| {
+                let had = r.check(&a.name).map_err(|refusal| refusal.to_string())?;
+                belongs(domain, a, had.domain.as_deref())?;
+                Ok(had)
+            });
             ops::AuthorityState {
                 name: a.name.clone(),
                 family: a.family.clone(),
                 had: had.is_ok(),
                 detail: match had {
-                    Ok(acquired) => acquired.chain.join(" > "),
+                    Ok(had) => had.chain.join(" > "),
                     Err(why) => why,
                 },
             }

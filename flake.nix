@@ -344,6 +344,20 @@
           cargoLock = ./Cargo.lock;
           allowBuiltinFetchGit = true;
         }
+        // {
+          # provable-trust in Cargo.lock is the commit the flake's lock has for provable.
+          pin = provable.lib.cargoPin {
+            inherit pkgs;
+            src = nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./flake.lock
+                ./Cargo.lock
+              ];
+            };
+            input = "provable";
+          };
+        }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin (appChecks pkgs)
       );
 
@@ -381,6 +395,7 @@
         # The gate pushes the channel there, so another machine can follow it.
         channelRemote = "origin";
         checks.aarch64-darwin = [
+          "pin"
           "fmt"
           "clippy"
           "compile"
