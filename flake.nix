@@ -387,9 +387,13 @@
       };
 
       provable.targets.main = {
-        # The gate signs the channel's commit with this key (held by the machine that gates),
-        # and a follower pins it: only what this gate admitted is followed.
+        # The gate signs the channel's commit as this authority, and a follower pins the key:
+        # only what this gate admitted is followed. The gating Mac has it as a key its Secure
+        # Enclave holds (its routes file says so); the key never exists as a file.
+        channelAuthority = "nix-code-channel";
         channelKeys = [
+          "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNDRDzlchwPhbrT5u12fAlJ9aqyqqJjmX1PbpBwvOJK+KlJK7AMYXIa1ijEZ0xuTcq1xSVD2FJAV0SmofBWwVWM="
+          # The key in a file that signed before; here until no follower needs it.
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIFjhoC0tGTTr45003dHZCn5cj6rzDw1S1KswgomtAD4"
         ];
         # The gate pushes the channel there, so another machine can follow it.
@@ -443,20 +447,26 @@
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
             # Scripts check this to refuse running outside the dev shell (and its pinned Rust).
-            # The binary cache, this machine's credential for it, its build signing key and the
-            # channel's key, for `provable admit` (and `build` and `gate`). The cache is the
-            # tailnet's private one; a machine without a credential for it uses a folder.
+            # The binary cache and this machine's build signing key, for `provable admit` (and
+            # `build` and `gate`). The cache is the tailnet's private one; a machine without a
+            # credential for it uses a folder. Credentials come by name from the machine's
+            # routes file where it has one (the Mac: its home configuration writes it), and
+            # from the cache's key file named here where it does not yet.
             shellHook = ''
-              if [ -z "''${PROVABLE_BINARY_CACHE:-}" ] && [ -f "$HOME/.config/provable/build-signing.key" ]; then
-                if [ -f "$HOME/.config/provable/nix-cache.credentials" ]; then
-                  export PROVABLE_BINARY_CACHE="s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache&secret-key=$HOME/.config/provable/build-signing.key"
-                  export PROVABLE_AUTHORITIES="nix-cache-read=$HOME/.config/provable/nix-cache.credentials,nix-cache-write=$HOME/.config/provable/nix-cache.credentials"
-                else
-                  export PROVABLE_BINARY_CACHE="file://$HOME/.local/share/provable/binary-cache?secret-key=$HOME/.config/provable/build-signing.key"
+              provable=$HOME/.config/provable
+              if [ -z "''${PROVABLE_AUTHORITIES:-}" ]; then
+                if [ -f "$provable/routes.json" ]; then
+                  export PROVABLE_AUTHORITIES="$provable/routes.json"
+                elif [ -f "$provable/nix-cache.credentials" ]; then
+                  export PROVABLE_AUTHORITIES="nix-cache-read=$provable/nix-cache.credentials,nix-cache-write=$provable/nix-cache.credentials"
                 fi
               fi
-              if [ -z "''${PROVABLE_CHANNEL_KEY:-}" ] && [ -f "$HOME/.config/provable/channel-nix-code-main" ]; then
-                export PROVABLE_CHANNEL_KEY="$HOME/.config/provable/channel-nix-code-main"
+              if [ -z "''${PROVABLE_BINARY_CACHE:-}" ] && [ -f "$provable/build-signing.key" ]; then
+                if [ -f "$provable/nix-cache.credentials" ]; then
+                  export PROVABLE_BINARY_CACHE="s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache&secret-key=$provable/build-signing.key"
+                else
+                  export PROVABLE_BINARY_CACHE="file://$HOME/.local/share/provable/binary-cache?secret-key=$provable/build-signing.key"
+                fi
               fi
             '';
             NIX_CODE_DEV_SHELL = "1";
