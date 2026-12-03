@@ -132,8 +132,16 @@
             "${sources}"
             "--offline"
           ];
+          # uniffi's generator asks Cargo about the workspace itself, with no flags of ours, so
+          # the same sources are also Cargo's own configuration for the check.
+          everyCargo = ''
+            export CARGO_HOME="$TMPDIR/cargo" CARGO_NET_OFFLINE=true
+            mkdir -p "$CARGO_HOME"
+            cp ${sources} "$CARGO_HOME/config.toml"
+          '';
           core = pkgs.writeShellScript "nix-code-core" ''
             set -euo pipefail
+            ${everyCargo}
             target=aarch64-apple-darwin
             cargo build -p nc-ffi --lib --release --target $target ${offline}
             lib="$CARGO_TARGET_DIR/$target/release/libnc_ffi.a"
@@ -169,7 +177,8 @@
           # for iOS by Xcode's compiler, which only the machine has; cargo is still the pinned one.
           coreIos = pkgs.writeShellScript "nix-code-core-ios" ''
             set -euo pipefail
-            export PATH="${toolchainFor pkgs}/bin:$PATH" CARGO_HOME="$TMPDIR/cargo"
+            export PATH="${toolchainFor pkgs}/bin:$PATH"
+            ${everyCargo}
             target=aarch64-apple-ios
             cargo build -p nc-ffi --lib --release --target $target ${offline}
             lib="$CARGO_TARGET_DIR/$target/release/libnc_ffi.a"
