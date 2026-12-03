@@ -406,8 +406,12 @@ async fn run(
         "domain.set" => {
             let a: ops::DomainSet = args(&cmd.body)?;
             ok(ops::Created {
-                id: e.set_domain(a.domain_id.as_deref(), &a.name, &a.roots, a.ambient)?,
+                id: e.set_domain(a.domain_id.as_deref(), &a.name, &a.roots, &a.authorities)?,
             })
+        }
+        "domain.check" => {
+            let a: ops::DomainCheck = args(&cmd.body)?;
+            ok(e.check_domain(&a.domain_id)?)
         }
         "account.check" => {
             let a: ops::AccountCheck = args(&cmd.body)?;

@@ -167,7 +167,7 @@ fn batches() -> Vec<Vec<Event>> {
             domain_id: "d1".into(),
             name: "oss".into(),
             roots: vec!["/work".into()],
-            ambient: true,
+            authorities: vec![],
         }],
         vec![Event::AccountAssigned {
             account_id: "a".into(),
@@ -177,7 +177,10 @@ fn batches() -> Vec<Vec<Event>> {
             domain_id: "d1".into(),
             name: "open source".into(),
             roots: vec!["/work".into(), "/play".into()],
-            ambient: false,
+            authorities: vec![nc_protocol::DomainAuthority {
+                name: "oss-git-ssh".into(),
+                family: "ssh".into(),
+            }],
         }],
     ]
 }

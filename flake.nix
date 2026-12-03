@@ -115,7 +115,12 @@
           # The crates as real folders: nixpkgs' vendor directory links to each crate, and
           # uniffi's templates find their configuration by a path that breaks across a link.
           vendor = pkgs.runCommand "nix-code-vendor" { } ''
-            cp -rL ${pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; }} $out
+            cp -rL ${
+              pkgs.rustPlatform.importCargoLock {
+                lockFile = ./Cargo.lock;
+                allowBuiltinFetchGit = true;
+              }
+            } $out
           '';
           offline = pkgs.lib.escapeShellArgs [
             "--config"
@@ -253,7 +258,12 @@
           {
             version = "0.1.0";
             src = source;
-            cargoLock.lockFile = ./Cargo.lock;
+            # provable-trust comes from provable's private repository, fetched at evaluation
+            # with the user's SSH key as the flake input is.
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              allowBuiltinFetchGit = true;
+            };
             nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
             # nixpkgs' cargo hook forces the system SQLite; use the bundled one, as dev builds do,
             # so the server binary carries its own.
@@ -320,6 +330,7 @@
           data = testData;
           shell = checkShell pkgs;
           cargoLock = ./Cargo.lock;
+          allowBuiltinFetchGit = true;
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin (appChecks pkgs)
       );

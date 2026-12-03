@@ -760,24 +760,44 @@ async fn a_login_runs_only_in_its_own_domains_directories() {
     }
     let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
 
-    let oss = e.set_domain(None, "oss", &[path(&work)], true).unwrap();
-    let job = e.set_domain(None, "job", &[path(&inner)], false).unwrap();
+    let oss = e.set_domain(None, "oss", &[path(&work)], &[]).unwrap();
+    let authority = |name: &str, family: &str| nc_protocol::DomainAuthority {
+        name: name.into(),
+        family: family.into(),
+    };
+    let job = e
+        .set_domain(
+            None,
+            "job",
+            &[path(&inner)],
+            &[authority("job-git-ssh", "ssh")],
+        )
+        .unwrap();
+    for (bad, why) in [
+        (
+            vec![authority("a", "carrier-pigeon")],
+            "a family that is none",
+        ),
+        (
+            vec![authority("a", "ssh"), authority("a", "git")],
+            "a name twice",
+        ),
+        (
+            vec![authority("a", "ssh"), authority("b", "ssh")],
+            "a family twice",
+        ),
+        (vec![authority(" ", "ssh")], "no name"),
+    ] {
+        assert!(e.set_domain(None, "bad", &[], &bad).is_err(), "{why}");
+    }
     assert!(
-        e.set_domain(None, "oss", &[], true).is_err(),
+        e.set_domain(None, "oss", &[], &[]).is_err(),
         "a name is one domain's"
     );
     assert!(
-        e.set_domain(None, "other", &[path(&work)], true).is_err(),
+        e.set_domain(None, "other", &[path(&work)], &[]).is_err(),
         "a root is one domain's"
     );
-    assert!(
-        w.home
-            .join("domains")
-            .join(&job)
-            .join("ssh/config")
-            .is_file()
-    );
-    assert!(!w.home.join("domains").join(&oss).exists());
 
     let mine = e.add_account_in("mine", None, Some(&oss)).unwrap();
     let theirs = e.add_account_in("theirs", None, Some(&job)).unwrap();
@@ -824,7 +844,7 @@ async fn a_login_runs_only_in_its_own_domains_directories() {
 
     // Replacing a domain keeps its id and its logins.
     let same = e
-        .set_domain(Some(&job), "employer", &[path(&inner)], false)
+        .set_domain(Some(&job), "employer", &[path(&inner)], &[])
         .unwrap();
     assert_eq!(same, job);
     let shell = e.shell().unwrap();

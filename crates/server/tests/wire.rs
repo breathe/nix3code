@@ -455,7 +455,8 @@ async fn a_client_sets_domains_and_assigns_logins() {
     let domain = c
         .call(
             "domain.set",
-            json!({"domain_id": null, "name": "oss", "roots": [work], "ambient": true}),
+            json!({"domain_id": null, "name": "oss", "roots": [work],
+                   "authorities": [{"name": "oss-git-ssh", "family": "ssh"}]}),
         )
         .await
         .unwrap()["id"]
@@ -479,6 +480,19 @@ async fn a_client_sets_domains_and_assigns_logins() {
     let shell: nc_protocol::Shell =
         serde_json::from_value(c.call("shell.subscribe", json!({})).await.unwrap()).unwrap();
     assert_eq!(shell.domains[0].name, "oss");
+    assert_eq!(shell.domains[0].authorities[0].name, "oss-git-ssh");
+    // The test's server names no routes file, so it has no authority: said, not hidden.
+    let checked: ops::DomainChecked = serde_json::from_value(
+        c.call("domain.check", json!({"domain_id": domain}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !checked.authorities[0].had,
+        "{}",
+        checked.authorities[0].detail
+    );
     assert_eq!(
         shell.accounts[0].domain_id.as_deref(),
         Some(domain.as_str())

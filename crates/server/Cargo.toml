@@ -20,6 +20,7 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 libc = { workspace = true }
 nc-trust = { path = "../trust" }
+provable-trust = { workspace = true }
 serde = { workspace = true }
 tracing-subscriber = { workspace = true }
 nc-claude = { path = "../claude" }

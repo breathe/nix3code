@@ -437,14 +437,45 @@ impl Core {
         domain_id: Option<String>,
         name: String,
         roots: Vec<String>,
-        ambient: bool,
+        authorities: Vec<AuthorityView>,
     ) -> Result<String> {
         let c = self.host(&host_id)?.client.clone();
+        let authorities: Vec<nc_protocol::DomainAuthority> = authorities
+            .into_iter()
+            .map(|a| nc_protocol::DomainAuthority {
+                name: a.name,
+                family: a.family,
+            })
+            .collect();
         Ok(on_runtime(async move {
-            c.set_domain(domain_id.as_deref(), &name, &roots, ambient)
+            c.set_domain(domain_id.as_deref(), &name, &roots, &authorities)
                 .await
         })
         .await?)
+    }
+
+    /// Whether the host has each credential a domain's agents are given, and which it has
+    /// for the domain.
+    pub async fn check_domain(
+        &self,
+        host_id: String,
+        domain_id: String,
+    ) -> Result<DomainCheckView> {
+        let c = self.host(&host_id)?.client.clone();
+        let checked = on_runtime(async move { c.check_domain(&domain_id).await }).await?;
+        Ok(DomainCheckView {
+            authorities: checked
+                .authorities
+                .into_iter()
+                .map(|a| AuthorityStateView {
+                    name: a.name,
+                    family: a.family,
+                    had: a.had,
+                    detail: a.detail,
+                })
+                .collect(),
+            available: checked.available,
+        })
     }
 
     /// Start signing a login in to its provider, on its host. Returns the page to open in any
@@ -665,8 +696,32 @@ pub struct DomainView {
     pub name: String,
     /// The directories whose threads belong to it.
     pub roots: Vec<String>,
-    /// Whether its agents run with the host's own credentials, not ones of the domain's.
-    pub ambient: bool,
+    /// The credentials its agents are given, and nothing else of the host's.
+    pub authorities: Vec<AuthorityView>,
+}
+
+/// A credential a domain's agents are given: the name the host has it under, and the family
+/// of tools it is for ("ssh", "git", "aws", "kubernetes", "github", "gcloud", "docker").
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AuthorityView {
+    pub name: String,
+    pub family: String,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct DomainCheckView {
+    pub authorities: Vec<AuthorityStateView>,
+    /// Authorities the host has for this domain, whether the domain names them or not.
+    pub available: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AuthorityStateView {
+    pub name: String,
+    pub family: String,
+    pub had: bool,
+    /// The chain it stands on when had; why not when not.
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -943,7 +998,14 @@ fn shell_view(s: &nc_protocol::Shell, host: &Host) -> ShellView {
                 host_id: host.id.clone(),
                 name: d.name.clone(),
                 roots: d.roots.clone(),
-                ambient: d.ambient,
+                authorities: d
+                    .authorities
+                    .iter()
+                    .map(|a| AuthorityView {
+                        name: a.name.clone(),
+                        family: a.family.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
     }

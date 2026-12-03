@@ -50,13 +50,13 @@ impl Shell {
                 domain_id,
                 name,
                 roots,
-                ambient,
+                authorities,
             } => {
                 let domain = crate::Domain {
                     id: domain_id.clone(),
                     name: name.clone(),
                     roots: roots.clone(),
-                    ambient: *ambient,
+                    authorities: authorities.clone(),
                 };
                 match self.domains.iter_mut().find(|d| &d.id == domain_id) {
                     Some(d) => *d = domain,

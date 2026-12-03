@@ -35,8 +35,9 @@ pub enum Event {
         name: String,
         /// The directories whose threads belong to it.
         roots: Vec<String>,
-        /// Whether its agents run with the machine's own credentials.
-        ambient: bool,
+        /// The credentials its agents are given, by name.
+        #[serde(default)]
+        authorities: Vec<crate::DomainAuthority>,
     },
     ThreadCreated {
         thread_id: String,

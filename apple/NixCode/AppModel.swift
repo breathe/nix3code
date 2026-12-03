@@ -197,15 +197,21 @@ final class AppModel {
     }
 
     /// Add a domain (`domain: nil`) or replace one. False when the host refused; the alert says why.
-    func setDomain(host: String, domain: String?, name: String, roots: [String], ambient: Bool) async -> Bool {
+    func setDomain(host: String, domain: String?, name: String, roots: [String], authorities: [AuthorityView]) async -> Bool {
         guard let core else { return false }
         var saved = false
         await run {
-            _ = try await core.setDomain(hostId: host, domainId: domain, name: name, roots: roots, ambient: ambient)
+            _ = try await core.setDomain(hostId: host, domainId: domain, name: name, roots: roots, authorities: authorities)
             saved = true
         }
         shell = core.shell()
         return saved
+    }
+
+    /// Whether the host has each credential the domain's agents are given. Nil when it can't be asked.
+    func checkDomain(host: String, domain: String) async -> DomainCheckView? {
+        guard let core else { return nil }
+        return try? await core.checkDomain(hostId: host, domainId: domain)
     }
 
     /// What went wrong, for a view that says so itself rather than through the app's alert.

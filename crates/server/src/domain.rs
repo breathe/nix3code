@@ -1,195 +1,310 @@
 //! What an authorization domain gives an agent to run with (`docs/decisions.md`,
 //! "Authorization domains").
 //!
-//! An ambient domain's agents run with the login shell's environment, as every agent did
-//! before domains. Any other domain has a directory of its own, `<home>/domains/<id>`, and
-//! its agents are pointed at that for SSH, Git, GitHub and the clouds, with the login
-//! shell's own credentials taken out of their environment. This keeps one party's
-//! credentials out of another's work by default; it is not a wall, since every agent still
-//! runs as the same user and can read that user's files.
+//! A domain names the credentials its agents are given, each an **authority** the machine
+//! has under that name (provable's trust model: a machine's routes file says how each is
+//! had, and nothing is found by itself). An agent of a domain starts with nothing of the
+//! login shell's for any family of tools provable knows, and then with the domain's
+//! authorities, each in the form its tools read. This is a guard against accidents, not a
+//! wall: every agent runs as the same user and can read that user's files.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use nc_protocol::Domain;
+use nc_protocol::wire::ops;
+use nc_protocol::{Domain, DomainAuthority};
+use provable_trust::{Acquired, Delivery, Given, Routes};
 
 /// The variable an agent can read to know its domain.
 pub const NAME: &str = "NIX_CODE_DOMAIN";
 
-pub fn dir(home: &Path, id: &str) -> PathBuf {
-    home.join("domains").join(id)
-}
+/// The variable, in the login shell's environment, that names the machine's routes file:
+/// the one provable reads too.
+pub const ROUTES: &str = "PROVABLE_AUTHORITIES";
 
-/// Variables that carry or point at the login shell's credentials. Names ending in `_` are
-/// prefixes.
-const AMBIENT: &[&str] = &[
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    "GH_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-    "GH_CONFIG_DIR",
-    "GITHUB_TOKEN",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "KUBECONFIG",
-    "AWS_",
-    "CLOUDSDK_",
-    "AZURE_",
-    "TF_VAR_",
+/// The families a domain's authority can be for, and how each reaches its tools.
+pub const FAMILIES: &[(&str, Delivery)] = &[
+    ("ssh", Delivery::SshKey),
+    ("git", Delivery::GIT_CONFIG),
+    ("aws", Delivery::AWS_CREDENTIALS),
+    ("kubernetes", Delivery::KUBECONFIG),
+    ("github", Delivery::GITHUB_CONFIG),
+    ("gcloud", Delivery::GCLOUD_CONFIG),
+    ("docker", Delivery::DOCKER_CONFIG),
 ];
 
-fn ambient(name: &str) -> bool {
-    AMBIENT.iter().any(|a| match a.strip_suffix('_') {
-        Some(_) => name.starts_with(a),
-        None => name == *a,
-    })
+pub fn delivery(family: &str) -> Option<Delivery> {
+    FAMILIES
+        .iter()
+        .find(|(name, _)| *name == family)
+        .map(|(_, d)| *d)
 }
 
-/// What the domain's directory stands in for, as (variable, path under the directory).
-const OWN: &[(&str, &str)] = &[
-    ("GH_CONFIG_DIR", "gh"),
-    ("CLOUDSDK_CONFIG", "gcloud"),
-    ("AWS_CONFIG_FILE", "aws/config"),
-    ("AWS_SHARED_CREDENTIALS_FILE", "aws/credentials"),
-    ("KUBECONFIG", "kube/config"),
-    ("GIT_CONFIG_GLOBAL", "gitconfig"),
-];
-
-/// The environment a thread's agent runs with: the login shell's, with the domain's own
-/// credentials in place of the shell's unless the domain is ambient (or there is none).
-pub fn env(
-    home: &Path,
-    domain: Option<&Domain>,
-    shell: &[(String, String)],
-) -> Vec<(String, String)> {
-    let Some(domain) = domain else {
-        return shell.to_vec();
-    };
-    let mut env: Vec<(String, String)> = shell.to_vec();
-    env.retain(|(k, _)| k != NAME);
-    env.push((NAME.into(), domain.name.clone()));
-    if domain.ambient {
-        return env;
+/// The machine's routes, from the file the environment names. None named: no routes, so no
+/// authority is had.
+pub fn routes(env: &[(String, String)]) -> Result<Routes, String> {
+    match env.iter().find(|(k, _)| k == ROUTES) {
+        Some((_, file)) if !file.is_empty() => {
+            if file.contains('=') {
+                return Err(format!(
+                    "{ROUTES} must name the machine's routes file, not routes themselves"
+                ));
+            }
+            Routes::read(&PathBuf::from(file))
+        }
+        _ => Ok(Routes::default()),
     }
-    env.retain(|(k, _)| !ambient(k));
-    let dir = dir(home, &domain.id);
-    for (name, path) in OWN {
-        env.push((
-            (*name).into(),
-            dir.join(path).to_string_lossy().into_owned(),
-        ));
-    }
-    env.push((
-        "GIT_SSH_COMMAND".into(),
-        format!("ssh -F '{}'", dir.join("ssh/config").display()),
-    ));
-    env
 }
 
-/// Make the domain's directory: private, with an SSH configuration that offers only the
-/// domain's own key (`ssh/id_ed25519`, made by whoever sets the domain up) and a Git
-/// configuration to fill in. Nothing already there is replaced.
-pub fn prepare(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    for sub in ["ssh", "aws", "kube", "gh", "gcloud"] {
-        std::fs::create_dir_all(dir.join(sub))?;
+/// One of a domain's authorities as this machine has it, or why it has not.
+pub fn acquire(
+    routes: &Routes,
+    domain: &Domain,
+    authority: &DomainAuthority,
+) -> Result<Acquired, String> {
+    if delivery(&authority.family).is_none() {
+        return Err(format!("{} is not a family of tools", authority.family));
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    std::fs::set_permissions(dir.join("ssh"), std::fs::Permissions::from_mode(0o700))?;
-    let ssh = dir.join("ssh");
-    let config = ssh.join("config");
-    if !config.exists() {
-        std::fs::write(
-            &config,
-            format!(
-                "Host *\n  IdentitiesOnly yes\n  IdentityAgent none\n  IdentityFile {}\n  UserKnownHostsFile {}\n",
-                ssh.join("id_ed25519").display(),
-                ssh.join("known_hosts").display(),
+    let acquired = routes.acquire(&authority.name).map_err(|refusal| match refusal {
+        // provable's own words name its command line; here the routes file is the place.
+        provable_trust::Refusal::NoRoute { authority, .. } => format!(
+            "this machine's routes file names no authority {authority} (the file {ROUTES} names in the login shell)"
+        ),
+        other => other.to_string(),
+    })?;
+    // A route of another party's is never given, whatever it is called.
+    if acquired.domain.as_deref() != Some(domain.name.as_str()) {
+        return Err(match &acquired.domain {
+            Some(other) => format!(
+                "the authority {} belongs to the domain {other}",
+                authority.name
             ),
-        )?;
+            None => format!(
+                "the authority {} belongs to no domain on this machine",
+                authority.name
+            ),
+        });
     }
-    let git = dir.join("gitconfig");
-    if !git.exists() {
-        std::fs::write(&git, "")?;
+    Ok(acquired)
+}
+
+/// Whether the machine has each of a domain's authorities, and which it has for the domain.
+pub fn check(domain: &Domain, env: &[(String, String)]) -> ops::DomainChecked {
+    let routes = routes(env);
+    let authorities = domain
+        .authorities
+        .iter()
+        .map(|a| {
+            let had = routes
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|r| acquire(r, domain, a));
+            ops::AuthorityState {
+                name: a.name.clone(),
+                family: a.family.clone(),
+                had: had.is_ok(),
+                detail: match had {
+                    Ok(acquired) => acquired.chain.join(" > "),
+                    Err(why) => why,
+                },
+            }
+        })
+        .collect();
+    let available = routes
+        .map(|r| {
+            r.named()
+                .filter(|(_, route)| route.domain.as_deref() == Some(domain.name.as_str()))
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    ops::DomainChecked {
+        authorities,
+        available,
     }
-    Ok(())
+}
+
+/// The environment a thread's agent runs with, and what it was given (one line for each
+/// authority, by name and chain, never its content). A thread in no domain runs with the
+/// login shell's environment, as every thread did before domains. A thread in a domain
+/// loses the shell's credentials and gets the domain's authorities that the machine has;
+/// one it has not is left out and said in `missing`.
+pub struct Environment {
+    pub env: Vec<(String, String)>,
+    pub given: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+pub fn environment(domain: Option<&Domain>, shell: &[(String, String)]) -> Environment {
+    let Some(domain) = domain else {
+        return Environment {
+            env: shell.to_vec(),
+            given: vec![],
+            missing: vec![],
+        };
+    };
+    let routes = routes(shell);
+    let mut acquired = Vec::new();
+    let mut missing = Vec::new();
+    for authority in &domain.authorities {
+        let had = routes
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|r| acquire(r, domain, authority));
+        match (had, delivery(&authority.family)) {
+            (Ok(a), Some(d)) => acquired.push((a, d)),
+            (Err(why), _) => missing.push(format!("{}: {why}", authority.name)),
+            (Ok(_), None) => {}
+        }
+    }
+    let given: Vec<Given> = acquired
+        .iter()
+        .map(|(acquired, delivery)| Given {
+            acquired,
+            delivery: *delivery,
+        })
+        .collect();
+    let base = shell
+        .iter()
+        .filter(|(k, _)| k != NAME && k != ROUTES)
+        .cloned();
+    let mut env = provable_trust::environment(base, &provable_trust::FAMILIES, &given);
+    env.push((NAME.into(), domain.name.clone()));
+    Environment {
+        env,
+        given: acquired.iter().map(|(a, _)| a.used()).collect(),
+        missing,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn shell() -> Vec<(String, String)> {
-        [
-            ("PATH", "/bin"),
-            ("SSH_AUTH_SOCK", "/tmp/agent"),
-            ("AWS_PROFILE", "mine"),
-            ("GH_TOKEN", "t"),
-            ("EDITOR", "vi"),
-        ]
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
-    }
-
-    fn domain(ambient: bool) -> Domain {
-        Domain {
-            id: "d1".into(),
-            name: "employer".into(),
-            roots: vec![],
-            ambient,
-        }
-    }
+    use std::os::unix::fs::PermissionsExt;
 
     fn get<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
         env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
     }
 
-    #[test]
-    fn no_domain_and_an_ambient_one_keep_the_shell_environment() {
-        let home = Path::new("/h");
-        assert_eq!(env(home, None, &shell()), shell());
-        let e = env(home, Some(&domain(true)), &shell());
-        assert_eq!(get(&e, "SSH_AUTH_SOCK"), Some("/tmp/agent"));
-        assert_eq!(get(&e, NAME), Some("employer"));
-    }
-
-    #[test]
-    fn a_domain_of_its_own_sees_its_credentials_and_not_the_shells() {
-        let e = env(Path::new("/h"), Some(&domain(false)), &shell());
-        for gone in ["SSH_AUTH_SOCK", "AWS_PROFILE", "GH_TOKEN"] {
-            assert_eq!(get(&e, gone), None, "{gone}");
+    fn domain(name: &str, authorities: &[(&str, &str)]) -> Domain {
+        Domain {
+            id: "d1".into(),
+            name: name.into(),
+            roots: vec![],
+            authorities: authorities
+                .iter()
+                .map(|(name, family)| DomainAuthority {
+                    name: (*name).into(),
+                    family: (*family).into(),
+                })
+                .collect(),
         }
-        assert_eq!(get(&e, "PATH"), Some("/bin"));
-        assert_eq!(get(&e, "EDITOR"), Some("vi"));
-        assert_eq!(get(&e, "GH_CONFIG_DIR"), Some("/h/domains/d1/gh"));
-        assert_eq!(
-            get(&e, "AWS_SHARED_CREDENTIALS_FILE"),
-            Some("/h/domains/d1/aws/credentials")
-        );
-        assert_eq!(
-            get(&e, "GIT_SSH_COMMAND"),
-            Some("ssh -F '/h/domains/d1/ssh/config'")
-        );
+    }
+
+    /// A machine with a key for `job` and one for `oss`, and a login shell full of the
+    /// user's own credentials.
+    fn machine(name: &str) -> (PathBuf, Vec<(String, String)>) {
+        let dir = std::env::temp_dir().join(format!("nc-domain-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for key in ["job-key", "oss-key", "loose-key"] {
+            std::fs::write(dir.join(key), "secret").unwrap();
+            std::fs::set_permissions(dir.join(key), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let routes = serde_json::json!({
+            "schema": "provable.routes.v1",
+            "authorities": {
+                "job-git-ssh": {"domain": "job", "parent": null, "form": "file", "source": dir.join("job-key")},
+                "oss-git-ssh": {"domain": "oss", "parent": null, "form": "file", "source": dir.join("oss-key")},
+                "loose": {"parent": null, "form": "file", "source": dir.join("loose-key")},
+            }
+        });
+        let file = dir.join("routes.json");
+        std::fs::write(&file, routes.to_string()).unwrap();
+        let shell = [
+            ("PATH", "/bin"),
+            ("EDITOR", "vi"),
+            ("SSH_AUTH_SOCK", "/tmp/agent"),
+            ("AWS_PROFILE", "mine"),
+            ("GH_TOKEN", "t"),
+            ("ANTHROPIC_API_KEY", "k"),
+            (ROUTES, file.to_str().unwrap()),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        (dir, shell)
     }
 
     #[test]
-    fn preparing_a_directory_keeps_what_is_there() {
-        let tmp = std::env::temp_dir().join(format!("nc-domain-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        prepare(&tmp).unwrap();
-        let config = tmp.join("ssh/config");
-        assert!(
-            std::fs::read_to_string(&config)
-                .unwrap()
-                .contains("IdentitiesOnly yes")
+    fn a_thread_in_no_domain_keeps_the_shell_environment() {
+        let (dir, shell) = machine("none");
+        let e = environment(None, &shell);
+        assert_eq!(e.env, shell);
+        assert!(e.given.is_empty() && e.missing.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_domains_agent_gets_its_authorities_and_none_of_the_shells_credentials() {
+        let (dir, shell) = machine("given");
+        let job = domain("job", &[("job-git-ssh", "ssh")]);
+        let e = environment(Some(&job), &shell);
+        for gone in [
+            "SSH_AUTH_SOCK",
+            "AWS_PROFILE",
+            "GH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            ROUTES,
+        ] {
+            assert_eq!(get(&e.env, gone), None, "{gone}");
+        }
+        assert_eq!(get(&e.env, "PATH"), Some("/bin"));
+        assert_eq!(get(&e.env, "EDITOR"), Some("vi"));
+        assert_eq!(get(&e.env, NAME), Some("job"));
+        let ssh = get(&e.env, "GIT_SSH_COMMAND").unwrap();
+        assert!(ssh.contains(dir.join("job-key").to_str().unwrap()), "{ssh}");
+        // Tools that would look in the home folder are pointed away from it.
+        assert!(get(&e.env, "GH_CONFIG_DIR").is_some());
+        assert!(get(&e.env, "AWS_SHARED_CREDENTIALS_FILE").is_some());
+        assert_eq!(e.given.len(), 1);
+        assert!(e.given[0].starts_with("job: job-git-ssh"), "{:?}", e.given);
+        assert!(!e.given[0].contains("secret"));
+        assert!(e.missing.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn another_partys_authority_is_never_given_whatever_the_domain_names() {
+        let (dir, shell) = machine("other");
+        let job = domain(
+            "job",
+            &[
+                ("oss-git-ssh", "ssh"),
+                ("loose", "aws"),
+                ("absent", "git"),
+                ("job-git-ssh", "carrier-pigeon"),
+            ],
         );
-        std::fs::write(&config, "mine").unwrap();
-        prepare(&tmp).unwrap();
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), "mine");
-        std::fs::remove_dir_all(&tmp).unwrap();
+        let e = environment(Some(&job), &shell);
+        assert!(e.given.is_empty(), "{:?}", e.given);
+        assert_eq!(e.missing.len(), 4, "{:?}", e.missing);
+        assert!(e.missing[0].contains("belongs to the domain oss"));
+        assert!(e.missing[1].contains("belongs to no domain"));
+        assert!(!get(&e.env, "GIT_SSH_COMMAND").unwrap().contains("oss-key"));
+
+        let checked = check(&job, &shell);
+        assert!(checked.authorities.iter().all(|a| !a.had));
+        assert_eq!(checked.available, ["job-git-ssh"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_machine_that_names_no_routes_file_has_no_authorities() {
+        let job = domain("job", &[("job-git-ssh", "ssh")]);
+        let e = environment(Some(&job), &[("PATH".into(), "/bin".into())]);
+        assert!(e.given.is_empty());
+        assert_eq!(e.missing.len(), 1);
+        assert_eq!(get(&e.env, NAME), Some("job"));
     }
 }

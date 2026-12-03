@@ -286,13 +286,21 @@ impl Client {
         domain_id: Option<&str>,
         name: &str,
         roots: &[String],
-        ambient: bool,
+        authorities: &[nc_protocol::DomainAuthority],
     ) -> Result<String> {
         self.created(
             "domain.set",
-            json!({ "domain_id": domain_id, "name": name, "roots": roots, "ambient": ambient }),
+            json!({ "domain_id": domain_id, "name": name, "roots": roots, "authorities": authorities }),
         )
         .await
+    }
+
+    /// Whether the server has each credential a domain's agents are given.
+    pub async fn check_domain(&self, domain_id: &str) -> Result<ops::DomainChecked> {
+        decode(
+            self.call("domain.check", json!({ "domain_id": domain_id }))
+                .await?,
+        )
     }
 
     /// Start the provider's sign-in for a login; returns the page to open.

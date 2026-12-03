@@ -214,14 +214,31 @@ async fn populate(w: &World, src: &Path) {
     let work = w.engine.add_account("work", None).unwrap();
     let home = w.engine.add_account("home", None).unwrap();
     // Two domains to show in the settings, beside the folders the threads here run in: the
-    // user's own, and an employer's with credentials and a login of its own.
+    // user's own, and an employer's with a login and credentials of its own.
     let roots = |d: &Path| vec![d.to_string_lossy().into_owned()];
+    let authority = |name: &str, family: &str| nc_protocol::DomainAuthority {
+        name: name.into(),
+        family: family.into(),
+    };
     w.engine
-        .set_domain(None, "oss", &roots(&dir("oss")), true)
+        .set_domain(
+            None,
+            "oss",
+            &roots(&dir("oss")),
+            &[authority("oss-git-ssh", "ssh"), authority("oss-git", "git")],
+        )
         .unwrap();
     let employer = w
         .engine
-        .set_domain(None, "employer", &roots(&dir("client")), false)
+        .set_domain(
+            None,
+            "employer",
+            &roots(&dir("client")),
+            &[
+                authority("employer-git-ssh", "ssh"),
+                authority("employer-aws", "aws"),
+            ],
+        )
         .unwrap();
     w.engine
         .add_account_in("employer", None, Some(&employer))

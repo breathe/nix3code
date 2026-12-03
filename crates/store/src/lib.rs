@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/006_account_sign_in.sql"),
     include_str!("migrations/007_queued.sql"),
     include_str!("migrations/008_domains.sql"),
+    include_str!("migrations/009_domain_authorities.sql"),
 ];
 
 #[derive(Debug)]
@@ -218,13 +219,13 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         let domains = self
             .conn
-            .prepare("SELECT id, name, roots, ambient FROM domains ORDER BY created_at, id")?
+            .prepare("SELECT id, name, roots, authorities FROM domains ORDER BY created_at, id")?
             .query_map([], |r| {
                 Ok(Domain {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     roots: json_col(r, 2)?.unwrap_or_default(),
-                    ambient: r.get(3)?,
+                    authorities: json_col(r, 3)?.unwrap_or_default(),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -394,12 +395,18 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             domain_id,
             name,
             roots,
-            ambient,
+            authorities,
         } => {
             tx.execute(
-                "INSERT INTO domains (id, name, roots, ambient, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (id) DO UPDATE SET name = ?2, roots = ?3, ambient = ?4",
-                params![domain_id, name, serde_json::to_string(roots)?, ambient, at],
+                "INSERT INTO domains (id, name, roots, authorities, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (id) DO UPDATE SET name = ?2, roots = ?3, authorities = ?4",
+                params![
+                    domain_id,
+                    name,
+                    serde_json::to_string(roots)?,
+                    serde_json::to_string(authorities)?,
+                    at
+                ],
             )?;
         }
         Event::AccountChecked {

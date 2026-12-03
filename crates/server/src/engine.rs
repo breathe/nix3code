@@ -502,14 +502,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Add an authorization domain, or replace one whole. A domain that is not ambient gets
-    /// its own credentials directory.
+    /// Add an authorization domain, or replace one whole.
     pub fn set_domain(
         &self,
         domain_id: Option<&str>,
         name: &str,
         roots: &[String],
-        ambient: bool,
+        authorities: &[nc_protocol::DomainAuthority],
     ) -> Result<String> {
         let name = name.trim();
         if name.is_empty() {
@@ -546,17 +545,50 @@ impl Engine {
                 seen.push(root.clone());
             }
         }
-        let id = domain_id.map(str::to_owned).unwrap_or_else(new_id);
-        if !ambient {
-            crate::domain::prepare(&crate::domain::dir(&self.inner.cfg.home, &id))?;
+        // Whether the machine has an authority is not asked here: a domain may name one
+        // before the machine is given it.
+        let mut named: Vec<nc_protocol::DomainAuthority> = Vec::new();
+        for authority in authorities {
+            let a = nc_protocol::DomainAuthority {
+                name: authority.name.trim().to_owned(),
+                family: authority.family.clone(),
+            };
+            if a.name.is_empty() {
+                return Err(Error::Invalid("an authority needs a name".into()));
+            }
+            if crate::domain::delivery(&a.family).is_none() {
+                return Err(Error::Invalid(format!(
+                    "{} is not a family of tools an authority can be for",
+                    a.family
+                )));
+            }
+            if named.iter().any(|n| n.name == a.name) {
+                return Err(Error::Invalid(format!("{} is named twice", a.name)));
+            }
+            if named.iter().any(|n| n.family == a.family) {
+                return Err(Error::Invalid(format!(
+                    "two authorities are for {}; its tools take one",
+                    a.family
+                )));
+            }
+            named.push(a);
         }
+        let id = domain_id.map(str::to_owned).unwrap_or_else(new_id);
         self.inner.append(vec![Event::DomainSet {
             domain_id: id.clone(),
             name: name.to_owned(),
             roots: seen,
-            ambient,
+            authorities: named,
         }])?;
         Ok(id)
+    }
+
+    /// Whether this server has each credential a domain's agents are given.
+    pub fn check_domain(&self, domain_id: &str) -> Result<ops::DomainChecked> {
+        Ok(crate::domain::check(
+            &self.domain(domain_id)?,
+            &self.inner.cfg.env,
+        ))
     }
 
     /// A login runs only in directories of its own domain (a login in none, only in
@@ -988,7 +1020,15 @@ impl Engine {
         if let Some(s) = self.inner.runs.lock().unwrap().get(&thread.id) {
             return Ok(s.clone());
         }
-        let env = crate::domain::env(&self.inner.cfg.home, domain, &self.inner.cfg.env);
+        let crate::domain::Environment {
+            env,
+            given,
+            missing,
+        } = crate::domain::environment(domain, &self.inner.cfg.env);
+        if let Some(domain) = domain {
+            // Names and chains only; a credential's content is never read here.
+            tracing::info!(thread = %thread.id, domain = %domain.name, ?given, ?missing, "the agent's authorities");
+        }
         let sid = thread.provider_session_id.clone();
         let mut cfg = SpawnConfig {
             claude: self.inner.cfg.claude.clone(),

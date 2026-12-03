@@ -37,9 +37,18 @@ pub struct Domain {
     /// A thread belongs to the domain whose root holds its directory (the deepest, when
     /// roots nest).
     pub roots: Vec<String>,
-    /// Ambient: agents run with the credentials of the machine's own login shell. Otherwise
-    /// they see only the domain's own (`<home>/domains/<id>`).
-    pub ambient: bool,
+    /// The credentials its agents are given, and nothing else of the machine's.
+    #[serde(default)]
+    pub authorities: Vec<DomainAuthority>,
+}
+
+/// A credential a domain's agents are given: an authority by the name the machine has it
+/// under, and the family of tools it is for, which decides how it reaches them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainAuthority {
+    pub name: String,
+    /// "ssh", "git", "aws", "kubernetes", "github", "gcloud" or "docker".
+    pub family: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

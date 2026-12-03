@@ -1033,6 +1033,7 @@ dependencies = [
  "nc-protocol",
  "nc-store",
  "nc-trust",
+ "provable-trust",
  "serde",
  "serde_json",
  "tokio",
@@ -1251,6 +1252,15 @@ checksum = "2d0a014229361011dc8e69c8a1ec6c2e8d0f2af7c91e3ea3f5b2170298461e68"
 dependencies = [
  "bytes",
  "prost",
+]
+
+[[package]]
+name = "provable-trust"
+version = "0.0.0"
+source = "git+ssh://git@github.com/breathe/provable?rev=47849abeabc475d424ce02781edfe12382e0e82f#47849abeabc475d424ce02781edfe12382e0e82f"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

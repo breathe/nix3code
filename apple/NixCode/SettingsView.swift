@@ -3,8 +3,8 @@ import SwiftUI
 /// Settings: for each host, its authorization domains and its logins.
 ///
 /// A domain is the logins, folders and credentials that go together (your own work, an
-/// employer's). A login runs only in its own domain's folders, and a domain with credentials
-/// of its own keeps its agents away from the host's.
+/// employer's). A login runs only in its own domain's folders, and its agents are given the
+/// credentials the domain names and none of the host's others.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -73,8 +73,8 @@ private struct DomainRow: View {
             HStack {
                 Text(domain.name).font(.body.weight(.medium))
                 Spacer()
-                Text(domain.ambient ? "host's credentials" : "own credentials")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(domain.authorities.isEmpty ? "no credentials" : domain.authorities.map(\.name).joined(separator: ", "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
         }
@@ -123,7 +123,7 @@ struct DomainDraft: Identifiable {
     var domain: String?
     var name = ""
     var roots: [String] = []
-    var ambient = true
+    var authorities: [AuthorityView] = []
 
     init(host: String) { self.host = host }
 
@@ -132,7 +132,7 @@ struct DomainDraft: Identifiable {
         domain = d.id
         name = d.name
         roots = d.roots
-        ambient = d.ambient
+        authorities = d.authorities
     }
 }
 
@@ -142,6 +142,29 @@ struct DomainEditor: View {
     @State var draft: DomainDraft
     let hostName: String
     @State private var choosing = false
+    @State private var newName = ""
+    @State private var newFamily = "ssh"
+    /// What the host says of the saved domain's credentials.
+    @State private var checked: DomainCheckView?
+
+    /// The families of tools a credential can be for; each takes one.
+    private var families: [String] {
+        ["ssh", "git", "aws", "kubernetes", "github", "gcloud", "docker"].filter { f in !draft.authorities.contains { $0.family == f } }
+    }
+
+    private var canAdd: Bool {
+        let name = newName.trimmingCharacters(in: .whitespaces)
+        return !name.isEmpty && families.contains(newFamily) && !draft.authorities.contains { $0.name == name }
+    }
+
+    private func state(_ authority: AuthorityView) -> AuthorityStateView? {
+        checked?.authorities.first { $0.name == authority.name && $0.family == authority.family }
+    }
+
+    /// What the host has for this domain that the domain does not name.
+    private var unused: [String]? {
+        checked?.available.filter { name in !draft.authorities.contains { $0.name == name } }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -172,13 +195,48 @@ struct DomainEditor: View {
                     .accessibilityIdentifier("domain.folder.add")
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Use \(hostName)'s own credentials", isOn: $draft.ambient)
-                    .accessibilityIdentifier("domain.ambient")
-                Text(draft.ambient
-                     ? "Agents run with the SSH keys, Git identity and cloud logins of your account on \(hostName)."
-                     : "Agents get SSH, Git, GitHub and cloud credentials kept for this domain alone, and not your account's. They start empty: sign in with “nix-code domain run \(draft.name.isEmpty ? "name" : draft.name) -- gh auth login” on \(hostName).")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Credentials").font(.subheadline.weight(.medium))
+                Text("Agents here are given these and none of your account's others on \(hostName). Each is an authority \(hostName) has by that name.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(draft.authorities, id: \.name) { authority in
+                    HStack(alignment: .firstTextBaseline) {
+                        Image(systemName: state(authority)?.had == true ? "checkmark.seal" : "key")
+                            .foregroundStyle(state(authority)?.had == true ? Color.green : Color.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("\(authority.name) · \(authority.family)").lineLimit(1)
+                            if let state = state(authority) {
+                                Text(state.had ? "\(hostName) has it: \(state.detail)" : "Not had: \(state.detail)")
+                                    .font(.caption).foregroundStyle(state.had ? Color.secondary : Color.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        Spacer()
+                        Button { draft.authorities.removeAll { $0.name == authority.name } } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.plain).foregroundStyle(.secondary)
+                            .accessibilityLabel("Remove \(authority.name)")
+                    }
+                }
+                HStack {
+                    TextField("Authority", text: $newName, prompt: Text(checked?.available.first ?? "its name on \(hostName)"))
+                        .textFieldStyle(.roundedBorder).noAutocapitalization()
+                        .accessibilityIdentifier("domain.authority.name")
+                    Picker("For", selection: $newFamily) {
+                        ForEach(families, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden().fixedSize()
+                    .accessibilityIdentifier("domain.authority.family")
+                    Button("Add") {
+                        draft.authorities.append(AuthorityView(name: newName.trimmingCharacters(in: .whitespaces), family: newFamily))
+                        newName = ""
+                    }
+                    .disabled(!canAdd)
+                    .accessibilityIdentifier("domain.authority.add")
+                }
+                if let unused, !unused.isEmpty {
+                    Text("\(hostName) also has, for this domain: \(unused.joined(separator: ", "))")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             HStack {
@@ -192,6 +250,11 @@ struct DomainEditor: View {
         }
         .padding(20)
         .panelSize(width: 480, height: nil)
+        .task {
+            if let first = families.first { newFamily = first }
+            if let domain = draft.domain { checked = await model.checkDomain(host: draft.host, domain: domain) }
+        }
+        .onChange(of: draft.authorities) { if !families.contains(newFamily), let first = families.first { newFamily = first } }
         .sheet(isPresented: $choosing) {
             DirectoryPicker(host: draft.host, hostName: hostName, start: nil, recent: []) { path in
                 if !draft.roots.contains(path) { draft.roots.append(path) }
@@ -202,7 +265,7 @@ struct DomainEditor: View {
 
     private func save() {
         Task {
-            if await model.setDomain(host: draft.host, domain: draft.domain, name: draft.name, roots: draft.roots, ambient: draft.ambient) {
+            if await model.setDomain(host: draft.host, domain: draft.domain, name: draft.name, roots: draft.roots, authorities: draft.authorities) {
                 dismiss()
             }
         }

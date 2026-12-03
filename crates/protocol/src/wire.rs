@@ -131,7 +131,31 @@ pub mod ops {
         pub domain_id: Option<String>,
         pub name: String,
         pub roots: Vec<String>,
-        pub ambient: bool,
+        #[serde(default)]
+        pub authorities: Vec<crate::DomainAuthority>,
+    }
+
+    /// Whether this server has each credential a domain's agents are given. → [`DomainChecked`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DomainCheck {
+        pub domain_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DomainChecked {
+        pub authorities: Vec<AuthorityState>,
+        /// Authorities the server has for this domain, whether the domain names them or not.
+        pub available: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct AuthorityState {
+        pub name: String,
+        pub family: String,
+        /// Whether the server has it, for this domain, in a form it can hand to an agent.
+        pub had: bool,
+        /// The chain it stands on when had; why not when not.
+        pub detail: String,
     }
 
     /// Ask the provider whether the login is signed in. → [`LoginState`]

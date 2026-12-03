@@ -112,17 +112,31 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   login runs only in directories of its own domain, and a login in no domain only in
   directories in none. Every directory of a thread must agree. This is checked when a
   thread is made and again at every turn, so moving a login or a root takes effect at once.
-- An **ambient** domain's agents run with the login shell's environment, as all agents did
-  before domains. Any other domain has `<home>/domains/<id>`: its agents get that for SSH
-  (through Git: one key, no agent), Git's global configuration, GitHub, Google Cloud, AWS
-  and Kubernetes, and the shell's own credential variables are taken out. Like a provider
-  account's directory it starts empty; `nix-code domain run <name> -- <command>` runs a
-  command with it, to sign in (`gh auth login`) or make the key (`ssh-keygen`).
+- A domain names the credentials its agents are given: **authorities**, in provable's
+  sense (`provable-trust`, which the server uses as a library). The machine says how it has
+  each in one routes file, the one provable reads, named by `PROVABLE_AUTHORITIES` in the
+  login shell's environment and found no other way. A domain's authority is a name and the
+  family of tools it is for (ssh, git, aws, kubernetes, github, gcloud, docker), which
+  decides how it reaches them; a family takes one.
+- An agent of a domain starts with nothing of the login shell's for any family provable
+  knows (variables removed, and each tool pointed away from the home folder), then with the
+  domain's authorities the machine has. One it has not is left out, and the settings say
+  so. An authority is given only if the routes file puts it in the domain of the same name,
+  so one party's credential is never another's, whatever a domain names.
+- There is no "use the machine's own credentials" for a domain. A thread in no domain still
+  runs with the login shell's environment, as before domains: that is how everything not
+  yet moved into a domain keeps working, and it goes when nothing needs it.
+- So an agent in a domain cannot commit until the domain is given a Git configuration (its
+  identity is not a secret, but it is no longer inherited), nor push until it has an SSH key.
 - This keeps one party's credentials out of another's work by default. It is not a wall:
-  every agent runs as the same user and can read that user's files. A user per domain is
-  the step after, not taken yet.
+  every agent runs as the same user and can read that user's files, a bare `ssh` not started
+  by Git reads `~/.ssh`, and curl reads `~/.netrc`. A user per domain is the step after.
+- Which authorities a session was given is logged by name and chain; it is not yet an
+  event in the thread's record.
+- `nix-code domains` lists each domain with whether the machine has its authorities;
+  `nix-code domain run <name> -- <command>` runs a command as its agents would.
 - Tokens do not carry a domain yet: a device that may start threads may start them in any
-  domain. `account.assign` and `domain.set` are operations like any other.
+  domain. `account.assign`, `domain.set` and `domain.check` are operations like any other.
 - A tailnet is not part of a domain. A server is in one tailnet; another party's work on
   another party's network is another server, which the apps already show beside this one.
 

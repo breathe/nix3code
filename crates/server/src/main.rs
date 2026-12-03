@@ -307,6 +307,7 @@ fn turns() -> Result<(), Error> {
 
 fn domains_list() -> Result<(), Error> {
     let shell = store()?.shell()?;
+    let here: Vec<(String, String)> = std::env::vars().collect();
     for d in &shell.domains {
         let logins: Vec<&str> = shell
             .accounts
@@ -314,14 +315,15 @@ fn domains_list() -> Result<(), Error> {
             .filter(|a| a.domain_id.as_deref() == Some(d.id.as_str()))
             .map(|a| a.label.as_str())
             .collect();
-        let credentials = if d.ambient {
-            "this machine's own".to_owned()
-        } else {
-            nc_server::domain::dir(&home(), &d.id).display().to_string()
-        };
         println!("{}", d.name);
-        println!("  credentials  {credentials}");
         println!("  logins       {}", logins.join(", "));
+        for a in nc_server::domain::check(d, &here).authorities {
+            let state = if a.had { "had" } else { "not had" };
+            println!(
+                "  authority    {} ({}): {state}: {}",
+                a.name, a.family, a.detail
+            );
+        }
         for root in &d.roots {
             println!("  directory    {root}");
         }
@@ -329,9 +331,8 @@ fn domains_list() -> Result<(), Error> {
     Ok(())
 }
 
-/// Run a command as an agent of the domain would: with the domain's credentials in place
-/// of this shell's. For setting a domain up (`gh auth login`, `ssh-keygen`, `gcloud auth
-/// login`) and for seeing what its agents see.
+/// Run a command as an agent of the domain would: with the domain's authorities and none
+/// of this shell's credentials. For seeing what its agents see.
 fn domain_run(name: &str, command: &[&str]) -> Result<(), Error> {
     use std::os::unix::process::CommandExt;
     let shell = store()?.shell()?;
@@ -341,11 +342,14 @@ fn domain_run(name: &str, command: &[&str]) -> Result<(), Error> {
         .find(|d| d.name == name)
         .ok_or_else(|| format!("no domain named {name}"))?;
     let here: Vec<(String, String)> = std::env::vars().collect();
-    let env = nc_server::domain::env(&home(), Some(domain), &here);
+    let run = nc_server::domain::environment(Some(domain), &here);
+    for missing in &run.missing {
+        eprintln!("nix-code: not given {missing}");
+    }
     let failed = std::process::Command::new(command[0])
         .args(&command[1..])
         .env_clear()
-        .envs(env)
+        .envs(run.env)
         .exec();
     Err(format!("{}: {failed}", command[0]).into())
 }

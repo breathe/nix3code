@@ -40,6 +40,7 @@ pub const OPERATIONS: &[&str] = &[
     "account.login.finish",
     "account.assign",
     "domain.set",
+    "domain.check",
     "thread.create",
     "thread.start",
     "catalog",
