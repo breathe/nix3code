@@ -53,6 +53,11 @@ enum Snapshot {
                                            recent: (model.shell?.projects ?? []).filter { $0.hostId == host.id }) { _ in })
         case "login":
             view = AnyView(AddLoginSheet(host: host.id, hostName: host.name) { _ in })
+        case "settings":
+            view = AnyView(SettingsView().frame(width: 560, height: 560))
+        case "domain":
+            view = AnyView(DomainEditor(draft: (model.shell?.domains.first { !$0.ambient }).map(DomainDraft.init) ?? DomainDraft(host: host.id),
+                                        hostName: host.name))
         case "host":
             view = AnyView(EnrollView(adding: true).frame(width: 520, height: 420))
         default:

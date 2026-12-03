@@ -23,6 +23,7 @@ struct MainView: View {
     @Environment(\.horizontalSizeClass) private var width
 
     @State private var showingHosts = false
+    @State private var showingSettings = false
 
     var body: some View {
         @Bindable var model = model
@@ -32,6 +33,15 @@ struct MainView: View {
         .sheet(isPresented: $model.addingHost) {
             EnrollView(adding: true).panelSize(width: 520, height: 420)
         }
+        .sheet(isPresented: $showingSettings) { SettingsView() }
+    }
+
+    private var settings: some View {
+        Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+            .keyboardShortcut(",")
+            .help("Settings (⌘,)")
+            .disabled(model.shell == nil)
+            .accessibilityIdentifier("settings")
     }
 
     /// The Mac and iPad: the thread list beside the open thread.
@@ -39,7 +49,10 @@ struct MainView: View {
         NavigationSplitView {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280)
-                .toolbar { newThread }
+                .toolbar {
+                    settings
+                    newThread
+                }
         } detail: {
             if model.composing || model.thread != nil {
                 detail
@@ -59,6 +72,7 @@ struct MainView: View {
                     ToolbarItem(placement: .navigation) {
                         Button { showingHosts = true } label: { Label("Hosts", systemImage: "server.rack") }
                     }
+                    ToolbarItem(placement: .navigation) { settings }
                     ToolbarItem(placement: .primaryAction) { newThread }
                 }
                 .sheet(isPresented: $showingHosts) { HostsSheet() }

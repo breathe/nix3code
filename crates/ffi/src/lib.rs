@@ -361,6 +361,7 @@ impl Core {
                 Some(all) => {
                     all.projects.extend(part.projects);
                     all.accounts.extend(part.accounts);
+                    all.domains.extend(part.domains);
                     all.threads.extend(part.threads);
                 }
             }
@@ -413,6 +414,37 @@ impl Core {
     ) -> Result<String> {
         let c = self.host(&host_id)?.client.clone();
         Ok(on_runtime(async move { c.add_account(&label, config_dir.as_deref()).await }).await?)
+    }
+
+    /// Put a login in an authorization domain on its host, or (`nil`) take it out of every one.
+    pub async fn assign_account(
+        &self,
+        host_id: String,
+        account_id: String,
+        domain_id: Option<String>,
+    ) -> Result<()> {
+        let c = self.host(&host_id)?.client.clone();
+        Ok(
+            on_runtime(async move { c.assign_account(&account_id, domain_id.as_deref()).await })
+                .await?,
+        )
+    }
+
+    /// Add an authorization domain on a host (`domain_id: nil`) or replace one whole.
+    pub async fn set_domain(
+        &self,
+        host_id: String,
+        domain_id: Option<String>,
+        name: String,
+        roots: Vec<String>,
+        ambient: bool,
+    ) -> Result<String> {
+        let c = self.host(&host_id)?.client.clone();
+        Ok(on_runtime(async move {
+            c.set_domain(domain_id.as_deref(), &name, &roots, ambient)
+                .await
+        })
+        .await?)
     }
 
     /// Start signing a login in to its provider, on its host. Returns the page to open in any
@@ -593,6 +625,7 @@ pub struct ConnectionView {
 pub struct ShellView {
     pub projects: Vec<ProjectView>,
     pub accounts: Vec<AccountView>,
+    pub domains: Vec<DomainView>,
     /// Most recently active first.
     pub threads: Vec<ThreadRow>,
 }
@@ -619,6 +652,21 @@ pub struct AccountView {
     /// A login that hasn't been checked yet counts as signed in.
     pub signed_in: bool,
     pub email: Option<String>,
+    /// The authorization domain the login belongs to, if any.
+    pub domain_id: Option<String>,
+}
+
+/// An authorization domain on a host: the logins, directories and credentials that go
+/// together.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct DomainView {
+    pub id: String,
+    pub host_id: String,
+    pub name: String,
+    /// The directories whose threads belong to it.
+    pub roots: Vec<String>,
+    /// Whether its agents run with the host's own credentials, not ones of the domain's.
+    pub ambient: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -884,6 +932,18 @@ fn shell_view(s: &nc_protocol::Shell, host: &Host) -> ShellView {
                 name: account_name(a, catalog),
                 signed_in: a.signed_in.unwrap_or(true),
                 email: a.email.clone(),
+                domain_id: a.domain_id.clone(),
+            })
+            .collect(),
+        domains: s
+            .domains
+            .iter()
+            .map(|d| DomainView {
+                id: d.id.clone(),
+                host_id: host.id.clone(),
+                name: d.name.clone(),
+                roots: d.roots.clone(),
+                ambient: d.ambient,
             })
             .collect(),
     }

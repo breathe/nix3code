@@ -4,7 +4,7 @@
 #   scripts/render-app [screen...]     default: every screen, light and dark
 #
 # A screen is a thread title prefix, `+` for the new-thread draft, or `panels` for the folder
-# browser and the add-login and add-host sheets, each drawn alone. Images land in
+# browser, the add-login and add-host sheets, the settings and a domain, each drawn alone. Images land in
 # apple/build/renders/. The app draws its own window into the file, so this needs no
 # permissions and works with the screen locked; popovers and menus are not captured.
 set -euo pipefail
@@ -64,9 +64,9 @@ if [ ${#screens[@]} -eq 0 ]; then
   shot running "Refactor" 1100 720
   shot interrupted "Rewrite" 1100 720
   shot narrow "Explain" 820 620
-  for panel in folders login host; do shot "panel-$panel" "+" 1100 720 "" "$panel"; done
+  for panel in folders login host settings domain; do shot "panel-$panel" "+" 1100 720 "" "$panel"; done
 elif [ "${screens[0]}" = panels ]; then
-  for panel in folders login host; do shot "panel-$panel" "+" 1100 720 "" "$panel"; done
+  for panel in folders login host settings domain; do shot "panel-$panel" "+" 1100 720 "" "$panel"; done
 else
   for s in "${screens[@]}"; do shot "$(echo "$s" | tr -c 'A-Za-z0-9\n' '-' | tr 'A-Z' 'a-z')" "$s" 1100 800; done
 fi

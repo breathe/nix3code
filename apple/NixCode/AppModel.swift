@@ -188,6 +188,26 @@ final class AppModel {
         return id
     }
 
+    func assign(host: String, account: String, domain: String?) {
+        guard let core else { return }
+        Task {
+            await run { try await core.assignAccount(hostId: host, accountId: account, domainId: domain) }
+            shell = core.shell()
+        }
+    }
+
+    /// Add a domain (`domain: nil`) or replace one. False when the host refused; the alert says why.
+    func setDomain(host: String, domain: String?, name: String, roots: [String], ambient: Bool) async -> Bool {
+        guard let core else { return false }
+        var saved = false
+        await run {
+            _ = try await core.setDomain(hostId: host, domainId: domain, name: name, roots: roots, ambient: ambient)
+            saved = true
+        }
+        shell = core.shell()
+        return saved
+    }
+
     /// What went wrong, for a view that says so itself rather than through the app's alert.
     struct Failure: Error { let message: String }
 

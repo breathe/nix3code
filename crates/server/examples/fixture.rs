@@ -213,6 +213,19 @@ async fn populate(w: &World, src: &Path) {
     }
     let work = w.engine.add_account("work", None).unwrap();
     let home = w.engine.add_account("home", None).unwrap();
+    // Two domains to show in the settings, beside the folders the threads here run in: the
+    // user's own, and an employer's with credentials and a login of its own.
+    let roots = |d: &Path| vec![d.to_string_lossy().into_owned()];
+    w.engine
+        .set_domain(None, "oss", &roots(&dir("oss")), true)
+        .unwrap();
+    let employer = w
+        .engine
+        .set_domain(None, "employer", &roots(&dir("client")), false)
+        .unwrap();
+    w.engine
+        .add_account_in("employer", None, Some(&employer))
+        .unwrap();
 
     for (d, a, text) in [
         (&notes, &home, "Summarize this week's notes"),

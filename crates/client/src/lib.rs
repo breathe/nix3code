@@ -270,6 +270,31 @@ impl Client {
         .await
     }
 
+    /// Put a login in an authorization domain, or (`None`) take it out of every one.
+    pub async fn assign_account(&self, account_id: &str, domain_id: Option<&str>) -> Result<()> {
+        self.call(
+            "account.assign",
+            json!({ "account_id": account_id, "domain_id": domain_id }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Add an authorization domain (`domain_id: None`) or replace one whole; returns its id.
+    pub async fn set_domain(
+        &self,
+        domain_id: Option<&str>,
+        name: &str,
+        roots: &[String],
+        ambient: bool,
+    ) -> Result<String> {
+        self.created(
+            "domain.set",
+            json!({ "domain_id": domain_id, "name": name, "roots": roots, "ambient": ambient }),
+        )
+        .await
+    }
+
     /// Start the provider's sign-in for a login; returns the page to open.
     pub async fn login_start(&self, account_id: &str) -> Result<String> {
         let r: ops::LoginStarted = decode(
