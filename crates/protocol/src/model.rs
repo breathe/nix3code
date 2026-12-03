@@ -23,6 +23,23 @@ pub struct Account {
     pub signed_in: Option<bool>,
     #[serde(default)]
     pub email: Option<String>,
+    /// The authorization domain this login belongs to, if any.
+    #[serde(default)]
+    pub domain_id: Option<String>,
+}
+
+/// An authorization domain: the logins, directories and credentials that go together, so
+/// that work for one party never runs with another's (see `docs/decisions.md`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Domain {
+    pub id: String,
+    pub name: String,
+    /// A thread belongs to the domain whose root holds its directory (the deepest, when
+    /// roots nest).
+    pub roots: Vec<String>,
+    /// Ambient: agents run with the credentials of the machine's own login shell. Otherwise
+    /// they see only the domain's own (`<home>/domains/<id>`).
+    pub ambient: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +78,8 @@ pub struct Shell {
     pub seq: u64,
     pub projects: Vec<Project>,
     pub accounts: Vec<Account>,
+    #[serde(default)]
+    pub domains: Vec<Domain>,
     /// Most recently updated first.
     pub threads: Vec<Thread>,
 }
@@ -159,4 +178,18 @@ pub struct ThreadDetail {
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
+}
+
+impl Shell {
+    /// The domain a directory belongs to: the one with the deepest root that is the
+    /// directory or holds it. `None`: it belongs to no domain.
+    pub fn domain_of(&self, path: &str) -> Option<&Domain> {
+        let path = std::path::Path::new(path);
+        self.domains
+            .iter()
+            .flat_map(|d| d.roots.iter().map(move |r| (d, std::path::Path::new(r))))
+            .filter(|(_, root)| path.starts_with(root))
+            .max_by_key(|(_, root)| root.components().count())
+            .map(|(d, _)| d)
+    }
 }

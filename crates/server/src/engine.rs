@@ -427,6 +427,19 @@ impl Engine {
     /// Add a Claude account. Its directory defaults to `<home>/accounts/<id>`; an existing one
     /// (already signed in) can be adopted instead.
     pub fn add_account(&self, label: &str, config_dir: Option<PathBuf>) -> Result<String> {
+        self.add_account_in(label, config_dir, None)
+    }
+
+    /// The same, with the authorization domain the login starts in.
+    pub fn add_account_in(
+        &self,
+        label: &str,
+        config_dir: Option<PathBuf>,
+        domain_id: Option<&str>,
+    ) -> Result<String> {
+        if let Some(d) = domain_id {
+            self.domain(d)?;
+        }
         let label = label.trim();
         if label.is_empty() {
             return Err(Error::Invalid("a login needs a name".into()));
@@ -451,13 +464,127 @@ impl Engine {
             )));
         }
         std::fs::create_dir_all(&dir)?;
-        self.inner.append(vec![Event::AccountAdded {
+        let mut events = vec![Event::AccountAdded {
             account_id: id.clone(),
             provider: "claude".into(),
             label: label.to_owned(),
             config_dir: dir.to_string_lossy().into_owned(),
+        }];
+        if let Some(d) = domain_id {
+            events.push(Event::AccountAssigned {
+                account_id: id.clone(),
+                domain_id: Some(d.to_owned()),
+            });
+        }
+        self.inner.append(events)?;
+        Ok(id)
+    }
+
+    fn domain(&self, id: &str) -> Result<nc_protocol::Domain> {
+        self.shell()?
+            .domains
+            .into_iter()
+            .find(|d| d.id == id)
+            .ok_or_else(|| Error::NotFound(format!("domain {id}")))
+    }
+
+    /// Put a login in a domain, or take it out of every one. Its threads keep the login, and
+    /// no longer run if their directory is in another domain.
+    pub fn assign_account(&self, account_id: &str, domain_id: Option<&str>) -> Result<()> {
+        self.account(account_id)?;
+        if let Some(d) = domain_id {
+            self.domain(d)?;
+        }
+        self.inner.append(vec![Event::AccountAssigned {
+            account_id: account_id.to_owned(),
+            domain_id: domain_id.map(str::to_owned),
+        }])?;
+        Ok(())
+    }
+
+    /// Add an authorization domain, or replace one whole. A domain that is not ambient gets
+    /// its own credentials directory.
+    pub fn set_domain(
+        &self,
+        domain_id: Option<&str>,
+        name: &str,
+        roots: &[String],
+        ambient: bool,
+    ) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::Invalid("a domain needs a name".into()));
+        }
+        let shell = self.shell()?;
+        if let Some(id) = domain_id {
+            self.domain(id)?;
+        }
+        let others = || {
+            shell
+                .domains
+                .iter()
+                .filter(|d| Some(d.id.as_str()) != domain_id)
+        };
+        if others().any(|d| d.name == name) {
+            return Err(Error::Invalid(format!(
+                "a domain named {name} already exists"
+            )));
+        }
+        let mut seen = Vec::new();
+        for root in roots {
+            let path = Path::new(root);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(Error::NotFound(format!("directory {root}")));
+            }
+            if let Some(d) = others().find(|d| d.roots.contains(root)) {
+                return Err(Error::Invalid(format!(
+                    "{root} already belongs to {}",
+                    d.name
+                )));
+            }
+            if !seen.contains(root) {
+                seen.push(root.clone());
+            }
+        }
+        let id = domain_id.map(str::to_owned).unwrap_or_else(new_id);
+        if !ambient {
+            crate::domain::prepare(&crate::domain::dir(&self.inner.cfg.home, &id))?;
+        }
+        self.inner.append(vec![Event::DomainSet {
+            domain_id: id.clone(),
+            name: name.to_owned(),
+            roots: seen,
+            ambient,
         }])?;
         Ok(id)
+    }
+
+    /// A login runs only in directories of its own domain (a login in none, only in
+    /// directories in none), so one party's work never runs under another's login.
+    fn same_domain<'a>(
+        shell: &'a Shell,
+        account: &nc_protocol::Account,
+        dirs: impl Iterator<Item = &'a str>,
+    ) -> Result<Option<&'a nc_protocol::Domain>> {
+        let name =
+            |d: Option<&str>| match d.and_then(|id| shell.domains.iter().find(|x| x.id == id)) {
+                Some(d) => format!("the {} domain", d.name),
+                None => "no domain".to_owned(),
+            };
+        let mut found = None;
+        for dir in dirs {
+            let domain = shell.domain_of(dir);
+            if domain.map(|d| d.id.as_str()) != account.domain_id.as_deref() {
+                return Err(Error::Invalid(format!(
+                    "{dir} is in {}, and the login {} is in {}",
+                    name(domain.map(|d| d.id.as_str())),
+                    account.label,
+                    name(account.domain_id.as_deref()),
+                )));
+            }
+            found = domain;
+        }
+        Ok(found)
     }
 
     fn account(&self, id: &str) -> Result<nc_protocol::Account> {
@@ -606,9 +733,18 @@ impl Engine {
         if !shell.projects.iter().any(|p| p.id == project_id) {
             return Err(Error::NotFound(format!("project {project_id}")));
         }
-        if !shell.accounts.iter().any(|a| a.id == account_id) {
+        let Some(account) = shell.accounts.iter().find(|a| a.id == account_id) else {
             return Err(Error::NotFound(format!("account {account_id}")));
-        }
+        };
+        let project = shell.projects.iter().find(|p| p.id == project_id);
+        Self::same_domain(
+            &shell,
+            account,
+            project
+                .iter()
+                .map(|p| p.path.as_str())
+                .chain(add_dirs.iter().map(String::as_str)),
+        )?;
         let id = new_id();
         self.inner.append(vec![Event::ThreadCreated {
             thread_id: id.clone(),
@@ -830,9 +966,6 @@ impl Engine {
     /// The thread's live session, starting (or resuming) one if needed.
     async fn ensure_session(&self, detail: &ThreadDetail) -> Result<Arc<Session>> {
         let thread = &detail.thread;
-        if let Some(s) = self.inner.runs.lock().unwrap().get(&thread.id) {
-            return Ok(s.clone());
-        }
         let shell = self.shell()?;
         let project = shell
             .projects
@@ -844,6 +977,18 @@ impl Engine {
             .iter()
             .find(|a| a.id == thread.account_id)
             .ok_or_else(|| Error::NotFound(format!("account {}", thread.account_id)))?;
+        // Checked at every turn: a login or a directory may have changed domain since the
+        // thread was made, and a session already running does not excuse it.
+        let domain = Self::same_domain(
+            &shell,
+            account,
+            std::iter::once(project.path.as_str())
+                .chain(thread.add_dirs.iter().map(String::as_str)),
+        )?;
+        if let Some(s) = self.inner.runs.lock().unwrap().get(&thread.id) {
+            return Ok(s.clone());
+        }
+        let env = crate::domain::env(&self.inner.cfg.home, domain, &self.inner.cfg.env);
         let sid = thread.provider_session_id.clone();
         let mut cfg = SpawnConfig {
             claude: self.inner.cfg.claude.clone(),
@@ -862,7 +1007,7 @@ impl Engine {
                     session_id: sid.clone(),
                 }
             },
-            env: self.inner.cfg.env.clone(),
+            env,
         };
         let started = match self.start_session(&cfg).await {
             Err(e) if matches!(cfg.start, Start::Resume { .. }) => {

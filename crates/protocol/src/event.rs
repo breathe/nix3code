@@ -23,6 +23,21 @@ pub enum Event {
         signed_in: bool,
         email: Option<String>,
     },
+    /// A login was put in an authorization domain, or (`None`) taken out of every one.
+    AccountAssigned {
+        account_id: String,
+        domain_id: Option<String>,
+    },
+    /// An authorization domain as it now is, whole: added if new, replaced if not (see
+    /// `docs/decisions.md`, "Authorization domains").
+    DomainSet {
+        domain_id: String,
+        name: String,
+        /// The directories whose threads belong to it.
+        roots: Vec<String>,
+        /// Whether its agents run with the machine's own credentials.
+        ambient: bool,
+    },
     ThreadCreated {
         thread_id: String,
         project_id: String,
@@ -118,7 +133,11 @@ impl Event {
     pub fn thread_id(&self) -> Option<&str> {
         use Event::*;
         match self {
-            ProjectAdded { .. } | AccountAdded { .. } | AccountChecked { .. } => None,
+            ProjectAdded { .. }
+            | AccountAdded { .. }
+            | AccountChecked { .. }
+            | AccountAssigned { .. }
+            | DomainSet { .. } => None,
             ThreadCreated { thread_id, .. }
             | MessageQueued { thread_id, .. }
             | MessageUnqueued { thread_id, .. }
@@ -140,6 +159,8 @@ impl Event {
             ProjectAdded { .. } => "project_added",
             AccountAdded { .. } => "account_added",
             AccountChecked { .. } => "account_checked",
+            AccountAssigned { .. } => "account_assigned",
+            DomainSet { .. } => "domain_set",
             ThreadCreated { .. } => "thread_created",
             MessageQueued { .. } => "message_queued",
             MessageUnqueued { .. } => "message_unqueued",

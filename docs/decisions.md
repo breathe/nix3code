@@ -101,6 +101,31 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   when the global login exists. On Linux the file is read (verified on `max-framework`).
 - Still to verify: each ACP agent's override (phase 2).
 
+
+## Authorization domains
+
+- A **domain** ties together what belongs to one party (the user's own work, an employer):
+  its provider logins, the directories its work lives in, and the credentials its agents
+  run with. It is a record on a server (name, directory roots, ambient or not); a login
+  belongs to at most one domain.
+- A thread's domain is its directory's: the domain with the deepest root that holds it. A
+  login runs only in directories of its own domain, and a login in no domain only in
+  directories in none. Every directory of a thread must agree. This is checked when a
+  thread is made and again at every turn, so moving a login or a root takes effect at once.
+- An **ambient** domain's agents run with the login shell's environment, as all agents did
+  before domains. Any other domain has `<home>/domains/<id>`: its agents get that for SSH
+  (through Git: one key, no agent), Git's global configuration, GitHub, Google Cloud, AWS
+  and Kubernetes, and the shell's own credential variables are taken out. Like a provider
+  account's directory it starts empty; `nix-code domain run <name> -- <command>` runs a
+  command with it, to sign in (`gh auth login`) or make the key (`ssh-keygen`).
+- This keeps one party's credentials out of another's work by default. It is not a wall:
+  every agent runs as the same user and can read that user's files. A user per domain is
+  the step after, not taken yet.
+- Tokens do not carry a domain yet: a device that may start threads may start them in any
+  domain. `account.assign` and `domain.set` are operations like any other.
+- A tailnet is not part of a domain. A server is in one tailnet; another party's work on
+  another party's network is another server, which the apps already show beside this one.
+
 ## Phase 1
 
 - Crates: `protocol`, `trust`, `store`, `claude`, `server` (the `nix-code` binary, with

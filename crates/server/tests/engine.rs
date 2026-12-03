@@ -742,3 +742,108 @@ async fn approvals_in_two_threads_do_not_collide() {
         assert_eq!(d.requests[0].status, RequestStatus::Allowed);
     }
 }
+
+/// Authorization domains: a login runs only in the directories of its own domain, the
+/// deepest root decides when roots nest, and the agent of a domain with credentials of its
+/// own is not given the login shell's.
+#[tokio::test]
+async fn a_login_runs_only_in_its_own_domains_directories() {
+    let w = World::new("domains");
+    let fake = Fake::default();
+    fake.script(vec![Step::Text("ok".into())]);
+    let e = w.engine(&fake);
+    let work = w.project.join("work");
+    let inner = work.join("client");
+    let play = w.project.join("play");
+    for d in [&inner, &play] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+
+    let oss = e.set_domain(None, "oss", &[path(&work)], true).unwrap();
+    let job = e.set_domain(None, "job", &[path(&inner)], false).unwrap();
+    assert!(
+        e.set_domain(None, "oss", &[], true).is_err(),
+        "a name is one domain's"
+    );
+    assert!(
+        e.set_domain(None, "other", &[path(&work)], true).is_err(),
+        "a root is one domain's"
+    );
+    assert!(
+        w.home
+            .join("domains")
+            .join(&job)
+            .join("ssh/config")
+            .is_file()
+    );
+    assert!(!w.home.join("domains").join(&oss).exists());
+
+    let mine = e.add_account_in("mine", None, Some(&oss)).unwrap();
+    let theirs = e.add_account_in("theirs", None, Some(&job)).unwrap();
+    let loose = e.add_account("loose", None).unwrap();
+
+    let mut rx = e.subscribe();
+    // The deepest root decides: work/client is the job's, though work is oss's.
+    let refused = e
+        .start_thread(&inner, &[], &mine, "haiku", "hello")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("the job domain") && refused.contains("the oss domain"),
+        "{refused}"
+    );
+    for (dir, account, why) in [
+        (&work, &theirs, "another domain's login"),
+        (&work, &loose, "a login in no domain"),
+        (&play, &mine, "a directory in no domain"),
+    ] {
+        assert!(
+            e.start_thread(dir, &[], account, "haiku", "hello")
+                .await
+                .is_err(),
+            "{why}"
+        );
+    }
+    // A directory beside the thread's own must be in the same domain too.
+    assert!(
+        e.start_thread(&work, &[path(&inner)], &mine, "haiku", "hello")
+            .await
+            .is_err()
+    );
+    let (thread, _) = e
+        .start_thread(&work, &[], &mine, "haiku", "hello")
+        .await
+        .unwrap();
+    until(&mut rx, "the turn to end", turn_ended).await;
+
+    // Moving the login out stops its thread, though its session is still up.
+    e.assign_account(&mine, None).unwrap();
+    assert!(e.send(&thread, "again").await.is_err());
+
+    // Replacing a domain keeps its id and its logins.
+    let same = e
+        .set_domain(Some(&job), "employer", &[path(&inner)], false)
+        .unwrap();
+    assert_eq!(same, job);
+    let shell = e.shell().unwrap();
+    assert_eq!(
+        shell
+            .domains
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["oss", "employer"]
+    );
+    assert_eq!(
+        shell
+            .accounts
+            .iter()
+            .find(|a| a.id == theirs)
+            .unwrap()
+            .domain_id
+            .as_deref(),
+        Some(job.as_str())
+    );
+}

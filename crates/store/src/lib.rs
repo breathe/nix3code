@@ -8,8 +8,8 @@
 use std::path::Path;
 
 use nc_protocol::{
-    Account, Event, Item, ItemKind, ItemStatus, Project, Request, RequestStatus, Resolution, Shell,
-    Stored, Thread, ThreadDetail, ToolCall, Turn, TurnStatus,
+    Account, Domain, Event, Item, ItemKind, ItemStatus, Project, Request, RequestStatus,
+    Resolution, Shell, Stored, Thread, ThreadDetail, ToolCall, Turn, TurnStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -27,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/005_turn_origin.sql"),
     include_str!("migrations/006_account_sign_in.sql"),
     include_str!("migrations/007_queued.sql"),
+    include_str!("migrations/008_domains.sql"),
 ];
 
 #[derive(Debug)]
@@ -140,7 +141,7 @@ impl Store {
     /// Drop every projection and replay the whole log into it.
     pub fn rebuild(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute_batch("DELETE FROM queued; DELETE FROM requests; DELETE FROM items; DELETE FROM turns; DELETE FROM threads; DELETE FROM accounts; DELETE FROM projects;")?;
+        tx.execute_batch("DELETE FROM queued; DELETE FROM requests; DELETE FROM items; DELETE FROM turns; DELETE FROM threads; DELETE FROM accounts; DELETE FROM domains; DELETE FROM projects;")?;
         let log: Vec<(u64, i64, String)> = tx
             .prepare("SELECT seq, at, data FROM events ORDER BY seq")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -201,7 +202,7 @@ impl Store {
         let accounts = self
             .conn
             .prepare(
-                "SELECT id, provider, label, config_dir, signed_in, email FROM accounts ORDER BY created_at, id",
+                "SELECT id, provider, label, config_dir, signed_in, email, domain_id FROM accounts ORDER BY created_at, id",
             )?
             .query_map([], |r| {
                 Ok(Account {
@@ -211,6 +212,19 @@ impl Store {
                     config_dir: r.get(3)?,
                     signed_in: r.get(4)?,
                     email: r.get(5)?,
+                    domain_id: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let domains = self
+            .conn
+            .prepare("SELECT id, name, roots, ambient FROM domains ORDER BY created_at, id")?
+            .query_map([], |r| {
+                Ok(Domain {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    roots: json_col(r, 2)?.unwrap_or_default(),
+                    ambient: r.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -219,6 +233,7 @@ impl Store {
             seq: self.last_seq()?,
             projects,
             accounts,
+            domains,
             threads,
         })
     }
@@ -364,6 +379,27 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             tx.execute(
                 "INSERT INTO accounts (id, provider, label, config_dir, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![account_id, provider, label, config_dir, at],
+            )?;
+        }
+        Event::AccountAssigned {
+            account_id,
+            domain_id,
+        } => {
+            tx.execute(
+                "UPDATE accounts SET domain_id = ?2 WHERE id = ?1",
+                params![account_id, domain_id],
+            )?;
+        }
+        Event::DomainSet {
+            domain_id,
+            name,
+            roots,
+            ambient,
+        } => {
+            tx.execute(
+                "INSERT INTO domains (id, name, roots, ambient, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (id) DO UPDATE SET name = ?2, roots = ?3, ambient = ?4",
+                params![domain_id, name, serde_json::to_string(roots)?, ambient, at],
             )?;
         }
         Event::AccountChecked {

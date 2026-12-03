@@ -163,6 +163,22 @@ fn batches() -> Vec<Vec<Event>> {
             continues: Some("u1".into()),
             origin: None,
         }],
+        vec![Event::DomainSet {
+            domain_id: "d1".into(),
+            name: "oss".into(),
+            roots: vec!["/work".into()],
+            ambient: true,
+        }],
+        vec![Event::AccountAssigned {
+            account_id: "a".into(),
+            domain_id: Some("d1".into()),
+        }],
+        vec![Event::DomainSet {
+            domain_id: "d1".into(),
+            name: "open source".into(),
+            roots: vec!["/work".into(), "/play".into()],
+            ambient: false,
+        }],
     ]
 }
 

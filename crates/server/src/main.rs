@@ -47,11 +47,15 @@ async fn main() {
         ["devices", "approve", code] => devices_approve(code),
         ["devices", "revoke", key] => devices_revoke(key),
         ["turns"] => turns(),
+        ["domains"] => domains_list(),
+        ["domain", "run", name, "--", command @ ..] if !command.is_empty() => {
+            domain_run(name, command)
+        }
         ["service", "install"] => service_install(),
         ["service", "uninstall"] => service::uninstall(),
         _ => {
             eprintln!(
-                "usage: nix-code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | turns | service install | service uninstall"
+                "usage: nix-code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | turns | domains | domain run <name> -- <command> | service install | service uninstall"
             );
             std::process::exit(2);
         }
@@ -299,6 +303,51 @@ fn turns() -> Result<(), Error> {
         std::process::exit(75);
     }
     Ok(())
+}
+
+fn domains_list() -> Result<(), Error> {
+    let shell = store()?.shell()?;
+    for d in &shell.domains {
+        let logins: Vec<&str> = shell
+            .accounts
+            .iter()
+            .filter(|a| a.domain_id.as_deref() == Some(d.id.as_str()))
+            .map(|a| a.label.as_str())
+            .collect();
+        let credentials = if d.ambient {
+            "this machine's own".to_owned()
+        } else {
+            nc_server::domain::dir(&home(), &d.id).display().to_string()
+        };
+        println!("{}", d.name);
+        println!("  credentials  {credentials}");
+        println!("  logins       {}", logins.join(", "));
+        for root in &d.roots {
+            println!("  directory    {root}");
+        }
+    }
+    Ok(())
+}
+
+/// Run a command as an agent of the domain would: with the domain's credentials in place
+/// of this shell's. For setting a domain up (`gh auth login`, `ssh-keygen`, `gcloud auth
+/// login`) and for seeing what its agents see.
+fn domain_run(name: &str, command: &[&str]) -> Result<(), Error> {
+    use std::os::unix::process::CommandExt;
+    let shell = store()?.shell()?;
+    let domain = shell
+        .domains
+        .iter()
+        .find(|d| d.name == name)
+        .ok_or_else(|| format!("no domain named {name}"))?;
+    let here: Vec<(String, String)> = std::env::vars().collect();
+    let env = nc_server::domain::env(&home(), Some(domain), &here);
+    let failed = std::process::Command::new(command[0])
+        .args(&command[1..])
+        .env_clear()
+        .envs(env)
+        .exec();
+    Err(format!("{}: {failed}", command[0]).into())
 }
 
 fn devices_list() -> Result<(), Error> {

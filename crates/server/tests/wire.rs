@@ -437,3 +437,60 @@ async fn refusals() {
     );
     assert_eq!(connect(w.addr, again(), Some(token)).await.err(), Some(401));
 }
+
+/// Domains over the wire: a client adds one, puts a login in it, and sees both in the shell;
+/// a thread started outside the login's domain is refused as a bad request.
+#[tokio::test]
+async fn a_client_sets_domains_and_assigns_logins() {
+    let fake = Fake::default();
+    let w = world("domains", &fake).await;
+    let (key, token) = enroll(&w).await;
+    let mut c = connect(w.addr, key, Some(token)).await.unwrap();
+    let work = w.dir.join("work");
+    let other = w.dir.join("other");
+    for d in [&work, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let domain = c
+        .call(
+            "domain.set",
+            json!({"domain_id": null, "name": "oss", "roots": [work], "ambient": true}),
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let login = c
+        .call("account.add", json!({"label": "mine", "config_dir": null}))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.call(
+        "account.assign",
+        json!({"account_id": login, "domain_id": domain}),
+    )
+    .await
+    .unwrap();
+
+    let shell: nc_protocol::Shell =
+        serde_json::from_value(c.call("shell.subscribe", json!({})).await.unwrap()).unwrap();
+    assert_eq!(shell.domains[0].name, "oss");
+    assert_eq!(
+        shell.accounts[0].domain_id.as_deref(),
+        Some(domain.as_str())
+    );
+
+    let refused = c
+        .call(
+            "thread.start",
+            json!({"path": other, "add_dirs": [], "account_id": login, "model": "haiku", "text": "hi"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.0, ErrorCode::BadRequest, "{}", refused.1);
+    assert!(refused.1.contains("the oss domain"), "{}", refused.1);
+}

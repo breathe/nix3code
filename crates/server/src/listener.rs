@@ -389,10 +389,25 @@ async fn run(
         }
         "account.add" => {
             let a: ops::AccountAdd = args(&cmd.body)?;
-            let id = e.add_account(&a.label, a.config_dir.map(Into::into))?;
+            let id = e.add_account_in(
+                &a.label,
+                a.config_dir.map(Into::into),
+                a.domain_id.as_deref(),
+            )?;
             // An adopted directory may already be signed in; say so from the start.
             let _ = e.check_account(&id).await;
             ok(ops::Created { id })
+        }
+        "account.assign" => {
+            let a: ops::AccountAssign = args(&cmd.body)?;
+            e.assign_account(&a.account_id, a.domain_id.as_deref())?;
+            ok(())
+        }
+        "domain.set" => {
+            let a: ops::DomainSet = args(&cmd.body)?;
+            ok(ops::Created {
+                id: e.set_domain(a.domain_id.as_deref(), &a.name, &a.roots, a.ambient)?,
+            })
         }
         "account.check" => {
             let a: ops::AccountCheck = args(&cmd.body)?;

@@ -36,7 +36,33 @@ impl Shell {
                 config_dir: config_dir.clone(),
                 signed_in: None,
                 email: None,
+                domain_id: None,
             }),
+            Event::AccountAssigned {
+                account_id,
+                domain_id,
+            } => {
+                if let Some(a) = self.accounts.iter_mut().find(|a| &a.id == account_id) {
+                    a.domain_id = domain_id.clone();
+                }
+            }
+            Event::DomainSet {
+                domain_id,
+                name,
+                roots,
+                ambient,
+            } => {
+                let domain = crate::Domain {
+                    id: domain_id.clone(),
+                    name: name.clone(),
+                    roots: roots.clone(),
+                    ambient: *ambient,
+                };
+                match self.domains.iter_mut().find(|d| &d.id == domain_id) {
+                    Some(d) => *d = domain,
+                    None => self.domains.push(domain),
+                }
+            }
             Event::AccountChecked {
                 account_id,
                 signed_in,
@@ -270,6 +296,8 @@ impl ThreadDetail {
             Event::ProjectAdded { .. }
             | Event::AccountAdded { .. }
             | Event::AccountChecked { .. }
+            | Event::AccountAssigned { .. }
+            | Event::DomainSet { .. }
             | Event::ThreadCreated { .. } => {}
         }
     }

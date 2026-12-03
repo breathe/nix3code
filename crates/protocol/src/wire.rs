@@ -113,6 +113,25 @@ pub mod ops {
     pub struct AccountAdd {
         pub label: String,
         pub config_dir: Option<String>,
+        /// The authorization domain the login starts in.
+        #[serde(default)]
+        pub domain_id: Option<String>,
+    }
+
+    /// Put a login in a domain, or (`None`) take it out of every one. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct AccountAssign {
+        pub account_id: String,
+        pub domain_id: Option<String>,
+    }
+
+    /// Add an authorization domain (`domain_id: None`) or replace one, whole. → [`Created`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DomainSet {
+        pub domain_id: Option<String>,
+        pub name: String,
+        pub roots: Vec<String>,
+        pub ambient: bool,
     }
 
     /// Ask the provider whether the login is signed in. → [`LoginState`]
