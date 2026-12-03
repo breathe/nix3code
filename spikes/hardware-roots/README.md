@@ -28,6 +28,23 @@ So:
 - The enclave blob and the TPM's wrapped parts are files, but useless on any other machine:
   they are handles, not keys.
 
+Handing a secret to the tool that reads it (asked by provable's trust work):
+
+- Nix reads a signing key through a file descriptor (`nix store sign --key-file /dev/fd/3`)
+  on both machines, so an unsealed build key need never be a file.
+- Nix's S3 code does not read credentials that way: with `AWS_SHARED_CREDENTIALS_FILE` naming
+  `/dev/fd/3` or a pipe the store answers as it does with no credentials, and with the same
+  content in a real file it answers. That delivery needs a real private file while the
+  child runs.
+- On the NixOS machine systemd already does sealing and delivery: `systemd-creds --user
+  encrypt` seals for the user with the default key (the host's, with the TPM where systemd
+  has it; which of the two was used was not checked), a hand-run process unseals with
+  `systemd-creds --user decrypt`, a credential sealed under one name is refused under
+  another, and `LoadCredentialEncrypted=` hands the secret to one transient user unit as a
+  mode-0400 file in a private folder. Naming the TPM key outright (`--with-key=tpm2`) is
+  refused in the per-user mode.
+- An enclave operation costs about 35 ms for a whole process that signs, seals and unseals.
+
 Not tried: access control on use (Touch ID, a TPM policy or PIN), what a reinstall or a
 firmware update does to sealed secrets, and the TPM under a systemd user unit.
 
