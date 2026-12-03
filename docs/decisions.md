@@ -218,6 +218,9 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   shell. The Mac and max-framework each build the server for their own system
   (`nix develop -c provable build`) and sign it with their own key; the gate, on the Mac,
   asks the cache for both.
+- max-framework follows the channel too: its own configuration installs each admitted
+  Linux server from the cache and restarts the service once no turn is running
+  (`modules/services/nix-code-server.nix` in the home repository).
 - The channel is signed. The `main` target lists the key allowed to move it
   (`channelKeys`), the gate signs each channel commit with it, and a follower pins the same
   key, so it follows only what this gate admitted. The key belongs to the machine that
