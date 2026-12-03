@@ -122,11 +122,14 @@
               }
             } $out
           '';
+          # Where Cargo finds every source the lock names (crates.io's, and provable's
+          # repository for provable-trust): nixpkgs' own configuration, with the folder written out.
+          sources = pkgs.runCommand "nix-code-cargo-sources.toml" { } ''
+            sed 's|directory = "cargo-vendor-dir"|directory = "${vendor}"|' ${vendor}/.cargo/config.toml > $out
+          '';
           offline = pkgs.lib.escapeShellArgs [
             "--config"
-            ''source.crates-io.replace-with="vendored"''
-            "--config"
-            ''source.vendored.directory="${vendor}"''
+            "${sources}"
             "--offline"
           ];
           core = pkgs.writeShellScript "nix-code-core" ''
