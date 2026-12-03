@@ -1024,6 +1024,7 @@ impl Engine {
             env,
             given,
             missing,
+            held,
         } = crate::domain::environment(domain, &self.inner.cfg.env);
         if let Some(domain) = domain {
             // Names and chains only; a credential's content is never read here.
@@ -1070,6 +1071,7 @@ impl Engine {
             thread.id.clone(),
             session.clone(),
             events,
+            held,
         ));
         Ok(session)
     }
@@ -1202,6 +1204,9 @@ async fn pump(
     thread_id: String,
     session: Arc<Session>,
     mut events: mpsc::UnboundedReceiver<nc_claude::Event>,
+    // The agent's authorities, kept for as long as it runs: a sealed one is a file that goes
+    // when this does.
+    _held: Vec<provable_trust::Acquired>,
 ) {
     // Only a weak handle on the session, so dropping the engine still kills the process.
     let session = Arc::downgrade(&session);

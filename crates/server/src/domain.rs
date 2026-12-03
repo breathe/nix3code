@@ -139,6 +139,9 @@ pub struct Environment {
     pub env: Vec<(String, String)>,
     pub given: Vec<String>,
     pub missing: Vec<String>,
+    /// The authorities as had. A sealed one is a private file that exists only while this
+    /// is kept, so whoever starts the agent keeps it until the agent has ended.
+    pub held: Vec<Acquired>,
 }
 
 pub fn environment(domain: Option<&Domain>, shell: &[(String, String)]) -> Environment {
@@ -147,6 +150,7 @@ pub fn environment(domain: Option<&Domain>, shell: &[(String, String)]) -> Envir
             env: shell.to_vec(),
             given: vec![],
             missing: vec![],
+            held: vec![],
         };
     };
     let routes = routes(shell);
@@ -180,6 +184,7 @@ pub fn environment(domain: Option<&Domain>, shell: &[(String, String)]) -> Envir
         env,
         given: acquired.iter().map(|(a, _)| a.used()).collect(),
         missing,
+        held: acquired.into_iter().map(|(a, _)| a).collect(),
     }
 }
 

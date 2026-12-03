@@ -384,6 +384,9 @@
         # holds as a credentials file of its own (the dev shell names it).
         readAuthority = "nix-cache-read";
         writeAuthority = "nix-cache-write";
+        # The key that signs what a machine builds is an authority too, where the machine has
+        # it as one (the Mac: sealed to its Secure Enclave, unsealed for the one build).
+        signAuthority = "nix-cache-sign";
       };
 
       provable.targets.main = {
@@ -461,10 +464,14 @@
                   export PROVABLE_AUTHORITIES="nix-cache-read=$provable/nix-cache.credentials,nix-cache-write=$provable/nix-cache.credentials"
                 fi
               fi
-              if [ -z "''${PROVABLE_BINARY_CACHE:-}" ] && [ -f "$provable/build-signing.key" ]; then
-                if [ -f "$provable/nix-cache.credentials" ]; then
-                  export PROVABLE_BINARY_CACHE="s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache&secret-key=$provable/build-signing.key"
-                else
+              if [ -z "''${PROVABLE_BINARY_CACHE:-}" ]; then
+                cache="s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache"
+                if [ -f "$provable/routes.json" ]; then
+                  # The routes file has the signing key too (`nix-cache-sign`).
+                  export PROVABLE_BINARY_CACHE="$cache"
+                elif [ -f "$provable/nix-cache.credentials" ] && [ -f "$provable/build-signing.key" ]; then
+                  export PROVABLE_BINARY_CACHE="$cache&secret-key=$provable/build-signing.key"
+                elif [ -f "$provable/build-signing.key" ]; then
                   export PROVABLE_BINARY_CACHE="file://$HOME/.local/share/provable/binary-cache?secret-key=$provable/build-signing.key"
                 fi
               fi
