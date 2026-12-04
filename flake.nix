@@ -396,8 +396,6 @@
         channelAuthority = "nix-code-channel";
         channelKeys = [
           "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNDRDzlchwPhbrT5u12fAlJ9aqyqqJjmX1PbpBwvOJK+KlJK7AMYXIa1ijEZ0xuTcq1xSVD2FJAV0SmofBWwVWM="
-          # The key in a file that signed before; here until no follower needs it.
-          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIFjhoC0tGTTr45003dHZCn5cj6rzDw1S1KswgomtAD4"
         ];
         # The gate pushes the channel there, so another machine can follow it.
         channelRemote = "origin";
