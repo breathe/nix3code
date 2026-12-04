@@ -450,36 +450,12 @@
 
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
             # Scripts check this to refuse running outside the dev shell (and its pinned Rust).
-            # The binary cache and this machine's build signing key, for `provable admit` (and
-            # `build` and `gate`). The cache is the tailnet's private one; a machine without a
-            # credential for it uses a folder. Credentials come by name from the machine's
-            # routes file where it has one (each machine's configuration writes it), and
-            # from the cache's key file named here where it does not yet.
-            shellHook = ''
-              provable=$HOME/.config/provable
-              routes=
-              for f in "$provable/routes.json" /etc/provable/routes.json; do
-                if [ -z "$routes" ] && [ -f "$f" ]; then routes=$f; fi
-              done
-              if [ -z "''${PROVABLE_AUTHORITIES:-}" ]; then
-                if [ -n "$routes" ]; then
-                  export PROVABLE_AUTHORITIES="$routes"
-                elif [ -f "$provable/nix-cache.credentials" ]; then
-                  export PROVABLE_AUTHORITIES="nix-cache-read=$provable/nix-cache.credentials,nix-cache-write=$provable/nix-cache.credentials"
-                fi
-              fi
-              if [ -z "''${PROVABLE_BINARY_CACHE:-}" ]; then
-                cache="s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache"
-                if [ -n "$routes" ]; then
-                  # The routes file has the signing key too (`nix-cache-sign`).
-                  export PROVABLE_BINARY_CACHE="$cache"
-                elif [ -f "$provable/nix-cache.credentials" ] && [ -f "$provable/build-signing.key" ]; then
-                  export PROVABLE_BINARY_CACHE="$cache&secret-key=$provable/build-signing.key"
-                elif [ -f "$provable/build-signing.key" ]; then
-                  export PROVABLE_BINARY_CACHE="file://$HOME/.local/share/provable/binary-cache?secret-key=$provable/build-signing.key"
-                fi
-              fi
-            '';
+            # The tailnet's private binary cache, for `provable admit` (and `build` and `gate`).
+            # What reaches it, signs builds and signs the channel are named credentials the
+            # machine has (its routes file, which its own configuration names in
+            # PROVABLE_AUTHORITIES). Nothing here is worked out on entering the shell: the
+            # shell is declared, so provable's shell hook can load it.
+            PROVABLE_BINARY_CACHE = "s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache";
             NIX_CODE_DEV_SHELL = "1";
             # The pinned agent the dev server runs, by store path (never a PATH lookup).
             NIX_CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
