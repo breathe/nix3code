@@ -276,7 +276,14 @@
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
             };
-            nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
+            nativeBuildInputs = [
+              pkgs.removeReferencesTo
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
+            # The standard library's source paths are compiled into a binary (its panic
+            # messages name them), which would make the whole toolchain part of what an
+            # install brings. Nothing reads them at run time.
+            postInstall = "find $out -type f -exec remove-references-to -t ${rust} {} +";
             # nixpkgs' cargo hook forces the system SQLite; use the bundled one, as dev builds do,
             # so the server binary carries its own.
             preBuild = "export LIBSQLITE3_SYS_USE_PKG_CONFIG=0";
