@@ -396,6 +396,12 @@
         signAuthority = "nix-cache-sign";
       };
 
+      # What moves with the provable input when `provable take provable main` takes a new
+      # commit of it: the provable-trust crate, to the same commit, so `pin` holds.
+      provable.takes.provable.also = [
+        "./scripts/take-provable"
+        "{commit}"
+      ];
       provable.targets.main = {
         # The gate signs the channel's commit as this authority, and a follower pins the key:
         # only what this gate admitted is followed. The gating Mac has it as a key its Secure

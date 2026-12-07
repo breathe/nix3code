@@ -1,0 +1,18 @@
+#!/bin/sh
+# Moves the provable-trust crate to a commit of provable, in Cargo.toml and Cargo.lock: the
+# crate comes from provable's repository and must be the commit flake.lock has for the input
+# (the `pin` check). `provable take` runs this after moving flake.lock
+# (provable.takes.provable.also in flake.nix). By hand: scripts/take-provable COMMIT.
+set -eu
+new=$1
+case $new in
+  *[!0-9a-f]* | "") echo "take-provable: $new is not a commit" >&2; exit 2 ;;
+esac
+[ ${#new} -eq 40 ] || { echo "take-provable: give the whole commit, 40 characters" >&2; exit 2; }
+cd "$(dirname "$0")/.."
+old=$(sed -n 's|^provable-trust = .*rev = "\([0-9a-f]*\)".*|\1|p' Cargo.toml)
+[ -n "$old" ] || { echo "take-provable: Cargo.toml names no commit for provable-trust" >&2; exit 1; }
+[ "$old" = "$new" ] && exit 0
+sed -i.bak "s/$old/$new/g" Cargo.toml Cargo.lock
+rm -f Cargo.toml.bak Cargo.lock.bak
+grep -q "provable?rev=$new#$new" Cargo.lock || { echo "take-provable: Cargo.lock did not move to $new" >&2; exit 1; }
