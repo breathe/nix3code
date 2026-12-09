@@ -17,13 +17,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use biscuit_auth::builder::{Algorithm, Term};
-use biscuit_auth::{AuthorizerBuilder, Biscuit, BlockBuilder, KeyPair, PrivateKey, PublicKey};
+use biscuit_auth::{
+    AuthorizerBuilder, AuthorizerLimits, Biscuit, BlockBuilder, KeyPair, PrivateKey, PublicKey,
+};
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 /// How far a request's timestamp may be from the server's clock.
 pub const MAX_SKEW: Duration = Duration::from_secs(30);
+
+/// How long the policy may run for one request. biscuit's default is 1 ms of wall time, which
+/// a loaded machine can exceed, refusing a request that is allowed. The facts and iterations
+/// limits, which do not depend on load, are what bound the work; this is only a backstop.
+const POLICY_TIME: Duration = Duration::from_secs(1);
 
 /// The operations a device may be granted, one per client command. A command's name is its
 /// operation, so the route table is the identity map; [`Operation::thread`] carries the thread
@@ -465,6 +472,10 @@ impl Verifier {
             params.insert("thread".into(), Term::from(thread.as_str()));
         }
         let mut authorizer = AuthorizerBuilder::new()
+            .set_limits(AuthorizerLimits {
+                max_time: POLICY_TIME,
+                ..AuthorizerLimits::default()
+            })
             .code_with_params(facts, params, HashMap::new())
             .and_then(|b| b.code(POLICY))
             .and_then(|b| b.build(&token))

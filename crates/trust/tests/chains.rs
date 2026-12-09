@@ -232,16 +232,14 @@ fn narrowing_by_operation_and_thread() {
     )
     .unwrap();
     let ok = op("thread.send", Some("t1"));
-    assert!(
-        send(
-            &c,
-            &narrow,
-            &signed(&c, &c.device, &narrow, &ok),
-            &me(),
-            &ok
-        )
-        .is_ok()
-    );
+    send(
+        &c,
+        &narrow,
+        &signed(&c, &c.device, &narrow, &ok),
+        &me(),
+        &ok,
+    )
+    .unwrap();
     let other_thread = op("thread.send", Some("t2"));
     denied(send(
         &c,
@@ -300,7 +298,7 @@ fn expiry() {
         &[Restriction::ExpiresAt(at(NOW + 60))],
     )
     .unwrap();
-    assert!(send(&c, &fresh, &signed(&c, &c.device, &fresh, &o), &me(), &o).is_ok());
+    send(&c, &fresh, &signed(&c, &c.device, &fresh, &o), &me(), &o).unwrap();
 }
 
 #[test]
@@ -338,7 +336,7 @@ fn replay_staleness_and_tampering() {
     let c = case();
     let o = op("thread.send", Some("t1"));
     let p = signed(&c, &c.device, &c.token, &o);
-    assert!(send(&c, &c.token, &p, &me(), &o).is_ok());
+    send(&c, &c.token, &p, &me(), &o).unwrap();
     assert_eq!(send(&c, &c.token, &p, &me(), &o), Err(Refusal::Replay));
 
     let old = prove(&c.device, Some(&c.token), "CMD", &o.name, BODY, NOW - 120).unwrap();
@@ -455,7 +453,7 @@ fn revocation() {
         &revoke_child,
         NOW,
     );
-    assert!(r.is_ok(), "revoking a child leaves the parent");
+    r.expect("revoking a child leaves the parent");
 }
 
 #[test]
