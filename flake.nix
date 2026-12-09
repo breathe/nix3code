@@ -112,32 +112,45 @@
       appChecks =
         pkgs:
         let
-          # The crates as real folders: nixpkgs' vendor directory links to each crate, and
-          # uniffi's templates find their configuration by a path that breaks across a link.
-          vendor = pkgs.runCommand "nix-code-vendor" { } ''
-            cp -rL ${
-              pkgs.rustPlatform.importCargoLock {
-                lockFile = ./Cargo.lock;
-                allowBuiltinFetchGit = true;
-              }
-            } $out
-          '';
-          # Where Cargo finds every source the lock names (crates.io's, and provable's
-          # repository for provable-trust): nixpkgs' own configuration, with the folder written out.
-          sources = pkgs.runCommand "nix-code-cargo-sources.toml" { } ''
-            sed 's|directory = "cargo-vendor-dir"|directory = "${vendor}"|' ${vendor}/.cargo/config.toml > $out
-          '';
-          offline = pkgs.lib.escapeShellArgs [
-            "--config"
-            "${sources}"
-            "--offline"
-          ];
+          # nixpkgs' vendor directory: a link to each crate in the store.
+          vendor = pkgs.rustPlatform.importCargoLock {
+            lockFile = ./Cargo.lock;
+            allowBuiltinFetchGit = true;
+          };
+          offline = ''--config "$CARGO_HOME/config.toml" --offline'';
+          # Cargo is given the crates at a path of the kept target folder's own, which no change
+          # of the lock moves. The vendor directory is a new store path for any change of the
+          # lock, and Cargo, seeing every crate's source somewhere new, built all 316 again,
+          # even for a lock that changed by one blank line.
+          # The crates are copied, not linked: uniffi's templates find their configuration by
+          # a path that breaks across a link. A crate is copied again only when its store path
+          # changed (`.from/<crate>` names it), and one the lock no longer names is removed.
           # uniffi's generator asks Cargo about the workspace itself, with no flags of ours, so
-          # the same sources are also Cargo's own configuration for the check.
+          # the sources are Cargo's own configuration for the check.
           everyCargo = ''
             export CARGO_HOME="$TMPDIR/cargo" CARGO_NET_OFFLINE=true
             mkdir -p "$CARGO_HOME"
-            cp ${sources} "$CARGO_HOME/config.toml"
+            stable="$CARGO_TARGET_DIR/nix-code-vendor"
+            mkdir -p "$stable/.from"
+            for crate in ${vendor}/*; do
+              [ -d "$crate" ] || continue
+              name=''${crate##*/}
+              from=$(readlink "$crate" || echo "$crate")
+              if [ "$(cat "$stable/.from/$name" 2>/dev/null || true)" != "$from" ]; then
+                rm -rf "$stable/$name"
+                cp -RL "$from/." "$stable/$name"
+                chmod -R u+w "$stable/$name"
+                echo "$from" > "$stable/.from/$name"
+              fi
+            done
+            for kept in "$stable"/*; do
+              [ -e "${vendor}/''${kept##*/}" ] || rm -rf "$kept" "$stable/.from/''${kept##*/}"
+            done
+            # What build scripts copied out of a crate kept its read-only mode; one that runs
+            # again must be able to write over it.
+            find "$CARGO_TARGET_DIR" -path '*/build/*/out/*' ! -perm -u+w -exec chmod u+w {} +
+            sed "s|directory = \"cargo-vendor-dir\"|directory = \"$stable\"|" \
+              ${vendor}/.cargo/config.toml > "$CARGO_HOME/config.toml"
           '';
           core = pkgs.writeShellScript "nix-code-core" ''
             set -euo pipefail
@@ -234,6 +247,8 @@
             inputs = appSource;
             host = true;
             consumes.CORE = "core";
+            # One Xcode build at a time: two at once have failed in the asset catalog compiler.
+            exclusive = [ "xcodebuild" ];
             outputs = "OUT";
             timeout = 1800;
           };
@@ -250,6 +265,7 @@
             inputs = appSource;
             host = true;
             consumes.CORE = "core-ios";
+            exclusive = [ "xcodebuild" ];
             outputs = "OUT";
             timeout = 1800;
           };
