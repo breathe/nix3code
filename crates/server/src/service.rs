@@ -179,18 +179,17 @@ fn bootout() -> Result<bool, Error> {
     Err("the running server did not stop within 30 seconds".into())
 }
 
-pub fn install(home: &Path, claude: Option<&Path>, home_overridden: bool) -> Result<(), Error> {
+/// `tools`: the variables naming the tools a build has no pinned path for (`NIX_CODE_CLAUDE`,
+/// `NIX_CODE_GIT`); a packaged binary knows its own, a dev build has to be told.
+pub fn install(
+    home: &Path,
+    tools: Vec<(String, String)>,
+    home_overridden: bool,
+) -> Result<(), Error> {
     let program = std::env::current_exe()?.canonicalize()?;
     let logs = home.join("logs");
     std::fs::create_dir_all(&logs)?;
-    let mut env = vec![];
-    // A packaged binary knows its own agent; a dev build has to be told.
-    if let Some(claude) = claude {
-        env.push((
-            "NIX_CODE_CLAUDE".to_owned(),
-            claude.to_string_lossy().into_owned(),
-        ));
-    }
+    let mut env = tools;
     if home_overridden {
         env.push((
             "NIX_CODE_HOME".to_owned(),

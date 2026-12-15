@@ -12,7 +12,7 @@
 //!
 //! State lives in `$NIX_CODE_HOME` (default `~/.nix-code`). The agent binary is the pinned
 //! `claude` whose store path the Nix package compiles in; `NIX_CODE_CLAUDE` (set by the dev
-//! shell) names another absolute path.
+//! shell) names another absolute path. `git` is found the same way (`NIX_CODE_GIT`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -73,33 +73,48 @@ fn home() -> PathBuf {
     }
 }
 
-/// The store path of the pinned `claude`, compiled in by the Nix package.
+/// The store paths of the pinned `claude` and `git`, compiled in by the Nix package.
 const PINNED_CLAUDE: Option<&str> = option_env!("NIX_CODE_PINNED_CLAUDE");
+const PINNED_GIT: Option<&str> = option_env!("NIX_CODE_PINNED_GIT");
 
-/// The agent binary: always an absolute path, never a PATH lookup.
-fn claude() -> Result<PathBuf, Error> {
-    let path = match std::env::var("NIX_CODE_CLAUDE") {
+/// A tool the server runs: the path in `variable`, or the one this build pins; always an
+/// absolute path, never a PATH lookup.
+fn tool(name: &str, variable: &str, pinned: Option<&str>) -> Result<PathBuf, Error> {
+    let path = match std::env::var(variable) {
         Ok(p) => PathBuf::from(p),
-        Err(_) => PathBuf::from(PINNED_CLAUDE.ok_or(
-            "no agent binary: this build has no pinned claude and NIX_CODE_CLAUDE is not set \
-             (use the Nix package or the dev shell)",
-        )?),
+        Err(_) => PathBuf::from(pinned.ok_or_else(|| {
+            format!(
+                "no {name}: this build pins none and {variable} is not set \
+                 (use the Nix package or the dev shell)"
+            )
+        })?),
     };
     if !path.is_absolute() {
-        return Err("NIX_CODE_CLAUDE must be an absolute path".into());
+        return Err(format!("{variable} must be an absolute path").into());
     }
     Ok(path)
 }
 
+fn claude() -> Result<PathBuf, Error> {
+    tool("claude", "NIX_CODE_CLAUDE", PINNED_CLAUDE)
+}
+
+fn git() -> Result<PathBuf, Error> {
+    tool("git", "NIX_CODE_GIT", PINNED_GIT)
+}
+
 fn service_install() -> Result<(), Error> {
-    let claude = claude()?;
-    // Only a build without a pinned agent needs the path written into the agent's plist.
-    let explicit = (PINNED_CLAUDE.map(Path::new) != Some(claude.as_path())).then_some(claude);
-    service::install(
-        &home(),
-        explicit.as_deref(),
-        std::env::var_os("NIX_CODE_HOME").is_some(),
-    )
+    // Only a tool this build does not pin needs its path written into the service.
+    let mut tools = vec![];
+    for (variable, path, pinned) in [
+        ("NIX_CODE_CLAUDE", claude()?, PINNED_CLAUDE),
+        ("NIX_CODE_GIT", git()?, PINNED_GIT),
+    ] {
+        if pinned.map(Path::new) != Some(path.as_path()) {
+            tools.push((variable.to_owned(), path.to_string_lossy().into_owned()));
+        }
+    }
+    service::install(&home(), tools, std::env::var_os("NIX_CODE_HOME").is_some())
 }
 
 fn now_ms() -> i64 {
@@ -120,6 +135,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     let home = home();
     std::fs::create_dir_all(&home)?;
     let claude = claude()?;
+    let git = git()?;
 
     let tailnet = Arc::new(LocalApi::default());
     let me = tailnet
@@ -137,6 +153,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     let cfg = Config {
         home: home.clone(),
         claude,
+        git,
         env: login_env().await,
         permission_mode: "default".into(),
         interrupt_grace: Duration::from_secs(10),

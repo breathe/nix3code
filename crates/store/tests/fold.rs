@@ -1,7 +1,9 @@
 //! A client's fold (nc-protocol) must agree with the store's projections: a snapshot taken at
 //! any point, plus the events after it, gives the store's final state.
 
-use nc_protocol::{Event, ItemKind, Outcome, Resolution, ToolCall};
+use nc_protocol::{
+    Change, Checkpoint, Event, FileChange, ItemKind, Outcome, Resolution, ToolCall, Worktree,
+};
 use nc_store::Store;
 use serde_json::json;
 
@@ -31,6 +33,7 @@ fn batches() -> Vec<Vec<Event>> {
             model: "haiku".into(),
             provider_session_id: "s".into(),
             add_dirs: vec![],
+            worktree: None,
         }],
         vec![Event::ThreadCreated {
             thread_id: "t2".into(),
@@ -40,6 +43,11 @@ fn batches() -> Vec<Vec<Event>> {
             model: "haiku".into(),
             provider_session_id: "s2".into(),
             add_dirs: vec![],
+            worktree: Some(Worktree {
+                path: "/wt/two".into(),
+                branch: "nix-code/two-abc123".into(),
+                base: "c0".into(),
+            }),
         }],
         vec![
             Event::TurnStarted {
@@ -156,6 +164,21 @@ fn batches() -> Vec<Vec<Event>> {
             cause: Some("server_restart".into()),
             error: None,
             cost_usd: Some(0.5),
+        }],
+        vec![Event::TurnCheckpointed {
+            thread_id: thread(T),
+            turn_id: "u1".into(),
+            checkpoint: Checkpoint {
+                before: Some("c0".into()),
+                after: "c1".into(),
+                files: vec![FileChange {
+                    path: "b.rs".into(),
+                    old_path: Some("a.rs".into()),
+                    change: Change::Renamed,
+                    added: Some(2),
+                    removed: None,
+                }],
+            },
         }],
         vec![Event::TurnStarted {
             thread_id: thread(T),

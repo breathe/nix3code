@@ -31,3 +31,16 @@ fi"#
     cmd.arg("-c").arg(script).arg(config_dir);
     cmd
 }
+
+/// `git` for tests and examples: `NIX_CODE_GIT`, or the first on `PATH` (the dev shell's).
+pub fn git() -> std::path::PathBuf {
+    if let Some(g) = std::env::var_os("NIX_CODE_GIT") {
+        return g.into();
+    }
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH or in NIX_CODE_GIT")
+}

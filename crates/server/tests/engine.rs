@@ -51,6 +51,7 @@ impl World {
         let cfg = Config {
             home: self.home.clone(),
             claude: "/nix/store/fake-claude/bin/claude".into(),
+            git: nc_server::testkit::git(),
             env: vec![],
             permission_mode: "default".into(),
             interrupt_grace: Duration::from_millis(200),
@@ -630,7 +631,14 @@ async fn starting_a_thread_from_a_directory_and_a_message() {
 
     let long = format!("Fix the flaky test {}\nand more detail", "x".repeat(80));
     let (t, _) = e
-        .start_thread(&w.project, std::slice::from_ref(&extra), &a, "haiku", &long)
+        .start_thread(
+            &w.project,
+            std::slice::from_ref(&extra),
+            &a,
+            "haiku",
+            &long,
+            false,
+        )
         .await
         .unwrap();
     until(&mut rx, "the turn's end", turn_ended).await;
@@ -648,21 +656,28 @@ async fn starting_a_thread_from_a_directory_and_a_message() {
     assert!(thread.title.starts_with("Fix the flaky test"));
 
     // The same directory again reuses the project.
-    e.start_thread(&w.project, &[], &a, "haiku", "second")
+    e.start_thread(&w.project, &[], &a, "haiku", "second", false)
         .await
         .unwrap();
     assert_eq!(e.shell().unwrap().projects.len(), 1);
 
     // Refusals: no message, a directory that isn't there, a second login of the same name.
     assert!(
-        e.start_thread(&w.project, &[], &a, "haiku", "  ")
+        e.start_thread(&w.project, &[], &a, "haiku", "  ", false)
             .await
             .is_err()
     );
     assert!(
-        e.start_thread(&w.project, &["/nowhere/at/all".into()], &a, "haiku", "x")
-            .await
-            .is_err()
+        e.start_thread(
+            &w.project,
+            &["/nowhere/at/all".into()],
+            &a,
+            "haiku",
+            "x",
+            false
+        )
+        .await
+        .is_err()
     );
     assert!(e.add_account("work", None).is_err());
     assert!(e.add_account("home", None).is_ok());
@@ -719,7 +734,7 @@ async fn approvals_in_two_threads_do_not_collide() {
     let mut threads = vec![];
     for text in ["one", "two"] {
         let (t, _) = e
-            .start_thread(&w.project, &[], &a, "haiku", text)
+            .start_thread(&w.project, &[], &a, "haiku", text, false)
             .await
             .unwrap();
         until(&mut rx, "an approval", |ev| {
@@ -806,7 +821,7 @@ async fn a_login_runs_only_in_its_own_domains_directories() {
     let mut rx = e.subscribe();
     // The deepest root decides: work/client is the job's, though work is oss's.
     let refused = e
-        .start_thread(&inner, &[], &mine, "haiku", "hello")
+        .start_thread(&inner, &[], &mine, "haiku", "hello", false)
         .await
         .unwrap_err()
         .to_string();
@@ -820,7 +835,7 @@ async fn a_login_runs_only_in_its_own_domains_directories() {
         (&play, &mine, "a directory in no domain"),
     ] {
         assert!(
-            e.start_thread(dir, &[], account, "haiku", "hello")
+            e.start_thread(dir, &[], account, "haiku", "hello", false)
                 .await
                 .is_err(),
             "{why}"
@@ -828,12 +843,12 @@ async fn a_login_runs_only_in_its_own_domains_directories() {
     }
     // A directory beside the thread's own must be in the same domain too.
     assert!(
-        e.start_thread(&work, &[path(&inner)], &mine, "haiku", "hello")
+        e.start_thread(&work, &[path(&inner)], &mine, "haiku", "hello", false)
             .await
             .is_err()
     );
     let (thread, _) = e
-        .start_thread(&work, &[], &mine, "haiku", "hello")
+        .start_thread(&work, &[], &mine, "haiku", "hello", false)
         .await
         .unwrap();
     until(&mut rx, "the turn to end", turn_ended).await;

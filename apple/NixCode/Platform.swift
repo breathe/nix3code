@@ -55,6 +55,16 @@ extension View {
         #endif
     }
 
+    /// On the phone, where a row has no room for words, just the icon (its title stays for
+    /// accessibility).
+    @ViewBuilder func compactLabel() -> some View {
+        #if os(macOS)
+        self
+        #else
+        labelStyle(.iconOnly)
+        #endif
+    }
+
     /// Names, paths and addresses are typed as they are: no capital letters, no corrections.
     @ViewBuilder func noAutocapitalization() -> some View {
         #if os(macOS)

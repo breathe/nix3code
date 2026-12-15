@@ -154,11 +154,11 @@ final class AppModel {
         Task { await run { try await core.respond(threadId: id, requestId: requestId, allow: allow) } }
     }
 
-    func startThread(host: String, path: String, addDirs: [String], account: String, model: String, text: String) {
+    func startThread(_ new: NewThread) {
         guard let core else { return }
         Task {
             await run {
-                let id = try await core.startThread(hostId: host, path: path, addDirs: addDirs, accountId: account, model: model, text: text)
+                let id = try await core.startThread(new: new)
                 // The thread's row arrives with the shell; show it as soon as it is known.
                 shell = core.shell()
                 selection = id
@@ -170,6 +170,14 @@ final class AppModel {
         guard let core else { return }
         if thread?.info.hostId == host { selection = nil }
         core.forgetHost(hostId: host)
+    }
+
+    /// What a turn changed, file by file; `nil` when it could not be read (the error is shown).
+    func turnDiff(thread: String, turn: String) async -> [FileDiffView]? {
+        guard let core else { return nil }
+        var files: [FileDiffView]?
+        await run { files = try await core.turnDiff(threadId: thread, turnId: turn) }
+        return files
     }
 
     func listDir(host: String, _ path: String?) async -> DirListingView? {

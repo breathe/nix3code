@@ -51,6 +51,10 @@ pub enum Event {
         /// Extra directories the agent may work in, beside the project's.
         #[serde(default)]
         add_dirs: Vec<String>,
+        /// The git worktree made for this thread, where its agent works instead of the
+        /// project's own checkout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<crate::Worktree>,
     },
     /// A message sent while a turn was running. It waits, and becomes the next turn's message
     /// once the thread is idle.
@@ -127,6 +131,12 @@ pub enum Event {
         error: Option<String>,
         cost_usd: Option<f64>,
     },
+    /// What the turn changed in the thread's working directory, captured after it ended.
+    TurnCheckpointed {
+        thread_id: String,
+        turn_id: String,
+        checkpoint: crate::Checkpoint,
+    },
 }
 
 impl Event {
@@ -149,7 +159,8 @@ impl Event {
             | ToolResultRecorded { thread_id, .. }
             | RequestOpened { thread_id, .. }
             | RequestResolved { thread_id, .. }
-            | TurnEnded { thread_id, .. } => Some(thread_id),
+            | TurnEnded { thread_id, .. }
+            | TurnCheckpointed { thread_id, .. } => Some(thread_id),
         }
     }
 
@@ -173,6 +184,7 @@ impl Event {
             RequestOpened { .. } => "request_opened",
             RequestResolved { .. } => "request_resolved",
             TurnEnded { .. } => "turn_ended",
+            TurnCheckpointed { .. } => "turn_checkpointed",
         }
     }
 }

@@ -21,6 +21,7 @@ async fn main() {
     let project = project.canonicalize().unwrap();
     let cfg = Config {
         home: base.join("home"),
+        git: nc_server::testkit::git(),
         claude: std::env::var("NIX_CODE_CLAUDE")
             .expect("NIX_CODE_CLAUDE (run inside nix develop)")
             .into(),

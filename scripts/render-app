@@ -63,6 +63,8 @@ if [ ${#screens[@]} -eq 0 ]; then
   shot approval "Install the server" 1100 720
   shot running "Refactor" 1100 720
   shot interrupted "Rewrite" 1100 720
+  shot worktree "Make the store" 1100 720
+  shot panel-diff "Make the store" 1100 720 "" diff
   shot narrow "Explain" 820 620
   for panel in folders login host settings domain; do shot "panel-$panel" "+" 1100 720 "" "$panel"; done
 elif [ "${screens[0]}" = panels ]; then

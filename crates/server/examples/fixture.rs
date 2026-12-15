@@ -137,7 +137,7 @@ impl World {
         self.fake.script(script);
         let (id, _) = self
             .engine
-            .start_thread(dir, add_dirs, account, model, text)
+            .start_thread(dir, add_dirs, account, model, text, false)
             .await
             .unwrap();
         id
@@ -164,6 +164,91 @@ impl World {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = std::process::Command::new(nc_server::testkit::git())
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.com",
+        ])
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+const STORE_BEFORE: &str = "pub fn append(&mut self, events: &[Event]) -> Result<u64> {\n    for e in events {\n        self.conn.execute(INSERT, params![e.kind(), to_json(e)?])?;\n        project(&self.conn, e)?;\n    }\n    self.last_seq()\n}\n";
+const STORE_AFTER: &str = "/// Every event and its projections in one transaction: all of the batch, or none of it.\npub fn append(&mut self, events: &[Event]) -> Result<u64> {\n    let tx = self.conn.transaction()?;\n    for e in events {\n        tx.execute(INSERT, params![e.kind(), to_json(e)?])?;\n        project(&tx, e)?;\n    }\n    tx.commit()?;\n    self.last_seq()\n}\n";
+
+/// A thread in a worktree of its own, whose turn edits two files and adds a third.
+async fn worktree_thread(w: &World, repo: &Path, account: &str) {
+    std::fs::create_dir_all(repo.join("crates/store/src")).unwrap();
+    std::fs::write(repo.join("crates/store/src/lib.rs"), STORE_BEFORE).unwrap();
+    std::fs::write(
+        repo.join("README.md"),
+        "# nix-code\n\nA coding-agent environment.\n",
+    )
+    .unwrap();
+    git(repo, &["init", "--quiet", "--initial-branch=main"]);
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "--quiet", "-m", "The store"]);
+    w.fake.script(vec![
+        tool(
+            "Edit",
+            json!({"file_path": "crates/store/src/lib.rs", "old_string": "for e in events", "new_string": "let tx = self.conn.transaction()?;"}),
+        ),
+        Step::Text("`append` now writes each batch in one transaction, and a test checks that a failed projection leaves nothing behind.".into()),
+    ]);
+    let (t, _) = w
+        .engine
+        .start_thread(
+            repo,
+            &[],
+            account,
+            "opus",
+            "Make the store's writes atomic",
+            true,
+        )
+        .await
+        .unwrap();
+    // What the agent's edits do, while its tool call waits for approval.
+    w.until(&t, |_, pending| pending > 0).await;
+    let wt = w
+        .engine
+        .thread(&t)
+        .unwrap()
+        .unwrap()
+        .thread
+        .worktree
+        .unwrap();
+    let wt = Path::new(&wt.path);
+    std::fs::write(wt.join("crates/store/src/lib.rs"), STORE_AFTER).unwrap();
+    std::fs::write(
+        wt.join("README.md"),
+        "# nix-code\n\nA coding-agent environment: a Rust server and native clients.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt.join("crates/store/tests")).unwrap();
+    std::fs::write(
+        wt.join("crates/store/tests/atomic.rs"),
+        "#[test]\nfn a_failed_projection_leaves_nothing() {\n    let mut s = Store::memory();\n    assert!(s.append(&[bad_event()]).is_err());\n    assert_eq!(s.last_seq().unwrap(), 0);\n}\n",
+    )
+    .unwrap();
+    w.allow_all(&t).await;
+    for _ in 0..500 {
+        let d = w.engine.thread(&t).unwrap().unwrap();
+        if d.turns.iter().all(|t| t.checkpoint.is_some()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the worktree thread's turn was never snapshotted");
 }
 
 fn tool(name: &str, input: serde_json::Value) -> Step {
@@ -261,6 +346,8 @@ async fn populate(w: &World, src: &Path) {
             .await;
         w.idle(&id).await;
     }
+
+    worktree_thread(w, &dir("store"), &work).await;
 
     // A command left running that finishes after the turn: the agent starts a turn itself.
     let t = w
@@ -411,6 +498,7 @@ async fn main() {
     let cfg = Config {
         home: home.join("state"),
         claude: "/nix/store/fake/bin/claude".into(),
+        git: nc_server::testkit::git(),
         env: vec![],
         permission_mode: "default".into(),
         interrupt_grace: Duration::from_millis(200),

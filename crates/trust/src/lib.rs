@@ -55,6 +55,7 @@ pub const OPERATIONS: &[&str] = &[
     "thread.send",
     "thread.unqueue",
     "thread.interrupt",
+    "turn.diff",
     "request.respond",
 ];
 

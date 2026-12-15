@@ -81,6 +81,7 @@ impl Shell {
                 model,
                 provider_session_id,
                 add_dirs,
+                worktree,
             } => self.threads.push(Thread {
                 id: thread_id.clone(),
                 project_id: project_id.clone(),
@@ -89,6 +90,7 @@ impl Shell {
                 model: model.clone(),
                 provider_session_id: provider_session_id.clone(),
                 add_dirs: add_dirs.clone(),
+                worktree: worktree.clone(),
                 status: ThreadStatus::Idle,
                 active_turn_id: None,
                 pending_requests: 0,
@@ -168,6 +170,7 @@ impl ThreadDetail {
                 cost_usd: None,
                 started_at: s.at,
                 ended_at: None,
+                checkpoint: None,
             }),
             Event::ItemStarted {
                 turn_id,
@@ -282,6 +285,15 @@ impl ThreadDetail {
                     .filter(|i| i.turn_id == *turn_id && i.status == ItemStatus::Streaming)
                 {
                     i.status = ItemStatus::Aborted;
+                }
+            }
+            Event::TurnCheckpointed {
+                turn_id,
+                checkpoint,
+                ..
+            } => {
+                if let Some(t) = self.turns.iter_mut().find(|t| t.id == *turn_id) {
+                    t.checkpoint = Some(checkpoint.clone());
                 }
             }
             Event::MessageQueued {

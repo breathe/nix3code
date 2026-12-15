@@ -501,22 +501,28 @@ impl Core {
     }
 
     /// Start a thread on a host with its first message. Returns the thread's id.
-    pub async fn start_thread(
-        &self,
-        host_id: String,
-        path: String,
-        add_dirs: Vec<String>,
-        account_id: String,
-        model: String,
-        text: String,
-    ) -> Result<String> {
-        let c = self.host(&host_id)?.client.clone();
+    pub async fn start_thread(&self, new: NewThread) -> Result<String> {
+        let c = self.host(&new.host_id)?.client.clone();
         Ok(on_runtime(async move {
-            c.start_thread(&path, &add_dirs, &account_id, &model, &text)
-                .await
+            c.start_thread(
+                &new.path,
+                &new.add_dirs,
+                &new.account_id,
+                &new.model,
+                &new.text,
+                new.worktree,
+            )
+            .await
         })
         .await?
         .thread_id)
+    }
+
+    /// What a turn changed, file by file, as lines to draw.
+    pub async fn turn_diff(&self, thread_id: String, turn_id: String) -> Result<Vec<FileDiffView>> {
+        let c = self.host_of(&thread_id)?.client.clone();
+        let d = on_runtime(async move { c.turn_diff(&thread_id, &turn_id).await }).await?;
+        Ok(d.files.into_iter().map(file_diff_view).collect())
     }
 
     pub async fn send(&self, thread_id: String, text: String) -> Result<String> {
@@ -756,6 +762,19 @@ pub struct DirListingView {
     pub dirs: Vec<String>,
 }
 
+/// A thread to start: where, who, which model, and its first message.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct NewThread {
+    pub host_id: String,
+    pub path: String,
+    pub add_dirs: Vec<String>,
+    pub account_id: String,
+    pub model: String,
+    pub text: String,
+    /// In a git worktree of its own, on a new branch.
+    pub worktree: bool,
+}
+
 /// Where and with what a thread runs, in words.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ThreadInfo {
@@ -770,6 +789,8 @@ pub struct ThreadInfo {
     pub model: String,
     /// "Haiku 5.5", or the model's id when the catalog doesn't know it.
     pub model_name: String,
+    /// The branch of the thread's own worktree, when it has one.
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -813,6 +834,110 @@ pub struct TurnView {
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub cost_usd: Option<f64>,
+    /// What the turn changed in the working directory; `None` when it changed nothing, or
+    /// nothing is known yet.
+    pub changes: Option<ChangesView>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ChangesView {
+    /// "3 files changed".
+    pub summary: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FileDiffView {
+    pub path: String,
+    /// Where it was before, for a rename.
+    pub old_path: Option<String>,
+    pub change: FileChangeKind,
+    /// `None` for a binary file.
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+    pub lines: Vec<DiffLineView>,
+    /// The patch was too large to show; only its counts are known.
+    pub too_large: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DiffLineKind {
+    Hunk,
+    Context,
+    Added,
+    Removed,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct DiffLineView {
+    pub kind: DiffLineKind,
+    pub text: String,
+    /// Its number in the file before and after.
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+}
+
+fn changes_view(c: &nc_protocol::Checkpoint) -> Option<ChangesView> {
+    let n = c.files.len();
+    if n == 0 {
+        return None;
+    }
+    Some(ChangesView {
+        summary: if n == 1 {
+            "1 file changed".into()
+        } else {
+            format!("{n} files changed")
+        },
+        added: c.files.iter().filter_map(|f| f.added).sum(),
+        removed: c.files.iter().filter_map(|f| f.removed).sum(),
+    })
+}
+
+fn file_diff_view(f: nc_protocol::wire::ops::FileDiff) -> FileDiffView {
+    use nc_client::diff::LineKind;
+    let lines = f
+        .patch
+        .as_deref()
+        .map(nc_client::diff::lines)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| DiffLineView {
+            kind: match l.kind {
+                LineKind::Hunk => DiffLineKind::Hunk,
+                LineKind::Context => DiffLineKind::Context,
+                LineKind::Added => DiffLineKind::Added,
+                LineKind::Removed => DiffLineKind::Removed,
+                LineKind::Note => DiffLineKind::Note,
+            },
+            text: l.text,
+            old: l.old,
+            new: l.new,
+        })
+        .collect();
+    FileDiffView {
+        too_large: f.patch.is_none(),
+        path: f.change.path,
+        old_path: f.change.old_path,
+        change: match f.change.change {
+            nc_protocol::Change::Added => FileChangeKind::Added,
+            nc_protocol::Change::Modified => FileChangeKind::Modified,
+            nc_protocol::Change::Deleted => FileChangeKind::Deleted,
+            nc_protocol::Change::Renamed => FileChangeKind::Renamed,
+        },
+        added: f.change.added,
+        removed: f.change.removed,
+        lines,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -947,6 +1072,7 @@ fn thread_info(
             .unwrap_or_default(),
         model: t.model.clone(),
         model_name,
+        branch: t.worktree.as_ref().map(|w| w.branch.clone()),
     }
 }
 
@@ -1059,6 +1185,7 @@ fn thread_view(
                 started_at: t.started_at,
                 ended_at: t.ended_at,
                 cost_usd: t.cost_usd,
+                changes: t.checkpoint.as_ref().and_then(changes_view),
             })
             .collect(),
         items: d

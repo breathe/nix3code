@@ -442,9 +442,14 @@ async fn run(
                     &a.account_id,
                     &a.model,
                     &a.text,
+                    a.worktree,
                 )
                 .await?;
             ok(ops::Started { thread_id, turn_id })
+        }
+        "turn.diff" => {
+            let a: ops::TurnDiffGet = args(&cmd.body)?;
+            ok(e.turn_diff(&a.thread_id, &a.turn_id).await?)
         }
         "catalog" => {
             let _: ops::Catalog = args(&cmd.body)?;

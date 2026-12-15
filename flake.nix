@@ -101,6 +101,8 @@
           packages = [
             (toolchainFor pkgs)
             pkgs.cargo-nextest
+            # The tests make git repositories: worktrees and turn snapshots.
+            pkgs.gitMinimal
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLinker pkgs);
         };
@@ -320,6 +322,8 @@
             "nix-code"
           ];
           NIX_CODE_PINNED_CLAUDE = "${(agents pkgs).claude}/bin/claude";
+          # And the git it makes worktrees and turn snapshots with.
+          NIX_CODE_PINNED_GIT = "${pkgs.gitMinimal}/bin/git";
           # `nix flake check` runs the tests.
           doCheck = false;
           meta.mainProgram = "nix-code";
@@ -341,6 +345,7 @@
           # The whole workspace: build, test, clippy (warnings are errors) and rustfmt.
           workspace = workspaceFor pkgs {
             pname = "nix-code-workspace";
+            nativeCheckInputs = [ pkgs.gitMinimal ];
             # The listener's tests bind 127.0.0.1.
             __darwinAllowLocalNetworking = true;
             postCheck = ''
@@ -486,6 +491,7 @@
             NIX_CODE_DEV_SHELL = "1";
             # The pinned agent the dev server runs, by store path (never a PATH lookup).
             NIX_CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
+            NIX_CODE_GIT = "${pkgs.gitMinimal}/bin/git";
           };
         }
       );

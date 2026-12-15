@@ -10,8 +10,9 @@ pub mod wire;
 
 pub use event::{Event, ItemKind, Outcome, Resolution, ToolCall};
 pub use model::{
-    Account, Domain, DomainAuthority, Item, ItemStatus, Project, QueuedMessage, Request,
-    RequestStatus, Shell, Thread, ThreadDetail, ThreadStatus, Turn, TurnStatus,
+    Account, Change, Checkpoint, Domain, DomainAuthority, FileChange, Item, ItemStatus, Project,
+    QueuedMessage, Request, RequestStatus, Shell, Thread, ThreadDetail, ThreadStatus, Turn,
+    TurnStatus, Worktree,
 };
 
 /// Streamed text that is not yet in the log: it reaches the log in batches as

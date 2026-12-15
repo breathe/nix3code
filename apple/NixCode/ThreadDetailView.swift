@@ -13,7 +13,7 @@ struct ThreadDetailView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
                         ForEach(thread.turns, id: \.id) { turn in
-                            TurnSection(turn: turn, items: thread.items.filter { $0.turnId == turn.id },
+                            TurnSection(threadId: thread.id, turn: turn, items: thread.items.filter { $0.turnId == turn.id },
                                         requests: thread.requests)
                         }
                         ForEach(thread.queued, id: \.id) { QueuedRow(message: $0) }
@@ -47,6 +47,9 @@ struct ThreadHeader: View {
             Label(host, systemImage: "server.rack")
             Label(info.addDirs.isEmpty ? info.projectName : "\(info.projectName) +\(info.addDirs.count)", systemImage: "folder")
                 .help(([info.projectPath] + info.addDirs).joined(separator: "\n"))
+            if let branch = info.branch {
+                Label(branch, systemImage: "arrow.triangle.branch").help("This thread's own worktree")
+            }
             Label(info.accountName, systemImage: "person.crop.circle")
             Label(info.modelName, systemImage: "cpu")
           }
@@ -62,6 +65,7 @@ struct ThreadHeader: View {
 }
 
 struct TurnSection: View {
+    let threadId: String
     let turn: TurnView
     let items: [ItemView]
     let requests: [RequestView]
@@ -83,6 +87,7 @@ struct TurnSection: View {
                 Label(note, systemImage: turn.state == .failed ? "exclamationmark.triangle" : "stop.circle")
                     .font(.callout).foregroundStyle(turn.state == .failed ? .red : .secondary)
             }
+            if let changes = turn.changes { ChangesRow(threadId: threadId, turnId: turn.id, changes: changes) }
             footer
         }
     }

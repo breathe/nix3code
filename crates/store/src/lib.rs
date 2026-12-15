@@ -29,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/007_queued.sql"),
     include_str!("migrations/008_domains.sql"),
     include_str!("migrations/009_domain_authorities.sql"),
+    include_str!("migrations/010_worktrees_checkpoints.sql"),
 ];
 
 #[derive(Debug)]
@@ -245,7 +246,7 @@ impl Store {
         };
         let turns = self
             .conn
-            .prepare("SELECT id, ordinal, status, continues, cause, error, cost_usd, started_at, ended_at, origin FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
+            .prepare("SELECT id, ordinal, status, continues, cause, error, cost_usd, started_at, ended_at, origin, checkpoint FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
             .query_map([id], |r| {
                 Ok(Turn {
                     id: r.get(0)?,
@@ -258,6 +259,7 @@ impl Store {
                     cost_usd: r.get(6)?,
                     started_at: r.get(7)?,
                     ended_at: r.get(8)?,
+                    checkpoint: json_col(r, 10)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -320,7 +322,7 @@ impl Store {
     fn threads<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Thread>> {
         let sql = format!(
             "SELECT id, project_id, account_id, title, model, provider_session_id, status, active_turn_id, last_seq, created_at, updated_at,
-               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending'), add_dirs
+               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending'), add_dirs, worktree
              FROM threads WHERE {filter}"
         );
         Ok(self
@@ -341,6 +343,7 @@ impl Store {
                     updated_at: r.get(10)?,
                     pending_requests: r.get(11)?,
                     add_dirs: json_col(r, 12)?.unwrap_or_default(),
+                    worktree: json_col(r, 13)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -427,11 +430,13 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             model,
             provider_session_id,
             add_dirs,
+            worktree,
         } => {
+            let worktree = worktree.as_ref().map(serde_json::to_string).transpose()?;
             tx.execute(
-                "INSERT INTO threads (id, project_id, account_id, title, model, provider_session_id, status, last_seq, created_at, updated_at, add_dirs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?8, ?8, ?9)",
-                params![thread_id, project_id, account_id, title, model, provider_session_id, seq, at, serde_json::to_string(add_dirs)?],
+                "INSERT INTO threads (id, project_id, account_id, title, model, provider_session_id, status, last_seq, created_at, updated_at, add_dirs, worktree)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?8, ?8, ?9, ?10)",
+                params![thread_id, project_id, account_id, title, model, provider_session_id, seq, at, serde_json::to_string(add_dirs)?, worktree],
             )?;
         }
         Event::TurnStarted {
@@ -627,6 +632,34 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             tx.execute(
                 "UPDATE threads SET status = 'idle', active_turn_id = NULL WHERE id = ?1",
                 [thread_id],
+            )?;
+        }
+        Event::TurnCheckpointed {
+            thread_id,
+            turn_id,
+            checkpoint,
+        } => {
+            // Captured once, after the turn ended.
+            let state: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, checkpoint FROM turns WHERE id = ?1 AND thread_id = ?2",
+                    [turn_id, thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match state {
+                None => return invariant(format!("turn {turn_id}: not in thread {thread_id}")),
+                Some((status, _)) if status == "running" => {
+                    return invariant(format!("turn {turn_id}: checkpointed while running"));
+                }
+                Some((_, Some(_))) => {
+                    return invariant(format!("turn {turn_id}: already checkpointed"));
+                }
+                Some(_) => {}
+            }
+            tx.execute(
+                "UPDATE turns SET checkpoint = ?2 WHERE id = ?1",
+                params![turn_id, serde_json::to_string(checkpoint)?],
             )?;
         }
     }

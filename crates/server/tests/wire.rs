@@ -69,6 +69,7 @@ async fn world(name: &str, fake: &Fake) -> World {
     let cfg = Config {
         home: dir.join("home"),
         claude: "/nix/store/fake/bin/claude".into(),
+        git: nc_server::testkit::git(),
         env: vec![],
         permission_mode: "default".into(),
         interrupt_grace: Duration::from_millis(200),

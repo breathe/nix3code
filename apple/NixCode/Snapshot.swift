@@ -7,7 +7,7 @@ import SwiftUI
 ///
 ///   NIX_CODE_SNAPSHOT=<file.png>   where to write
 ///   NIX_CODE_WINDOW=<w>x<h>        the window's size in points
-///   NIX_CODE_PANEL=folders|login|host   draw that popover or sheet alone, in place of the window
+///   NIX_CODE_PANEL=folders|login|host|diff   draw that popover or sheet alone, in place of the window
 @MainActor
 enum Snapshot {
     static func scheduleIfAsked() {
@@ -58,6 +58,10 @@ enum Snapshot {
         case "domain":
             view = AnyView(DomainEditor(draft: (model.shell?.domains.first { $0.name == "employer" }).map(DomainDraft.init) ?? DomainDraft(host: host.id),
                                         hostName: host.name))
+        case "diff":
+            // The diff of the open thread's first turn that changed something.
+            guard let thread = model.thread, let turn = thread.turns.first(where: { $0.changes != nil }) else { exit(1) }
+            view = AnyView(TurnDiffView(threadId: thread.id, turnId: turn.id))
         case "host":
             view = AnyView(EnrollView(adding: true).frame(width: 520, height: 420))
         default:

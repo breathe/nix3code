@@ -4,6 +4,7 @@
 //! what [`Client::shell`] and [`Client::thread`] return and call the command methods.
 
 mod conn;
+pub mod diff;
 pub mod markdown;
 
 use std::collections::{HashMap, HashSet};
@@ -342,11 +343,23 @@ impl Client {
         account_id: &str,
         model: &str,
         text: &str,
+        worktree: bool,
     ) -> Result<ops::Started> {
         decode(
             self.call(
                 "thread.start",
-                json!({ "path": path, "add_dirs": add_dirs, "account_id": account_id, "model": model, "text": text }),
+                json!({ "path": path, "add_dirs": add_dirs, "account_id": account_id, "model": model, "text": text, "worktree": worktree }),
+            )
+            .await?,
+        )
+    }
+
+    /// What a turn changed, with each file's patch.
+    pub async fn turn_diff(&self, thread_id: &str, turn_id: &str) -> Result<ops::TurnDiff> {
+        decode(
+            self.call(
+                "turn.diff",
+                json!({ "thread_id": thread_id, "turn_id": turn_id }),
             )
             .await?,
         )

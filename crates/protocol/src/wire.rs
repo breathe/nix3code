@@ -209,12 +209,36 @@ pub mod ops {
         pub account_id: String,
         pub model: String,
         pub text: String,
+        /// Run the thread in a git worktree of its own, on a new branch from what the
+        /// directory's repository has checked out.
+        #[serde(default)]
+        pub worktree: bool,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct Started {
         pub thread_id: String,
         pub turn_id: String,
+    }
+
+    /// What a turn changed, file by file, with each file's patch. → [`TurnDiff`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TurnDiffGet {
+        pub thread_id: String,
+        pub turn_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TurnDiff {
+        pub files: Vec<FileDiff>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct FileDiff {
+        #[serde(flatten)]
+        pub change: crate::FileChange,
+        /// The unified diff, from its `diff --git` line; `None` when too large to show.
+        pub patch: Option<String>,
     }
 
     /// What this server can run. → [`CatalogReply`]

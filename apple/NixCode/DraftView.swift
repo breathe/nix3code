@@ -9,6 +9,7 @@ struct DraftView: View {
     @AppStorage("draft.account") private var account = ""
     @AppStorage("draft.model") private var modelId = ""
     @State private var addDirs: [String] = []
+    @AppStorage("draft.worktree") private var worktree = false
     @State private var picking: Picking?
     @State private var addingLogin = false
     @State private var signingIn = false
@@ -102,6 +103,11 @@ struct DraftView: View {
                 .help("Add another folder the thread may work in")
                 .accessibilityLabel("Add another folder")
                 .disabled(directory.isEmpty)
+            Toggle(isOn: $worktree) { Label("New worktree", systemImage: "arrow.triangle.branch") }
+                .toggleStyle(.button)
+                .compactLabel()
+                .help(worktree ? "Runs in a git worktree of its own, on a new branch" : "Runs in the folder's own checkout")
+                .accessibilityIdentifier("draft.worktree")
             Spacer()
         }
     }
@@ -175,8 +181,9 @@ struct DraftView: View {
     private var ready: Bool { missing == nil }
 
     private func send() {
-        model.startThread(host: hostId, path: directory, addDirs: addDirs, account: account, model: modelId,
-                          text: text.trimmingCharacters(in: .whitespacesAndNewlines))
+        model.startThread(NewThread(hostId: hostId, path: directory, addDirs: addDirs, accountId: account,
+                                    model: modelId, text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    worktree: worktree))
     }
 
     /// Fill in what was used last, or the first choice there is.

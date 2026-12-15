@@ -220,6 +220,32 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - Forgetting a host is local: the device drops its connection and token. The server keeps
   listing the device until `nix-code devices revoke`.
 
+## Worktrees and turn diffs
+
+- A thread can run in a **worktree** of its own (`thread.start` with `worktree`): `git worktree
+  add -b nix-code/<title-slug>-<6 hex>` from what the directory's repository has checked out,
+  under `<home>/worktrees/<repository>/`. The agent works at the chosen directory's place in
+  it; the project, its domain and its main checkout stay as they were. Worktrees are not yet
+  removed: that comes with archiving.
+- Every turn is **snapshotted** before it starts and after it ends, as commits on hidden refs
+  (`refs/nix-code/checkpoints/<thread>/<turn>/{before,after}`), never a branch. A snapshot is
+  built in a copy of the checkout's index (`git add --all`, `write-tree`, `commit-tree`), so
+  the user's index, branch and stash are never touched, and only files changed since the
+  index was written are read again. Untracked files are in it; ignored ones are not.
+- What a turn changed is `before` to `after`, so a change made between turns is no turn's.
+  The files, with lines added and removed, are recorded when the turn ends
+  (`TurnCheckpointed`); the patch is read when asked (`turn.diff`), from the project's
+  checkout, which holds every snapshot, a worktree's too. A turn whose start was not
+  snapshotted (a restart since, or one the agent started itself) is measured from the turn
+  before's `after`.
+- The next queued message starts only once the ended turn is snapshotted, so its changes
+  are not counted twice.
+- A directory in no git repository has no snapshots and no diffs. Only the thread's working
+  directory is snapshotted, not its extra directories.
+- `git` is pinned (`gitMinimal`) and compiled into the server like `claude`, never found on
+  `PATH`; `NIX_CODE_GIT` names another in the dev shell.
+- Not built: restoring a snapshot (rollback), and removing old snapshots.
+
 ## Looking at the app
 
 - `scripts/render-app` draws every screen to `apple/build/renders/` against

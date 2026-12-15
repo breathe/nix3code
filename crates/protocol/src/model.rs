@@ -71,6 +71,9 @@ pub struct Thread {
     /// Extra directories the agent may work in, beside the project's.
     #[serde(default)]
     pub add_dirs: Vec<String>,
+    /// The git worktree the thread's agent works in, when it has one of its own.
+    #[serde(default)]
+    pub worktree: Option<Worktree>,
     pub status: ThreadStatus,
     pub active_turn_id: Option<String>,
     /// Approvals waiting on the user.
@@ -127,6 +130,51 @@ pub struct Turn {
     pub cost_usd: Option<f64>,
     pub started_at: i64,
     pub ended_at: Option<i64>,
+    /// What the turn changed, once captured; `None` while it runs, and for a thread whose
+    /// directory is not in a git repository.
+    #[serde(default)]
+    pub checkpoint: Option<Checkpoint>,
+}
+
+/// A git worktree made for one thread, on a branch of its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Worktree {
+    pub path: String,
+    pub branch: String,
+    /// The commit it was made from.
+    pub base: String,
+}
+
+/// A turn's snapshots of the working directory, as commits on hidden refs, and the files
+/// that differ between them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// Taken as the turn started; for a turn a restart cut short, the previous turn's
+    /// `after`, and `None` when there is none.
+    pub before: Option<String>,
+    pub after: String,
+    pub files: Vec<FileChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    /// Where it was before, for a rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub change: Change,
+    /// Lines added and removed; `None` for a binary file.
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

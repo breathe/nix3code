@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nc_claude::{Block, BlockKey, Decision, DeltaKind, Session, SpawnConfig, Start, Transport};
 use nc_protocol::{
-    Delta, Event, ItemKind, Outcome, Resolution, Shell, Stored, ThreadDetail, ToolCall, wire::ops,
+    Checkpoint, Delta, Event, ItemKind, Outcome, Resolution, Shell, Stored, Thread, ThreadDetail,
+    ToolCall, Worktree, wire::ops,
 };
 use nc_store::Store;
 use tokio::process::Command;
@@ -97,6 +98,8 @@ pub struct Config {
     pub home: PathBuf,
     /// The pinned `claude`, by absolute path.
     pub claude: PathBuf,
+    /// The pinned `git`, by absolute path.
+    pub git: PathBuf,
     /// The environment agents run with (the user's login-shell environment).
     pub env: Vec<(String, String)>,
     pub permission_mode: String,
@@ -177,6 +180,12 @@ struct Inner {
     logins: tokio::sync::Mutex<HashMap<String, Login>>,
     /// Threads that may have gone idle with messages queued; the queue runner reads this.
     idle: mpsc::UnboundedSender<String>,
+    git: crate::git::Git,
+    /// Each running turn's snapshot from when it started, by turn.
+    before: Mutex<HashMap<String, String>>,
+    /// Turns that ended: (thread, turn, whether the queue should then run). Each is
+    /// snapshotted before the thread's next queued message starts.
+    ended: mpsc::UnboundedSender<(String, String, bool)>,
 }
 
 fn now_ms() -> i64 {
@@ -198,6 +207,8 @@ impl Engine {
         let store = Store::open(&cfg.home.join("state.sqlite"))?;
         write_shims(&cfg.home)?;
         let (idle, mut went_idle) = mpsc::unbounded_channel::<String>();
+        let (ended, mut turns_ended) = mpsc::unbounded_channel::<(String, String, bool)>();
+        let git = crate::git::Git::new(cfg.git.clone(), cfg.home.join("tmp"));
         let engine = Engine {
             inner: Arc::new(Inner {
                 cfg,
@@ -208,6 +219,9 @@ impl Engine {
                 shutting_down: AtomicBool::new(false),
                 logins: tokio::sync::Mutex::default(),
                 idle,
+                git,
+                before: Mutex::default(),
+                ended,
             }),
         };
         // The queue runner: when a thread goes idle, its oldest queued message starts a turn.
@@ -217,6 +231,23 @@ impl Engine {
             while let Some(thread_id) = went_idle.recv().await {
                 let Some(inner) = weak.upgrade() else { break };
                 Engine { inner }.run_queue(&thread_id).await;
+            }
+        });
+        // The checkpointer: what each turn changed, captured once it ended, then the queue.
+        let weak = Arc::downgrade(&engine.inner);
+        tokio::spawn(async move {
+            while let Some((thread_id, turn_id, wake)) = turns_ended.recv().await {
+                let Some(inner) = weak.upgrade() else { break };
+                tokio::spawn(async move {
+                    let captured = inner.clone();
+                    let (t, u) = (thread_id.clone(), turn_id.clone());
+                    let _ =
+                        tokio::task::spawn_blocking(move || checkpoint_after(&captured, &t, &u))
+                            .await;
+                    if wake {
+                        let _ = inner.idle.send(thread_id);
+                    }
+                });
             }
         });
         Ok(engine)
@@ -392,6 +423,7 @@ impl Engine {
         account_id: &str,
         model: &str,
         text: &str,
+        worktree: bool,
     ) -> Result<(String, String)> {
         if text.trim().is_empty() {
             return Err(Error::Invalid("a thread starts with a message".into()));
@@ -418,8 +450,14 @@ impl Engine {
                 self.add_project(path, &name)?
             }
         };
+        let title = title_of(text);
+        let worktree = if worktree {
+            Some(self.make_worktree(path, &title).await?)
+        } else {
+            None
+        };
         let thread_id =
-            self.create_thread_in(&project_id, account_id, &title_of(text), model, add_dirs)?;
+            self.create_thread_in(&project_id, account_id, &title, model, add_dirs, worktree)?;
         let turn_id = self.send(&thread_id, text).await?;
         Ok((thread_id, turn_id))
     }
@@ -750,7 +788,98 @@ impl Engine {
         title: &str,
         model: &str,
     ) -> Result<String> {
-        self.create_thread_in(project_id, account_id, title, model, &[])
+        self.create_thread_in(project_id, account_id, title, model, &[], None)
+    }
+
+    /// A worktree for a new thread, on a branch named from its title, from what the
+    /// repository holding `dir` has checked out. Its `path` is `dir`'s place in it.
+    async fn make_worktree(&self, dir: &Path, title: &str) -> Result<Worktree> {
+        let inner = self.inner.clone();
+        let dir = dir.to_owned();
+        let title = title.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let git = &inner.git;
+            let top = git.toplevel(&dir).ok_or_else(|| {
+                Error::Invalid(format!("{} is in no git repository", dir.display()))
+            })?;
+            let inside = dir.strip_prefix(&top).unwrap_or(Path::new("")).to_owned();
+            let repo = top
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "repository".into());
+            let name = format!(
+                "{}-{}",
+                crate::git::slug(&title),
+                &uuid::Uuid::new_v4().simple().to_string()[..6]
+            );
+            let root = inner.cfg.home.join("worktrees").join(&repo).join(&name);
+            let branch = format!("nix-code/{name}");
+            let base = git
+                .worktree_add(&top, &root, &branch)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            // `dir`'s place in the worktree; joining an empty path would add a `/`.
+            let path = if inside.as_os_str().is_empty() {
+                root
+            } else {
+                root.join(inside)
+            };
+            Ok(Worktree {
+                path: path.to_string_lossy().into_owned(),
+                branch,
+                base,
+            })
+        })
+        .await
+        .map_err(|e| Error::Invalid(e.to_string()))?
+    }
+
+    /// Where a thread's agent works: its worktree, or the project's directory.
+    fn workdir(&self, thread: &Thread) -> Result<PathBuf> {
+        workdir(&self.shell()?, thread)
+    }
+
+    /// What a turn changed, with each file's patch.
+    pub async fn turn_diff(&self, thread_id: &str, turn_id: &str) -> Result<ops::TurnDiff> {
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        let turn = detail
+            .turns
+            .iter()
+            .find(|t| t.id == turn_id)
+            .ok_or_else(|| Error::NotFound(format!("turn {turn_id}")))?;
+        let Some(Checkpoint {
+            before: Some(before),
+            after,
+            ..
+        }) = turn.checkpoint.clone()
+        else {
+            return Ok(ops::TurnDiff { files: vec![] });
+        };
+        // The project's checkout holds every snapshot, a worktree's too, and outlives it.
+        let dir = PathBuf::from(&self.project_of(&detail.thread)?.path);
+        let inner = self.inner.clone();
+        let files = tokio::task::spawn_blocking(move || inner.git.diff(&dir, &before, &after))
+            .await
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        Ok(ops::TurnDiff {
+            files: files
+                .into_iter()
+                .map(|f| ops::FileDiff {
+                    change: f.change,
+                    patch: f.patch,
+                })
+                .collect(),
+        })
+    }
+
+    fn project_of(&self, thread: &Thread) -> Result<nc_protocol::Project> {
+        self.shell()?
+            .projects
+            .into_iter()
+            .find(|p| p.id == thread.project_id)
+            .ok_or_else(|| Error::NotFound(format!("project {}", thread.project_id)))
     }
 
     pub fn create_thread_in(
@@ -760,6 +889,7 @@ impl Engine {
         title: &str,
         model: &str,
         add_dirs: &[String],
+        worktree: Option<Worktree>,
     ) -> Result<String> {
         let shell = self.shell()?;
         if !shell.projects.iter().any(|p| p.id == project_id) {
@@ -786,6 +916,7 @@ impl Engine {
             model: model.to_owned(),
             provider_session_id: new_id(),
             add_dirs: add_dirs.to_vec(),
+            worktree,
         }])?;
         Ok(id)
     }
@@ -949,6 +1080,34 @@ impl Engine {
             return Err(Error::Busy(thread_id.to_owned()));
         }
         let turn_id = new_id();
+        // The working directory as the turn finds it, so what it changes is its own.
+        match self.workdir(&detail.thread) {
+            Ok(dir) => {
+                let inner = self.inner.clone();
+                let refname = checkpoint_ref(thread_id, &turn_id, "before");
+                let captured =
+                    tokio::task::spawn_blocking(move || inner.git.capture(&dir, &refname)).await;
+                match captured {
+                    Ok(Ok(Some(commit))) => {
+                        self.inner
+                            .before
+                            .lock()
+                            .unwrap()
+                            .insert(turn_id.clone(), commit);
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(thread = %thread_id, error = %e, "no snapshot before the turn")
+                    }
+                    Err(e) => {
+                        tracing::warn!(thread = %thread_id, error = %e, "no snapshot before the turn")
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(thread = %thread_id, error = %e, "no snapshot before the turn")
+            }
+        }
         let user_item = format!("{turn_id}/user");
         self.inner.append(vec![
             Event::TurnStarted {
@@ -1033,7 +1192,7 @@ impl Engine {
         let sid = thread.provider_session_id.clone();
         let mut cfg = SpawnConfig {
             claude: self.inner.cfg.claude.clone(),
-            cwd: PathBuf::from(&project.path),
+            cwd: workdir(&shell, thread)?,
             add_dirs: thread.add_dirs.iter().map(PathBuf::from).collect(),
             config_dir: PathBuf::from(&account.config_dir),
             model: thread.model.clone(),
@@ -1127,6 +1286,88 @@ async fn interrupt_watchdog(
 /// Whether the turn just cut short may be continued: not if crashes have already cut short
 /// `MAX_CONTINUATIONS` continuations in a row within the window. Turns cut by a graceful
 /// shutdown are part of the chain but don't count toward it.
+/// Where a thread's agent works: its worktree, or the project's directory.
+fn workdir(shell: &Shell, thread: &Thread) -> Result<PathBuf> {
+    if let Some(w) = &thread.worktree {
+        return Ok(PathBuf::from(&w.path));
+    }
+    shell
+        .projects
+        .iter()
+        .find(|p| p.id == thread.project_id)
+        .map(|p| PathBuf::from(&p.path))
+        .ok_or_else(|| Error::NotFound(format!("project {}", thread.project_id)))
+}
+
+/// The hidden ref that keeps one of a turn's snapshots: `before` or `after`.
+fn checkpoint_ref(thread_id: &str, turn_id: &str, when: &str) -> String {
+    format!("refs/nix-code/checkpoints/{thread_id}/{turn_id}/{when}")
+}
+
+/// Snapshot an ended turn's working directory and record what the turn changed. A directory
+/// in no git repository has nothing to record.
+fn checkpoint_after(inner: &Inner, thread_id: &str, turn_id: &str) {
+    let found = (|| -> Result<_> {
+        let store = inner.store.lock().unwrap();
+        let shell = store.shell()?;
+        let detail = store
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        Ok((workdir(&shell, &detail.thread)?, detail))
+    })();
+    let (dir, detail) = match found {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(thread = %thread_id, error = %e, "no snapshot after the turn");
+            return;
+        }
+    };
+    let before = inner.before.lock().unwrap().remove(turn_id).or_else(|| {
+        // Its start was not snapshotted (a restart since, or the agent started it): what
+        // the turn before it left stands in.
+        let at = detail.turns.iter().position(|t| t.id == turn_id)?;
+        detail.turns[..at]
+            .iter()
+            .rev()
+            .find_map(|t| t.checkpoint.as_ref().map(|c| c.after.clone()))
+    });
+    let recorded = (|| -> std::result::Result<Option<Checkpoint>, String> {
+        let refname = checkpoint_ref(thread_id, turn_id, "after");
+        let Some(after) = inner
+            .git
+            .capture(&dir, &refname)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let files = match &before {
+            Some(b) => inner
+                .git
+                .changes(&dir, b, &after)
+                .map_err(|e| e.to_string())?,
+            None => vec![],
+        };
+        Ok(Some(Checkpoint {
+            before,
+            after,
+            files,
+        }))
+    })();
+    match recorded {
+        Ok(Some(checkpoint)) => {
+            if let Err(e) = inner.append(vec![Event::TurnCheckpointed {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                checkpoint,
+            }]) {
+                tracing::warn!(thread = %thread_id, error = %e, "could not record the snapshot");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(thread = %thread_id, error = %e, "no snapshot after the turn"),
+    }
+}
+
 pub(crate) fn continuation_allowed(detail: &ThreadDetail, now: i64) -> bool {
     let mut crashes = 0;
     let mut turn = detail.turns.last();
@@ -1154,11 +1395,14 @@ impl Inner {
             // A turn ended by a restart is followed by its continuation; `recover` wakes the
             // queue itself once that is settled.
             if let Event::TurnEnded {
-                thread_id, cause, ..
+                thread_id,
+                turn_id,
+                cause,
+                ..
             } = event
-                && !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown"))
             {
-                let _ = self.idle.send(thread_id.clone());
+                let wake = !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown"));
+                let _ = self.ended.send((thread_id.clone(), turn_id.clone(), wake));
             }
         }
         for (i, event) in events.into_iter().enumerate() {
@@ -1585,6 +1829,7 @@ mod tests {
                 cost_usd: None,
                 started_at: *started_at,
                 ended_at: None,
+                checkpoint: None,
             })
             .collect();
         let thread = Thread {
@@ -1595,6 +1840,7 @@ mod tests {
             model: "haiku".into(),
             provider_session_id: "s".into(),
             add_dirs: vec![],
+            worktree: None,
             status: ThreadStatus::Idle,
             active_turn_id: None,
             pending_requests: 0,
