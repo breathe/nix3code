@@ -13,7 +13,7 @@ publish = false
 [workspace.dependencies]
 # Named credentials (docs/decisions.md, "Authorization domains"). The rev is the commit the
 # flake's lock has for provable: one tool, pinned once in effect.
-provable-trust = { git = "ssh://git@github.com/breathe/provable", rev = "851ab0c3d6e24f79084eac1bfce97c76dee175e2" }
+provable-trust = { git = "ssh://git@github.com/breathe/provable", rev = "d8d0193e32f8c5a7be9391c3f5d13c6035dcfe99" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 6.0.0 is the latest stable (7 is alpha); it needs `datalog-macro`. p256 and sha2 match the
