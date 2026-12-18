@@ -270,7 +270,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   build was signed by any other team. Its profile holds every phone registered with that
   team. Its build number is derived from what it is built of, so the home configuration
   that puts it on the phones can tell which build each has.
-- The server is offered on the Mac as a build (`server`): `provable build` builds the
+- The server is offered on the Mac as a build (`server`): `provable prove --builds` builds the
   `nix-code` package, pushes it with its closure (the pinned `claude`, its wrapper's tools)
   to a binary cache and signs it, and the gate admits a commit only when the cache holds it.
   The cache and the signing key belong to the machine, so the dev shell names them
@@ -281,7 +281,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   provable reaches it only as the authorities the flake names (`readAuthority`,
   `writeAuthority`); each machine holds its own credentials file for them, named by the dev
   shell. The Mac and max-framework each build the server for their own system
-  (`nix develop -c provable build`) and sign it with their own key; the gate, on the Mac,
+  (`nix develop -c provable prove --builds`) and sign it with their own key; the gate, on the Mac,
   asks the cache for both.
 - max-framework follows the channel too: its own configuration installs each admitted
   Linux server from the cache and restarts the service once no turn is running

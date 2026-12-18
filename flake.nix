@@ -392,7 +392,7 @@
       # What a commit must meet before it counts as main: its checks passed on the Mac. Linux
       # joins once a pass made on max-framework can be read here.
       #   nix develop -c provable admit --only-judge main
-      # What `provable build` builds, pushes to the binary cache and signs: the server, whose
+      # What `provable prove --builds` builds, pushes to the binary cache and signs: the server, whose
       # closure holds the pinned agent. The cache and the signing key belong to a machine (the
       # dev shell names them); the keys here are the machines' that may build.
       provable.builds = nixpkgs.lib.genAttrs [ "aarch64-darwin" "x86_64-linux" ] (system: {
