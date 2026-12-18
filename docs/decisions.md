@@ -259,7 +259,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - The flake declares its checks for provable (`../provable`): `fmt`, `clippy`, `compile`, one
   `tests.<binary>` per test binary, and on the Mac `core` (the Rust client core and its Swift
   bindings) and `app` (Xcode builds the Mac app around `core`; a host check, since Xcode is
-  outside Nix). `nix develop -c provable check` runs what changed; `provable gate main`
+  outside Nix). `nix develop -c provable prove` runs what changed; `provable gate main`
   judges a commit from those passes. `nix flake check` stays, and is what Linux runs.
 - The `main` target's channel offers `app` on the Mac: the built `NixCode.app`, published to
   `refs/provable/channel/main` when the gate admits a commit, for a home configuration to

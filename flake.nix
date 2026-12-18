@@ -361,7 +361,7 @@
 
       # provable's checks: `fmt`, `clippy`, `compile`, and one `tests.<binary>` for each test
       # binary, which runs again only when that binary or the recorded sessions change.
-      #   nix develop -c provable check
+      #   nix develop -c provable prove
       provable.checks = forAllSystems (
         pkgs:
         provable.lib.cargo {
