@@ -192,7 +192,7 @@ impl Store {
     pub fn shell(&self) -> Result<Shell> {
         let projects = self
             .conn
-            .prepare("SELECT id, path, name FROM projects ORDER BY created_at, id")?
+            .prepare("SELECT id, path, name FROM projects ORDER BY rowid")?
             .query_map([], |r| {
                 Ok(Project {
                     id: r.get(0)?,
@@ -204,7 +204,7 @@ impl Store {
         let accounts = self
             .conn
             .prepare(
-                "SELECT id, provider, label, config_dir, signed_in, email, domain_id FROM accounts ORDER BY created_at, id",
+                "SELECT id, provider, label, config_dir, signed_in, email, domain_id FROM accounts ORDER BY rowid",
             )?
             .query_map([], |r| {
                 Ok(Account {
@@ -220,7 +220,7 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         let domains = self
             .conn
-            .prepare("SELECT id, name, roots, authorities FROM domains ORDER BY created_at, id")?
+            .prepare("SELECT id, name, roots, authorities FROM domains ORDER BY rowid")?
             .query_map([], |r| {
                 Ok(Domain {
                     id: r.get(0)?,

@@ -52,10 +52,6 @@ shrink to nothing.
   making pure offline previews harder.
 - **Forced scroll-to-bottom on streaming.** `ThreadView` currently scrolls to bottom on updates
   even when the user has scrolled up to read earlier output.
-- **Property-based testing is not yet used.** Core state machines (`nc-protocol` fold vs
-  `nc-store` SQLite parity, `nc-trust` Biscuit attenuation/policy invariants, `nc-client`
-  markdown/diff parsers, and `nc-claude`/`nc-acp` wire normalizers) currently rely on
-  hand-written example tests rather than `proptest` suites.
 
 ## Packaging & delivery
 

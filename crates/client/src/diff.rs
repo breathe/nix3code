@@ -81,7 +81,7 @@ fn note(kind: LineKind, text: &str) -> Line {
 
 fn next(n: &mut u32) -> u32 {
     let at = *n;
-    *n += 1;
+    *n = n.saturating_add(1);
     at
 }
 

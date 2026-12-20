@@ -22,6 +22,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 nc-claude = { path = "../claude" }
 nc-server = { path = "../server" }
+proptest = { workspace = true }
 
 [lints]
 workspace = true
