@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Pin OpenAI Codex CLI to a release (default: the latest). Prints the old and new version.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+old=$(jq -r .version manifest.json 2>/dev/null || echo "none")
+if [ -n "${1:-}" ]; then
+  version="$1"
+else
+  url=$(curl -fsSIL -o /dev/null -w '%{url_effective}' https://github.com/openai/codex/releases/latest)
+  tag=${url##*/}
+  version=${tag#rust-v}
+fi
+
+codex_url() {
+  echo "https://releases.openai.com/codex/releases/$version/codex-package-$1.tar.gz"
+}
+sha256_of() {
+  nix store prefetch-file --json "$1" | jq -r .hash
+}
+
+d_url=$(codex_url aarch64-apple-darwin)
+lx_url=$(codex_url x86_64-unknown-linux-musl)
+la_url=$(codex_url aarch64-unknown-linux-musl)
+
+jq -n \
+  --arg version "$version" \
+  --arg d_url "$d_url" \
+  --arg d_hash "$(sha256_of "$d_url")" \
+  --arg lx_url "$lx_url" \
+  --arg lx_hash "$(sha256_of "$lx_url")" \
+  --arg la_url "$la_url" \
+  --arg la_hash "$(sha256_of "$la_url")" \
+  '{
+    version: $version,
+    "aarch64-darwin": { url: $d_url, hash: $d_hash },
+    "x86_64-linux": { url: $lx_url, hash: $lx_hash },
+    "aarch64-linux": { url: $la_url, hash: $la_hash }
+  }' > manifest.json.new
+mv manifest.json.new manifest.json
+echo "codex $old -> $version"

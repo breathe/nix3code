@@ -5,11 +5,11 @@
 //! permission requests become events that the owner answers with [`Session::respond`].
 
 use std::collections::{HashMap, VecDeque};
-use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use nc_agent::{Decision, Dir, Error, Result, Tap, Transport};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Child;
@@ -23,67 +23,6 @@ use crate::wire::{self, ControlResponse, Incoming};
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 const STDERR_TAIL: usize = 50;
-
-/// The process's pipes, or a fake's.
-pub struct Transport {
-    pub stdin: Box<dyn AsyncWrite + Send + Unpin>,
-    pub stdout: Box<dyn AsyncRead + Send + Unpin>,
-    pub stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
-    pub child: Option<Child>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dir {
-    Send,
-    Recv,
-    Stderr,
-}
-
-/// Sees every line in both directions, before parsing. The recorder uses it.
-pub type Tap = Arc<dyn Fn(Dir, &str) + Send + Sync>;
-
-#[derive(Debug)]
-pub enum Error {
-    Io(std::io::Error),
-    /// The process is gone.
-    Closed,
-    Timeout,
-    /// The CLI answered a control request with an error.
-    Refused(String),
-    /// No open permission request has this id (answered already, or withdrawn).
-    UnknownRequest(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Io(e) => write!(f, "claude I/O: {e}"),
-            Error::Closed => f.write_str("claude process is gone"),
-            Error::Timeout => f.write_str("claude did not answer in time"),
-            Error::Refused(e) => write!(f, "claude refused: {e}"),
-            Error::UnknownRequest(id) => write!(f, "no open permission request {id}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Error::Io(e)
-    }
-}
-
-pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-/// The owner's answer to a permission request.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Decision {
-    /// Run the tool, with its input as requested or replaced.
-    Allow { updated_input: Option<Value> },
-    /// Refuse; `message` reaches the model as the tool result. `interrupt` also ends the turn.
-    Deny { message: String, interrupt: bool },
-}
 
 pub struct Session {
     inner: Arc<Inner>,
@@ -188,6 +127,14 @@ impl Session {
         }
     }
 
+    /// Kill the process immediately by closing stdin and aborting the reader task.
+    pub async fn kill(&self) {
+        drop(self.inner.stdin.lock().await.take());
+        if let Some(reader) = self.reader.lock().unwrap().take() {
+            reader.abort();
+        }
+    }
+
     async fn request(&self, request: Value) -> Result<Value> {
         let id = format!(
             "nc_{}",
@@ -222,6 +169,32 @@ impl Drop for Session {
         if let Some(reader) = self.reader.lock().unwrap().take() {
             reader.abort();
         }
+    }
+}
+
+impl nc_agent::AgentSession for Session {
+    fn send<'a>(&'a self, text: &'a str) -> nc_agent::BoxFuture<'a, Result<()>> {
+        Box::pin(self.send(text))
+    }
+
+    fn interrupt(&self) -> nc_agent::BoxFuture<'_, Result<()>> {
+        Box::pin(self.interrupt())
+    }
+
+    fn respond<'a>(
+        &'a self,
+        request_id: &'a str,
+        decision: Decision,
+    ) -> nc_agent::BoxFuture<'a, Result<()>> {
+        Box::pin(self.respond(request_id, decision))
+    }
+
+    fn close(&self) -> nc_agent::BoxFuture<'_, ()> {
+        Box::pin(self.close())
+    }
+
+    fn kill(&self) -> nc_agent::BoxFuture<'_, ()> {
+        Box::pin(self.kill())
     }
 }
 

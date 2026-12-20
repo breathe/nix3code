@@ -108,9 +108,16 @@ pub mod ops {
         pub name: String,
     }
 
+    fn default_provider() -> String {
+        "claude".into()
+    }
+
     /// → [`Created`]. `config_dir` adopts an existing, signed-in account directory.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct AccountAdd {
+        /// Provider kind (`"claude"`, `"antigravity"`, ...); defaults to `"claude"`.
+        #[serde(default = "default_provider")]
+        pub provider: String,
         pub label: String,
         pub config_dir: Option<String>,
         /// The authorization domain the login starts in.

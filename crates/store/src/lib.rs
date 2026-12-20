@@ -567,6 +567,18 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
                 [thread_id],
             )?;
         }
+        Event::SessionBound {
+            thread_id,
+            provider_session_id,
+        } => {
+            let n = tx.execute(
+                "UPDATE threads SET provider_session_id = ?2 WHERE id = ?1",
+                params![thread_id, provider_session_id],
+            )?;
+            if n == 0 {
+                return invariant(format!("thread {thread_id}: not found for session_bound"));
+            }
+        }
         Event::MessageQueued {
             thread_id,
             message_id,

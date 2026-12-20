@@ -6,17 +6,19 @@ mod assemble;
 pub mod auth;
 pub mod catalog;
 pub mod events;
+mod provider;
 mod session;
 mod spawn;
 pub mod testkit;
 pub mod wire;
 
 pub use events::{Block, BlockKey, DeltaKind, Event, Outcome, PermissionRequest, TurnEnd};
+pub use provider::ClaudeProvider;
 pub use session::{Decision, Dir, Error, Session, Tap, Transport};
 pub use spawn::{SpawnConfig, Start, child_env};
 
 /// The `claude` version this adapter is tested against; `nix/agents/claude/manifest.json` pins it.
-pub const PINNED_VERSION: &str = "2.1.332";
+pub const PINNED_VERSION: &str = "2.1.353";
 
 #[cfg(test)]
 mod tests {

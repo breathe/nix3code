@@ -389,7 +389,8 @@ async fn run(
         }
         "account.add" => {
             let a: ops::AccountAdd = args(&cmd.body)?;
-            let id = e.add_account_in(
+            let id = e.add_account_for(
+                &a.provider,
                 &a.label,
                 a.config_dir.map(Into::into),
                 a.domain_id.as_deref(),

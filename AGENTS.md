@@ -28,6 +28,8 @@ never import from it.
 
 ## Layout
 
+- `docs/design.md` — target design of the system (timeless overview).
+- `docs/status.md` — gaps between the code and `docs/design.md` (retire items as they close).
 - `docs/decisions.md` — settled choices; read before designing anything.
 - `spikes/` — phase 0 experiments. Each is a standalone project with a README stating the
   question and the answer. They are thrown away, not grown into the real crates.

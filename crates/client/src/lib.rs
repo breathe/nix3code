@@ -264,9 +264,20 @@ impl Client {
 
     /// `config_dir` adopts an existing, signed-in Claude account directory on the server.
     pub async fn add_account(&self, label: &str, config_dir: Option<&str>) -> Result<String> {
+        self.add_account_for("claude", label, config_dir).await
+    }
+
+    /// Add a login for `provider` (`"claude"`, `"antigravity"`, …). `config_dir` adopts an
+    /// existing, signed-in account directory on the server.
+    pub async fn add_account_for(
+        &self,
+        provider: &str,
+        label: &str,
+        config_dir: Option<&str>,
+    ) -> Result<String> {
         self.created(
             "account.add",
-            json!({ "label": label, "config_dir": config_dir }),
+            json!({ "provider": provider, "label": label, "config_dir": config_dir }),
         )
         .await
     }

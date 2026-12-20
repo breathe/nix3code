@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Pin Antigravity CLI (`agy`) to the latest release. Prints the old and new version.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+base=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests
+old=$(jq -r .version manifest.json)
+darwin=$(curl -fsSL "$base/darwin_arm64.json")
+linux_x64=$(curl -fsSL "$base/linux_amd64.json")
+linux_arm64=$(curl -fsSL "$base/linux_arm64.json")
+
+sri() {
+  nix hash convert --hash-algo sha512 --to sri "$1"
+}
+
+version=$(jq -r .version <<<"$darwin")
+jq -n \
+  --arg version "$version" \
+  --arg d_url "$(jq -r .url <<<"$darwin")" \
+  --arg d_hash "$(sri "$(jq -r .sha512 <<<"$darwin")")" \
+  --arg lx_url "$(jq -r .url <<<"$linux_x64")" \
+  --arg lx_hash "$(sri "$(jq -r .sha512 <<<"$linux_x64")")" \
+  --arg la_url "$(jq -r .url <<<"$linux_arm64")" \
+  --arg la_hash "$(sri "$(jq -r .sha512 <<<"$linux_arm64")")" \
+  '{
+    version: $version,
+    "aarch64-darwin": { url: $d_url, hash: $d_hash },
+    "x86_64-linux": { url: $lx_url, hash: $lx_hash },
+    "aarch64-linux": { url: $la_url, hash: $la_hash }
+  }' > manifest.json.new
+mv manifest.json.new manifest.json
+echo "agy $old -> $version"

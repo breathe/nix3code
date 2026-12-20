@@ -340,3 +340,31 @@ for required behaviour (`apps/server/src/orchestration-v2/`, mainly `ClaudeAdapt
   API overload codes), rate-limit notices that keep the turn open, steering and queued messages,
   subagent threads, AskUserQuestion and MCP elicitation, "always allow" suggestions, plan mode,
   retrying a continuation the provider never took, restart notes for unawaited background work.
+
+## Multi-provider seam, ACP / Antigravity, and pinned CLIs
+
+- **Shared agent contract (`crates/agent`, `nc-agent`).** `Provider` and `AgentSession` define
+  the normalized events, permission decisions, model catalog, and interactive browser-code
+  sign-in contract shared by every backend. `nc-server`'s `Engine` orchestrates solely through
+  `Arc<dyn Provider>` and `Arc<dyn AgentSession>`, with no provider-specific branching in the
+  turn pump, store, or wire protocol.
+- **Canonical session binding (`Event::SessionBound`).** Claude accepts a caller-chosen UUID
+  via `--session-id`, whereas ACP agents assign their own canonical session id in `session/new`.
+  When `Init` reports a session id that differs from the thread's placeholder, the engine appends
+  `Event::SessionBound` so restarts and subsequent turns resume the provider's real session id.
+- **ACP adapter (`crates/acp`, `nc-acp`) and Antigravity (`agy acp`).** `AcpSession` implements
+  ACP v1 JSON-RPC 2.0 over stdio (`initialize`, `authenticate`, `session/new`, `session/resume`,
+  `session/set_config_option`, `session/prompt`, `session/cancel`, `session/update`,
+  `session/request_permission`). `AntigravityProvider` drives the pinned `agy` CLI (`1.6.1`)
+  and isolates each login's credentials by setting `GEMINI_HOME=<account_dir>`,
+  `AGY_ACP_FORCE_FILE_STORAGE=1`, `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TMPDIR=<account_dir>/tmp`,
+  and `SSH_CONNECTION` (required by `agy` 1.5+ so it writes to `GEMINI_HOME` rather than sharing
+  one OS keychain entry across logins). Sign-in uses `agy acp --login`, matching Claude's
+  browser-URL + code flow.
+- **Single source of truth for pinned agent CLIs (`clis` channel offer).** `nix/agents/` pins
+  `claude` (`2.1.353`), `antigravity` (`1.6.1`), and `codex` (`0.179.0`). `nix3code` compiles
+  the pinned `claude` and `agy` store paths into the server binary, and also builds and offers
+  a combined `clis` package (`pkgs.symlinkJoin` of all pinned CLIs) on `refs/provable/channel/main`
+  for `aarch64-darwin` and `x86_64-linux`. Machines deploy `clis` directly via `provable.deploy`,
+  so interactive shells run the exact protocol-tested binaries and never transition when only
+  the app or server changes.

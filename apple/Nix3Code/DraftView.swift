@@ -22,7 +22,8 @@ struct DraftView: View {
     var body: some View {
         VStack(spacing: 18) {
             Spacer()
-            Text("What should Claude work on?").font(.title2).fontWeight(.medium)
+            Text(provider.map { "What should \($0.name) work on?" } ?? "What should we work on?")
+                .font(.title2).fontWeight(.medium)
             VStack(alignment: .leading, spacing: 10) {
                 wherePart
                 ComposerBox(text: $text, prompt: "Describe the task…", running: false, canSend: ready, send: send, stop: {}) {
@@ -41,11 +42,19 @@ struct DraftView: View {
         .inlineTitle()
         .sheet(isPresented: $addingLogin) { AddLoginSheet(host: hostId, hostName: hostName) { account = $0 } }
         .sheet(isPresented: $signingIn) {
-            if let chosenAccount { SignInView(host: hostId, account: chosenAccount.id, name: chosenAccount.name) }
+            if let chosenAccount {
+                SignInView(
+                    host: hostId,
+                    account: chosenAccount.id,
+                    name: chosenAccount.name,
+                    providerName: provider?.name ?? "Claude"
+                )
+            }
         }
         .onAppear(perform: defaults)
         .onChange(of: model.shell) { defaults() }
         .onChange(of: model.hosts) { defaults() }
+        .onChange(of: account) { defaults() }
         .onChange(of: hostId) { old, _ in
             // Folders and logins belong to a host.
             if !old.isEmpty { directory = ""; addDirs = []; account = "" }

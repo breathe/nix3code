@@ -19,9 +19,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use nc_acp::AntigravityProvider;
+use nc_agent::Provider;
+use nc_claude::ClaudeProvider;
 use nc_server::listener::{self, Server};
 use nc_server::tailnet::{Identify, LocalApi};
-use nc_server::{Config, Engine, ProcessLauncher};
+use nc_server::{Config, Engine};
 use nc_store::Store;
 use nc_trust::{Authority, Verifier, unix_now};
 
@@ -73,8 +76,9 @@ fn home() -> PathBuf {
     }
 }
 
-/// The store paths of the pinned `claude` and `git`, compiled in by the Nix package.
+/// The store paths of the pinned `claude`, `agy` and `git`, compiled in by the Nix package.
 const PINNED_CLAUDE: Option<&str> = option_env!("NIX3CODE_PINNED_CLAUDE");
+const PINNED_AGY: Option<&str> = option_env!("NIX3CODE_PINNED_AGY");
 const PINNED_GIT: Option<&str> = option_env!("NIX3CODE_PINNED_GIT");
 
 /// A tool the server runs: the path in `variable`, or the one this build pins; always an
@@ -99,6 +103,10 @@ fn claude() -> Result<PathBuf, Error> {
     tool("claude", "NIX3CODE_CLAUDE", PINNED_CLAUDE)
 }
 
+fn agy() -> Result<PathBuf, Error> {
+    tool("agy", "NIX3CODE_AGY", PINNED_AGY)
+}
+
 fn git() -> Result<PathBuf, Error> {
     tool("git", "NIX3CODE_GIT", PINNED_GIT)
 }
@@ -108,6 +116,7 @@ fn service_install() -> Result<(), Error> {
     let mut tools = vec![];
     for (variable, path, pinned) in [
         ("NIX3CODE_CLAUDE", claude()?, PINNED_CLAUDE),
+        ("NIX3CODE_AGY", agy()?, PINNED_AGY),
         ("NIX3CODE_GIT", git()?, PINNED_GIT),
     ] {
         if pinned.map(Path::new) != Some(path.as_path()) {
@@ -135,6 +144,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     let home = home();
     std::fs::create_dir_all(&home)?;
     let claude = claude()?;
+    let agy = agy()?;
     let git = git()?;
 
     let tailnet = Arc::new(LocalApi::default());
@@ -150,6 +160,10 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
         .ok_or("this node has no tailnet IPv4 address")?;
     let owner = owner(&home, &me, owner_arg)?;
 
+    let providers: Vec<Arc<dyn Provider>> = vec![
+        Arc::new(ClaudeProvider::new(claude.clone(), home.join("shims"))),
+        Arc::new(AntigravityProvider::new(agy)),
+    ];
     let cfg = Config {
         home: home.clone(),
         claude,
@@ -158,7 +172,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
         permission_mode: "default".into(),
         interrupt_grace: Duration::from_secs(10),
     };
-    let engine = Engine::open(cfg, Arc::new(ProcessLauncher))?;
+    let engine = Engine::open_with_providers(cfg, providers)?;
     engine.recover().await?;
     engine.check_accounts();
 

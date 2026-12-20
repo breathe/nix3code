@@ -49,6 +49,10 @@ fn batches() -> Vec<Vec<Event>> {
                 base: "c0".into(),
             }),
         }],
+        vec![Event::SessionBound {
+            thread_id: thread(T),
+            provider_session_id: "s-bound".into(),
+        }],
         vec![
             Event::TurnStarted {
                 thread_id: thread(T),
@@ -260,7 +264,7 @@ fn a_snapshot_at_any_point_plus_the_rest_of_the_log_is_the_final_state() {
 fn pending_requests_are_counted_while_they_wait() {
     let mut s = Store::open_in_memory().unwrap();
     let b = batches();
-    for (i, batch) in b[..6].iter().enumerate() {
+    for (i, batch) in b[..7].iter().enumerate() {
         s.append(i as i64, batch).unwrap();
     }
     let t = s.thread(T).unwrap().unwrap().thread;
@@ -268,7 +272,7 @@ fn pending_requests_are_counted_while_they_wait() {
         (t.pending_requests, t.status),
         (2, nc_protocol::ThreadStatus::Waiting)
     );
-    s.append(7, &b[6]).unwrap();
+    s.append(8, &b[7]).unwrap();
     let t = s.thread(T).unwrap().unwrap().thread;
     assert_eq!(
         (t.pending_requests, t.status),

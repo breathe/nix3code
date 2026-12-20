@@ -7,15 +7,37 @@ struct AddLoginSheet: View {
     let host: String
     let hostName: String
     let added: (String) -> Void
+    @State private var providerKind = ""
     @State private var label = ""
     @State private var existing = ""
     @State private var adopting = false
     /// The login just added, while it still has to sign in.
     @State private var signingIn: String?
 
+    private var providers: [ProviderView] {
+        model.host(host)?.catalog?.providers ?? []
+    }
+
+    private var selectedProvider: ProviderView? {
+        providers.first { $0.kind == providerKind } ?? providers.first
+    }
+
+    private var activeProviderKind: String {
+        selectedProvider?.kind ?? (providerKind.isEmpty ? "claude" : providerKind)
+    }
+
+    private var providerName: String {
+        selectedProvider?.name ?? "Claude"
+    }
+
     var body: some View {
         if let signingIn {
-            SignInView(host: host, account: signingIn, name: "Claude (\(label.trimmingCharacters(in: .whitespaces)))")
+            SignInView(
+                host: host,
+                account: signingIn,
+                name: "\(providerName) (\(label.trimmingCharacters(in: .whitespaces)))",
+                providerName: providerName
+            )
         } else {
             form
         }
@@ -23,11 +45,23 @@ struct AddLoginSheet: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Add a Claude login").font(.headline)
-            Text("A login is a Claude account under a name you choose, such as “work” or “home”. Threads show it as Claude (\(label.isEmpty ? "name" : label)).")
+            Text(providers.count > 1 ? "Add a login" : "Add a \(providerName) login").font(.headline)
+            Text("A login is a \(providerName) account under a name you choose, such as “work” or “home”. Threads show it as \(providerName) (\(label.isEmpty ? "name" : label)).")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             // Not a Form: on the phone that hides the field names and fills the sheet with grey.
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                if providers.count > 1 {
+                    GridRow {
+                        Text("Provider").gridColumnAlignment(.trailing)
+                        Picker("Provider", selection: $providerKind) {
+                            ForEach(providers, id: \.kind) { p in
+                                Text(p.name).tag(p.kind)
+                            }
+                        }
+                        .labelsHidden()
+                        .accessibilityIdentifier("login.provider")
+                    }
+                }
                 GridRow {
                     Text("Name").gridColumnAlignment(.trailing)
                     TextField("Name", text: $label, prompt: Text("work"))
@@ -36,7 +70,7 @@ struct AddLoginSheet: View {
                 if adopting {
                     GridRow {
                         Text("Folder")
-                        TextField("Folder", text: $existing, prompt: Text("a Claude config folder on \(hostName)"))
+                        TextField("Folder", text: $existing, prompt: Text("a \(providerName) config folder on \(hostName)"))
                             .accessibilityIdentifier("login.folder")
                     }
                 }
@@ -59,12 +93,17 @@ struct AddLoginSheet: View {
         .padding(20)
         .panelSize(width: 460, height: nil)
         .presentationDetents([.medium])
+        .onAppear {
+            if providerKind.isEmpty, let first = providers.first {
+                providerKind = first.kind
+            }
+        }
     }
 
     private func add() {
         Task {
             let dir = existing.trimmingCharacters(in: .whitespaces)
-            guard let id = await model.addAccount(host: host, label: label, configDir: dir.isEmpty ? nil : dir) else { return }
+            guard let id = await model.addAccount(host: host, provider: activeProviderKind, label: label, configDir: dir.isEmpty ? nil : dir) else { return }
             added(id)
             // The server checks a login as it adds it, and the answer follows the reply by a
             // moment. An adopted folder may need nothing more.
@@ -82,14 +121,15 @@ struct AddLoginSheet: View {
     }
 }
 
-/// Sign a login in to Claude. The host runs Claude's own sign-in; its page opens here, on
-/// whatever device this is, and ends with a code to paste back.
+/// Sign a login in to its provider. The host runs the provider's own sign-in; its page opens
+/// here, on whatever device this is, and ends with a code to paste back.
 struct SignInView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let host: String
     let account: String
     let name: String
+    var providerName = "Claude"
     @State private var url: URL?
     @State private var code = ""
     @State private var working = false
@@ -98,7 +138,7 @@ struct SignInView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Sign in to \(name)").font(.headline)
-            Text("1. Open Claude's sign-in page and approve.\n2. It shows a code. Paste it here.")
+            Text("1. Open \(providerName)'s sign-in page and approve.\n2. It shows a code. Paste it here.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let url {
                 HStack(spacing: 12) {
@@ -163,7 +203,7 @@ struct SignInView: View {
             // The host's sign-in ends when it gets a code, right or wrong.
             case .success(false):
                 url = nil
-                problem = "Claude didn't accept that code."
+                problem = "\(providerName) didn't accept that code."
             case .failure(let error):
                 url = nil
                 problem = error.message

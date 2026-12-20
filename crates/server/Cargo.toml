@@ -23,6 +23,8 @@ nc-trust = { path = "../trust" }
 provable-trust = { workspace = true }
 serde = { workspace = true }
 tracing-subscriber = { workspace = true }
+nc-acp = { path = "../acp" }
+nc-agent = { path = "../agent" }
 nc-claude = { path = "../claude" }
 nc-protocol = { path = "../protocol" }
 nc-store = { path = "../store" }

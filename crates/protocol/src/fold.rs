@@ -121,6 +121,12 @@ fn thread_summary(t: &mut Thread, s: &Stored) {
     t.last_seq = s.seq;
     t.updated_at = s.at;
     match &s.event {
+        Event::SessionBound {
+            provider_session_id,
+            ..
+        } => {
+            t.provider_session_id = provider_session_id.clone();
+        }
         Event::TurnStarted { turn_id, .. } => {
             t.status = ThreadStatus::Running;
             t.active_turn_id = Some(turn_id.clone());
@@ -310,7 +316,8 @@ impl ThreadDetail {
             | Event::AccountChecked { .. }
             | Event::AccountAssigned { .. }
             | Event::DomainSet { .. }
-            | Event::ThreadCreated { .. } => {}
+            | Event::ThreadCreated { .. }
+            | Event::SessionBound { .. } => {}
         }
     }
 }

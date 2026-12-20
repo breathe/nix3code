@@ -56,6 +56,12 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<crate::Worktree>,
     },
+    /// The provider assigned or replaced the session id for this thread (for example ACP's
+    /// server-chosen `sessionId`).
+    SessionBound {
+        thread_id: String,
+        provider_session_id: String,
+    },
     /// A message sent while a turn was running. It waits, and becomes the next turn's message
     /// once the thread is idle.
     MessageQueued {
@@ -150,6 +156,7 @@ impl Event {
             | AccountAssigned { .. }
             | DomainSet { .. } => None,
             ThreadCreated { thread_id, .. }
+            | SessionBound { thread_id, .. }
             | MessageQueued { thread_id, .. }
             | MessageUnqueued { thread_id, .. }
             | TurnStarted { thread_id, .. }
@@ -174,6 +181,7 @@ impl Event {
             AccountAssigned { .. } => "account_assigned",
             DomainSet { .. } => "domain_set",
             ThreadCreated { .. } => "thread_created",
+            SessionBound { .. } => "session_bound",
             MessageQueued { .. } => "message_queued",
             MessageUnqueued { .. } => "message_unqueued",
             TurnStarted { .. } => "turn_started",

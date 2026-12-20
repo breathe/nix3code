@@ -187,10 +187,10 @@ final class AppModel {
         return listing
     }
 
-    func addAccount(host: String, label: String, configDir: String?) async -> String? {
+    func addAccount(host: String, provider: String, label: String, configDir: String?) async -> String? {
         guard let core else { return nil }
         var id: String?
-        await run { id = try await core.addAccount(hostId: host, label: label, configDir: configDir) }
+        await run { id = try await core.addAccount(hostId: host, provider: provider, label: label, configDir: configDir) }
         // The new login, and whether it is signed in, arrive with the shell.
         shell = core.shell()
         return id

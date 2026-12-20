@@ -12,7 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nc_claude::{Block, BlockKey, Decision, DeltaKind, Session, SpawnConfig, Start, Transport};
+use nc_agent::{
+    AgentSession, AuthStatus, Block, BlockKey, BoxFuture, Decision, DeltaKind, LoginHandle,
+    ModelInfo, Provider, StartRequest, StartedSession, Transport,
+};
+use nc_claude::{Session, SpawnConfig, Start};
 use nc_protocol::{
     Checkpoint, Delta, Event, ItemKind, Outcome, Resolution, Shell, Stored, Thread, ThreadDetail,
     ToolCall, Worktree, wire::ops,
@@ -83,16 +87,136 @@ fn write_shims(home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A `claude auth login` waiting for the code its page shows.
-struct Login {
-    child: tokio::process::Child,
-    stdin: tokio::process::ChildStdin,
-    /// Held so the process can keep writing.
-    _stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
-}
-
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Adapts a [`Launcher`] (used by tests and single-provider callers of [`Engine::open`]) into
+/// a Claude [`Provider`].
+struct LauncherClaudeProvider {
+    cfg: Config,
+    launcher: Arc<dyn Launcher>,
+}
+
+impl Provider for LauncherClaudeProvider {
+    fn kind(&self) -> &'static str {
+        "claude"
+    }
+
+    fn name(&self) -> &'static str {
+        "Claude"
+    }
+
+    fn default_model(&self) -> &'static str {
+        nc_claude::catalog::DEFAULT_MODEL
+    }
+
+    fn models(&self) -> Vec<ModelInfo> {
+        nc_claude::catalog::models()
+            .into_iter()
+            .map(|m| ModelInfo {
+                id: m.id,
+                name: m.name,
+                description: m.description,
+            })
+            .collect()
+    }
+
+    fn start(&self, req: StartRequest) -> BoxFuture<'_, nc_agent::Result<StartedSession>> {
+        let spawn = SpawnConfig {
+            claude: self.cfg.claude.clone(),
+            cwd: req.cwd,
+            add_dirs: req.add_dirs,
+            config_dir: req.config_dir,
+            model: req.model,
+            permission_mode: req.permission_mode,
+            start: if req.resume {
+                Start::Resume {
+                    session_id: req.session_id,
+                }
+            } else {
+                Start::New {
+                    session_id: req.session_id,
+                }
+            },
+            env: req.env,
+        };
+        let launcher = self.launcher.clone();
+        Box::pin(async move {
+            let t = launcher.launch(&spawn)?;
+            let (session, events, _init) = Session::start(t, None).await?;
+            Ok((Arc::new(session) as Arc<dyn AgentSession>, events))
+        })
+    }
+
+    fn check_auth<'a>(
+        &'a self,
+        config_dir: &'a Path,
+        _env: &'a [(String, String)],
+    ) -> BoxFuture<'a, nc_agent::Result<Option<AuthStatus>>> {
+        Box::pin(async move {
+            let Some(mut cmd) = self
+                .launcher
+                .auth(&self.cfg, config_dir, &["status", "--json"])
+            else {
+                return Ok(None);
+            };
+            cmd.stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let out = tokio::time::timeout(AUTH_TIMEOUT, cmd.output())
+                .await
+                .map_err(|_| nc_agent::Error::Timeout)??;
+            let status = nc_claude::auth::parse_status(&String::from_utf8_lossy(&out.stdout));
+            Ok(Some(AuthStatus {
+                signed_in: status.signed_in,
+                email: status.email,
+            }))
+        })
+    }
+
+    fn start_login<'a>(
+        &'a self,
+        config_dir: &'a Path,
+        _env: &'a [(String, String)],
+    ) -> BoxFuture<'a, nc_agent::Result<LoginHandle>> {
+        use tokio::io::AsyncBufReadExt as _;
+        Box::pin(async move {
+            let Some(mut cmd) = self.launcher.auth(&self.cfg, config_dir, &["login"]) else {
+                return Err(nc_agent::Error::Refused(
+                    "this server can't sign in to Claude".into(),
+                ));
+            };
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn()?;
+            let stdin = child.stdin.take().expect("piped stdin");
+            let mut lines =
+                tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+            let url = tokio::time::timeout(AUTH_TIMEOUT, async {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(url) = nc_claude::auth::find_url(&line) {
+                        return Some(url.to_owned());
+                    }
+                }
+                None
+            })
+            .await
+            .map_err(|_| nc_agent::Error::Timeout)?
+            .ok_or_else(|| {
+                nc_agent::Error::Refused("claude auth login gave no sign-in page".into())
+            })?;
+            Ok(LoginHandle {
+                url,
+                child,
+                stdin,
+                _stdout: lines,
+            })
+        })
+    }
+}
+
+#[derive(Clone)]
 pub struct Config {
     /// nix3code's home: the database and the account directories live here.
     pub home: PathBuf,
@@ -168,16 +292,16 @@ pub struct Engine {
 
 struct Inner {
     cfg: Config,
-    launcher: Arc<dyn Launcher>,
+    providers: Vec<Arc<dyn Provider>>,
     store: Mutex<Store>,
     /// Events and deltas on one channel, so every subscriber sees them in the order they happened.
     pushes: broadcast::Sender<Push>,
     /// Live provider sessions, by thread.
-    runs: Mutex<HashMap<String, Arc<Session>>>,
+    runs: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
     /// Set by a graceful shutdown: provider exits are expected, not failures.
     shutting_down: AtomicBool,
     /// Sign-ins in progress, by account.
-    logins: tokio::sync::Mutex<HashMap<String, Login>>,
+    logins: tokio::sync::Mutex<HashMap<String, LoginHandle>>,
     /// Threads that may have gone idle with messages queued; the queue runner reads this.
     idle: mpsc::UnboundedSender<String>,
     git: crate::git::Git,
@@ -200,9 +324,20 @@ fn new_id() -> String {
 }
 
 impl Engine {
-    /// Open the store under `cfg.home`. Call [`Engine::recover`] next. Needs a tokio runtime:
-    /// it starts the task that runs queued messages.
+    /// Open the store under `cfg.home` with a single Claude provider backed by `launcher`.
+    /// Call [`Engine::recover`] next. Needs a tokio runtime: it starts the task that runs
+    /// queued messages.
     pub fn open(cfg: Config, launcher: Arc<dyn Launcher>) -> Result<Engine> {
+        let claude: Arc<dyn Provider> = Arc::new(LauncherClaudeProvider {
+            cfg: cfg.clone(),
+            launcher,
+        });
+        Self::open_with_providers(cfg, vec![claude])
+    }
+
+    /// Open the store under `cfg.home` with the given set of coding-agent providers.
+    /// Call [`Engine::recover`] next. Needs a tokio runtime.
+    pub fn open_with_providers(cfg: Config, providers: Vec<Arc<dyn Provider>>) -> Result<Engine> {
         std::fs::create_dir_all(&cfg.home)?;
         let store = Store::open(&cfg.home.join("state.sqlite"))?;
         write_shims(&cfg.home)?;
@@ -212,7 +347,7 @@ impl Engine {
         let engine = Engine {
             inner: Arc::new(Inner {
                 cfg,
-                launcher,
+                providers,
                 store: Mutex::new(store),
                 pushes: broadcast::channel(8192).0,
                 runs: Mutex::default(),
@@ -365,19 +500,25 @@ impl Engine {
     pub fn catalog(&self) -> ops::CatalogReply {
         ops::CatalogReply {
             host: hostname(),
-            providers: vec![ops::Provider {
-                kind: "claude".into(),
-                name: "Claude".into(),
-                default_model: nc_claude::catalog::DEFAULT_MODEL.into(),
-                models: nc_claude::catalog::models()
-                    .into_iter()
-                    .map(|m| ops::Model {
-                        id: m.id,
-                        name: m.name,
-                        description: m.description,
-                    })
-                    .collect(),
-            }],
+            providers: self
+                .inner
+                .providers
+                .iter()
+                .map(|p| ops::Provider {
+                    kind: p.kind().to_owned(),
+                    name: p.name().to_owned(),
+                    default_model: p.default_model().to_owned(),
+                    models: p
+                        .models()
+                        .into_iter()
+                        .map(|m| ops::Model {
+                            id: m.id,
+                            name: m.name,
+                            description: m.description,
+                        })
+                        .collect(),
+                })
+                .collect(),
         }
     }
 
@@ -465,7 +606,7 @@ impl Engine {
     /// Add a Claude account. Its directory defaults to `<home>/accounts/<id>`; an existing one
     /// (already signed in) can be adopted instead.
     pub fn add_account(&self, label: &str, config_dir: Option<PathBuf>) -> Result<String> {
-        self.add_account_in(label, config_dir, None)
+        self.add_account_for("claude", label, config_dir, None)
     }
 
     /// The same, with the authorization domain the login starts in.
@@ -475,6 +616,19 @@ impl Engine {
         config_dir: Option<PathBuf>,
         domain_id: Option<&str>,
     ) -> Result<String> {
+        self.add_account_for("claude", label, config_dir, domain_id)
+    }
+
+    /// Add a provider login. `provider` is the provider kind from [`Engine::catalog`]
+    /// (`"claude"`, `"antigravity"`, ...).
+    pub fn add_account_for(
+        &self,
+        provider: &str,
+        label: &str,
+        config_dir: Option<PathBuf>,
+        domain_id: Option<&str>,
+    ) -> Result<String> {
+        let prov = self.inner.provider(provider)?;
         if let Some(d) = domain_id {
             self.domain(d)?;
         }
@@ -487,10 +641,11 @@ impl Engine {
             .shell()?
             .accounts
             .iter()
-            .any(|a| a.provider == "claude" && a.label == label)
+            .any(|a| a.provider == prov.kind() && a.label == label)
         {
             return Err(Error::Invalid(format!(
-                "a Claude login named {label} already exists"
+                "a {} login named {label} already exists",
+                prov.name()
             )));
         }
         let id = new_id();
@@ -504,7 +659,7 @@ impl Engine {
         std::fs::create_dir_all(&dir)?;
         let mut events = vec![Event::AccountAdded {
             account_id: id.clone(),
-            provider: "claude".into(),
+            provider: prov.kind().to_owned(),
             label: label.to_owned(),
             config_dir: dir.to_string_lossy().into_owned(),
         }];
@@ -672,21 +827,15 @@ impl Engine {
             signed_in: account.signed_in.unwrap_or(false),
             email: account.email.clone(),
         };
+        let prov = self.inner.provider(&account.provider)?;
         let dir = Path::new(&account.config_dir);
-        let Some(mut cmd) = self
-            .inner
-            .launcher
-            .auth(&self.inner.cfg, dir, &["status", "--json"])
+        let Some(status) = prov
+            .check_auth(dir, &self.inner.cfg.env)
+            .await
+            .map_err(|e| Error::Provider(e.to_string()))?
         else {
             return Ok(known);
         };
-        cmd.stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let out = tokio::time::timeout(AUTH_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| Error::Provider("claude auth status did not answer".into()))??;
-        let status = nc_claude::auth::parse_status(&String::from_utf8_lossy(&out.stdout));
         let state = ops::LoginState {
             signed_in: status.signed_in,
             email: status.email,
@@ -717,42 +866,16 @@ impl Engine {
     /// Start the provider's sign-in for a login and return the page to open. The process
     /// waits for the code that page ends with; see [`Engine::login_finish`].
     pub async fn login_start(&self, id: &str) -> Result<String> {
-        use tokio::io::AsyncBufReadExt as _;
         let account = self.account(id)?;
+        let prov = self.inner.provider(&account.provider)?;
         let dir = Path::new(&account.config_dir);
-        let Some(mut cmd) = self.inner.launcher.auth(&self.inner.cfg, dir, &["login"]) else {
-            return Err(Error::Invalid("this server can't sign in to Claude".into()));
-        };
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let mut lines =
-            tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-        let find = async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(url) = nc_claude::auth::find_url(&line) {
-                    return Some(url.to_owned());
-                }
-            }
-            None
-        };
-        let url = tokio::time::timeout(AUTH_TIMEOUT, find)
+        let handle = prov
+            .start_login(dir, &self.inner.cfg.env)
             .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| Error::Provider("claude auth login gave no sign-in page".into()))?;
+            .map_err(|e| Error::Provider(e.to_string()))?;
+        let url = handle.url.clone();
         // Replacing an earlier attempt drops it, which kills its process.
-        self.inner.logins.lock().await.insert(
-            id.to_owned(),
-            Login {
-                child,
-                stdin,
-                _stdout: lines,
-            },
-        );
+        self.inner.logins.lock().await.insert(id.to_owned(), handle);
         Ok(url)
     }
 
@@ -1051,7 +1174,7 @@ impl Engine {
                     },
                     Ok(()),
                 ),
-                Err(nc_claude::Error::UnknownRequest(_)) => (
+                Err(nc_agent::Error::UnknownRequest(_)) => (
                     Resolution::Expired,
                     Err(Error::NotRunning(format!("request {request_id}"))),
                 ),
@@ -1155,7 +1278,7 @@ impl Engine {
     }
 
     /// The thread's live session, starting (or resuming) one if needed.
-    async fn ensure_session(&self, detail: &ThreadDetail) -> Result<Arc<Session>> {
+    async fn ensure_session(&self, detail: &ThreadDetail) -> Result<Arc<dyn AgentSession>> {
         let thread = &detail.thread;
         let shell = self.shell()?;
         let project = shell
@@ -1168,6 +1291,7 @@ impl Engine {
             .iter()
             .find(|a| a.id == thread.account_id)
             .ok_or_else(|| Error::NotFound(format!("account {}", thread.account_id)))?;
+        let prov = self.inner.provider(&account.provider)?;
         // Checked at every turn: a login or a directory may have changed domain since the
         // thread was made, and a session already running does not excuse it.
         let domain = Self::same_domain(
@@ -1189,37 +1313,27 @@ impl Engine {
             // Names and chains only; a credential's content is never read here.
             tracing::info!(thread = %thread.id, domain = %domain.name, ?given, ?missing, "the agent's authorities");
         }
-        let sid = thread.provider_session_id.clone();
-        let mut cfg = SpawnConfig {
-            claude: self.inner.cfg.claude.clone(),
+        let mut req = StartRequest {
             cwd: workdir(&shell, thread)?,
             add_dirs: thread.add_dirs.iter().map(PathBuf::from).collect(),
             config_dir: PathBuf::from(&account.config_dir),
+            session_id: thread.provider_session_id.clone(),
+            // `detail` was read before this turn started, so any turn in it reached the provider.
+            resume: !detail.turns.is_empty(),
             model: thread.model.clone(),
             permission_mode: self.inner.cfg.permission_mode.clone(),
-            // `detail` was read before this turn started, so any turn in it reached the provider.
-            start: if detail.turns.is_empty() {
-                Start::New {
-                    session_id: sid.clone(),
-                }
-            } else {
-                Start::Resume {
-                    session_id: sid.clone(),
-                }
-            },
             env,
         };
-        let started = match self.start_session(&cfg).await {
-            Err(e) if matches!(cfg.start, Start::Resume { .. }) => {
+        let started = match prov.start(req.clone()).await {
+            Err(e) if req.resume => {
                 // The provider never saved the session (it died before the first reply).
                 tracing::warn!(thread = %thread.id, error = %e, "resume failed; starting the session afresh");
-                cfg.start = Start::New { session_id: sid };
-                self.start_session(&cfg).await
+                req.resume = false;
+                prov.start(req).await
             }
             r => r,
         };
-        let (session, events) = started?;
-        let session = Arc::new(session);
+        let (session, events) = started.map_err(|e| Error::Provider(e.to_string()))?;
         self.inner
             .runs
             .lock()
@@ -1234,17 +1348,6 @@ impl Engine {
         ));
         Ok(session)
     }
-
-    async fn start_session(
-        &self,
-        cfg: &SpawnConfig,
-    ) -> Result<(Session, mpsc::UnboundedReceiver<nc_claude::Event>)> {
-        let t = self.inner.launcher.launch(cfg)?;
-        let (session, events, _init) = Session::start(t, None)
-            .await
-            .map_err(|e| Error::Provider(e.to_string()))?;
-        Ok((session, events))
-    }
 }
 
 /// After `grace`, if the interrupted turn is still running on the same session, kill the
@@ -1253,7 +1356,7 @@ async fn interrupt_watchdog(
     inner: Weak<Inner>,
     thread_id: String,
     turn_id: String,
-    session: Weak<Session>,
+    session: Weak<dyn AgentSession>,
     grace: Duration,
 ) {
     tokio::time::sleep(grace).await;
@@ -1269,7 +1372,9 @@ async fn interrupt_watchdog(
             _ => None,
         }
     };
-    drop(dead); // the last strong handle: the process is killed
+    if let Some(s) = dead {
+        s.kill().await;
+    }
     record(
         &inner,
         vec![Event::TurnEnded {
@@ -1385,6 +1490,14 @@ pub(crate) fn continuation_allowed(detail: &ThreadDetail, now: i64) -> bool {
 }
 
 impl Inner {
+    fn provider(&self, kind: &str) -> Result<Arc<dyn Provider>> {
+        self.providers
+            .iter()
+            .find(|p| p.kind() == kind)
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("unknown provider {kind}")))
+    }
+
     /// Append and publish, in log order.
     fn append(&self, events: Vec<Event>) -> Result<u64> {
         let at = now_ms();
@@ -1446,8 +1559,8 @@ struct TurnState {
 async fn pump(
     inner: Weak<Inner>,
     thread_id: String,
-    session: Arc<Session>,
-    mut events: mpsc::UnboundedReceiver<nc_claude::Event>,
+    session: Arc<dyn AgentSession>,
+    mut events: mpsc::UnboundedReceiver<nc_agent::Event>,
     // The agent's authorities, kept for as long as it runs: a sealed one is a file that goes
     // when this does.
     _held: Vec<provable_trust::Acquired>,
@@ -1461,7 +1574,7 @@ async fn pump(
             ev = events.recv() => {
                 let Some(ev) = ev else { break };
                 let Some(inner) = inner.upgrade() else { break };
-                let exited = matches!(ev, nc_claude::Event::Exited { .. });
+                let exited = matches!(ev, nc_agent::Event::Exited { .. });
                 handle(&inner, &thread_id, &mut st, ev);
                 if exited {
                     let mut runs = inner.runs.lock().unwrap();
@@ -1514,8 +1627,8 @@ fn flush(inner: &Inner, thread_id: &str, st: &mut TurnState) {
     record(inner, events);
 }
 
-fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Event) {
-    use nc_claude::Event as A;
+fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Event) {
+    use nc_agent::Event as A;
     let tid = || thread_id.to_owned();
     if st.turn_id.is_none() && !matches!(ev, A::Exited { .. }) {
         st.turn_id = inner.active_turn(thread_id);
@@ -1529,7 +1642,27 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
         own_turn(inner, thread_id, st);
     }
     match ev {
-        A::Init { .. } => {}
+        A::Init { session_id, .. } => {
+            if !session_id.is_empty() {
+                let current = inner
+                    .store
+                    .lock()
+                    .unwrap()
+                    .thread(thread_id)
+                    .ok()
+                    .flatten()
+                    .map(|d| d.thread.provider_session_id);
+                if current.as_deref() != Some(session_id.as_str()) {
+                    record(
+                        inner,
+                        vec![Event::SessionBound {
+                            thread_id: tid(),
+                            provider_session_id: session_id,
+                        }],
+                    );
+                }
+            }
+        }
         A::TaskNotification { summary } => {
             // During a turn the model hears of it there; otherwise the agent starts a turn.
             if st.turn_id.is_none() {
@@ -1654,9 +1787,9 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
             flush(inner, thread_id, st);
             if let Some(turn_id) = st.turn_id.take() {
                 let outcome = match end.outcome {
-                    nc_claude::Outcome::Completed => Outcome::Completed,
-                    nc_claude::Outcome::Interrupted => Outcome::Interrupted,
-                    nc_claude::Outcome::Failed => Outcome::Failed,
+                    nc_agent::Outcome::Completed => Outcome::Completed,
+                    nc_agent::Outcome::Interrupted => Outcome::Interrupted,
+                    nc_agent::Outcome::Failed => Outcome::Failed,
                 };
                 let error = (outcome == Outcome::Failed)
                     .then(|| end.result.clone().unwrap_or_else(|| end.errors.join("; ")));
@@ -1688,7 +1821,7 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_claude::Eve
                         outcome: Outcome::Failed,
                         cause: Some("provider_exited".into()),
                         error: Some(format!(
-                            "claude exited ({code:?}): {}",
+                            "agent exited ({code:?}): {}",
                             stderr_tail.join("\n")
                         )),
                         cost_usd: None,

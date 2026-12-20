@@ -409,11 +409,16 @@ impl Core {
     pub async fn add_account(
         &self,
         host_id: String,
+        provider: String,
         label: String,
         config_dir: Option<String>,
     ) -> Result<String> {
         let c = self.host(&host_id)?.client.clone();
-        Ok(on_runtime(async move { c.add_account(&label, config_dir.as_deref()).await }).await?)
+        Ok(on_runtime(async move {
+            c.add_account_for(&provider, &label, config_dir.as_deref())
+                .await
+        })
+        .await?)
     }
 
     /// Put a login in an authorization domain on its host, or (`nil`) take it out of every one.
@@ -1141,8 +1146,8 @@ fn turn_note(t: &nc_protocol::Turn) -> Option<String> {
     let cause = match t.cause.as_deref() {
         Some("server_restart") => Some("Cut short when the server restarted."),
         Some("server_shutdown") => Some("Cut short when the server stopped."),
-        Some("provider_exited") => Some("Claude stopped unexpectedly."),
-        Some("interrupt_unanswered") => Some("Stopped: Claude didn't respond to the interrupt."),
+        Some("provider_exited") => Some("The agent stopped unexpectedly."),
+        Some("interrupt_unanswered") => Some("Stopped: the agent didn't respond to the interrupt."),
         _ => None,
     };
     match (t.status, cause, &t.error) {

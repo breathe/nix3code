@@ -968,9 +968,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "nc-acp"
+version = "0.1.0"
+dependencies = [
+ "nc-agent",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "nc-agent"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "nc-claude"
 version = "0.1.0"
 dependencies = [
+ "nc-agent",
  "serde",
  "serde_json",
  "tokio",
@@ -1029,6 +1050,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "nc-acp",
+ "nc-agent",
  "nc-claude",
  "nc-protocol",
  "nc-store",

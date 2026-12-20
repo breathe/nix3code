@@ -29,7 +29,10 @@
         "aarch64-linux"
       ];
       # The agent CLIs are unfree; allow exactly those.
-      unfree = [ "claude-code" ];
+      unfree = [
+        "claude-code"
+        "agy"
+      ];
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs systems (
@@ -45,7 +48,18 @@
       # Agent CLIs pinned by nix3code, each in nix/agents/<name> with an `update` script.
       agents = pkgs: {
         claude = pkgs.callPackage ./nix/agents/claude/package.nix { };
+        antigravity = pkgs.callPackage ./nix/agents/antigravity/package.nix { };
+        codex = pkgs.callPackage ./nix/agents/codex/package.nix { };
       };
+
+      # Every pinned agent CLI together, offered on the channel so machines can put the exact
+      # protocol-tested binaries on PATH without moving when only the app or server changes.
+      clisFor =
+        pkgs:
+        pkgs.symlinkJoin {
+          name = "nix3code-clis";
+          paths = builtins.attrValues (agents pkgs);
+        };
 
       toolchainFor =
         pkgs:
@@ -81,6 +95,7 @@
           ./.cargo
           ./crates
           ./nix/agents/claude/manifest.json
+          ./nix/agents/antigravity/manifest.json
         ];
       };
       # What the tests read when they run: the recorded Claude sessions they replay.
@@ -321,6 +336,7 @@
             "nix3code"
           ];
           NIX3CODE_PINNED_CLAUDE = "${(agents pkgs).claude}/bin/claude";
+          NIX3CODE_PINNED_AGY = "${(agents pkgs).antigravity}/bin/agy";
           # And the git it makes worktrees and turn snapshots with.
           NIX3CODE_PINNED_GIT = "${pkgs.gitMinimal}/bin/git";
           # `nix flake check` runs the tests.
@@ -334,6 +350,7 @@
         agents pkgs
         // rec {
           nix3code = server pkgs;
+          clis = clisFor pkgs;
           default = nix3code;
         }
       );
@@ -394,14 +411,19 @@
       # What `provable prove --builds` builds, pushes to the binary cache and signs: the server, whose
       # closure holds the pinned agent. The cache and the signing key belong to a machine (the
       # dev shell names them); the keys here are the machines' that may build.
-      provable.builds = nixpkgs.lib.genAttrs [ "aarch64-darwin" "x86_64-linux" ] (system: {
-        server = server (
-          import nixpkgs {
+      provable.builds = nixpkgs.lib.genAttrs [ "aarch64-darwin" "x86_64-linux" ] (
+        system:
+        let
+          pkgs = import nixpkgs {
             inherit system;
             config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) unfree;
-          }
-        );
-      });
+          };
+        in
+        {
+          server = server pkgs;
+          clis = clisFor pkgs;
+        }
+      );
       provable.binaryCache = {
         publicKeys = [
           "m5-max-toast-build-1:uHf1KcNWBuq1v4+GXp6KslPsFmCAGI9+ldHvHjdzY+4="
@@ -443,18 +465,28 @@
           "ios"
         ];
         # What an admitted commit offers this Mac to install: the Mac app as Xcode built it, the
-        # iPhone app for it to put on the phones, and the server.
+        # iPhone app for it to put on the phones, the server, and the pinned agent CLIs.
         channel.aarch64-darwin = {
           app = "app";
           ios = "ios";
           server.build = "server";
+          clis.build = "clis";
         };
-        # And a Linux machine the server alone.
-        channel.x86_64-linux.server.build = "server";
-        # The server, built and held by the binary cache with all it runs. Each system's is
-        # built on a machine of that system; the gate only asks the cache for it.
-        builds.aarch64-darwin = [ "server" ];
-        builds.x86_64-linux = [ "server" ];
+        # And a Linux machine the server and the pinned agent CLIs.
+        channel.x86_64-linux = {
+          server.build = "server";
+          clis.build = "clis";
+        };
+        # The server and agent CLIs, built and held by the binary cache with all they run.
+        # Each system's is built on a machine of that system; the gate only asks the cache for it.
+        builds.aarch64-darwin = [
+          "server"
+          "clis"
+        ];
+        builds.x86_64-linux = [
+          "server"
+          "clis"
+        ];
       };
 
       devShells = forAllSystems (
@@ -487,8 +519,9 @@
             # shell is declared, so provable's shell hook can load it.
             PROVABLE_BINARY_CACHE = "s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache";
             NIX3CODE_DEV_SHELL = "1";
-            # The pinned agent the dev server runs, by store path (never a PATH lookup).
+            # The pinned agents the dev server runs, by store path (never a PATH lookup).
             NIX3CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
+            NIX3CODE_AGY = "${(agents pkgs).antigravity}/bin/agy";
             NIX3CODE_GIT = "${pkgs.gitMinimal}/bin/git";
           };
         }
