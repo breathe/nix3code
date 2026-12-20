@@ -5,7 +5,11 @@
 
 mod conn;
 pub mod diff;
+pub mod hub;
 pub mod markdown;
+pub mod view;
+
+pub use hub::{Hub, HubChange, PendingEnrollment};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

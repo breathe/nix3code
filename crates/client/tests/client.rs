@@ -322,3 +322,111 @@ async fn a_revoked_device_stops_trying() {
     assert_eq!(state, Connection::Refused);
     assert!(why.unwrap().contains("revoked"));
 }
+
+#[tokio::test]
+async fn hub_merges_multiple_hosts_and_routes_commands() {
+    let fake1 = Fake::default();
+    fake1.script(vec![Step::Text("Hello **world**".into())]);
+    let fake2 = Fake::default();
+    fake2.script(vec![Step::Text("From host two".into())]);
+    let w1 = World::new("hub1", &fake1).await;
+    let w2 = World::new("hub2", &fake2).await;
+
+    let key = Arc::new(Key(FileKey::generate()));
+    let hub = nc_client::Hub::new(w1.dir.join("hub"), key);
+
+    for (w, label) in [(&w1, "one"), (&w2, "two")] {
+        let pending = hub.enroll(&w.addr.to_string(), label).await.unwrap();
+        let code = pending.code().to_owned();
+        w.engine
+            .with_store(|s| s.approve_enrollment(&code, (unix_now() * 1000) as i64))
+            .unwrap()
+            .unwrap();
+        pending.wait().await.unwrap();
+    }
+
+    until("both hosts online with catalogs", || {
+        let hosts = hub.hosts();
+        (hosts.len() == 2
+            && hosts.iter().all(|h| {
+                h.connection.state == nc_client::view::ConnectionState::Online
+                    && h.catalog.is_some()
+            }))
+        .then_some(())
+    })
+    .await;
+
+    let hosts = hub.hosts();
+    let h1 = hosts[0].id.clone();
+    let h2 = hosts[1].id.clone();
+
+    let a1 = hub.add_account(&h1, "claude", "work", None).await.unwrap();
+    let a2 = hub.add_account(&h2, "claude", "home", None).await.unwrap();
+
+    let t1 = hub
+        .start_thread(&nc_client::view::NewThread {
+            host_id: h1.clone(),
+            path: w1.dir.join("project").to_string_lossy().into_owned(),
+            add_dirs: vec![],
+            account_id: a1,
+            model: "haiku".into(),
+            text: "first".into(),
+            worktree: false,
+        })
+        .await
+        .unwrap();
+    let t2 = hub
+        .start_thread(&nc_client::view::NewThread {
+            host_id: h2.clone(),
+            path: w2.dir.join("project").to_string_lossy().into_owned(),
+            add_dirs: vec![],
+            account_id: a2,
+            model: "haiku".into(),
+            text: "second".into(),
+            worktree: false,
+        })
+        .await
+        .unwrap();
+
+    until("both threads appear in merged shell", || {
+        hub.shell().filter(|s| {
+            s.threads.iter().any(|r| r.id == t1) && s.threads.iter().any(|r| r.id == t2)
+        })
+    })
+    .await;
+
+    // Pin t1 (older) so it sorts ahead of t2 across hosts.
+    hub.pin_thread(&t1, true).await.unwrap();
+    hub.rename_thread(&t2, "Renamed on host 2").await.unwrap();
+
+    let shell = until("pin and rename reflected", || {
+        hub.shell().filter(|s| {
+            s.threads.first().is_some_and(|r| r.id == t1 && r.pinned)
+                && s.threads
+                    .iter()
+                    .any(|r| r.id == t2 && r.title == "Renamed on host 2")
+        })
+    })
+    .await;
+    assert_eq!(shell.threads.len(), 2);
+
+    // Open t1 and verify parsed markdown blocks are assembled in ThreadView.
+    hub.open_thread(&t1).await.unwrap();
+    let view = until("assistant markdown assembled", || {
+        hub.thread(&t1).filter(|v| {
+            v.items
+                .iter()
+                .any(|i| i.kind == nc_client::view::ItemKindView::Assistant && !i.blocks.is_empty())
+        })
+    })
+    .await;
+    assert!(view.pinned);
+    assert_eq!(view.info.account_name, "Claude (work)");
+
+    // Forgetting host 1 drops only host 1's thread.
+    hub.forget_host(&h1);
+    assert_eq!(hub.hosts().len(), 1);
+    let shell = hub.shell().unwrap();
+    assert_eq!(shell.threads.len(), 1);
+    assert_eq!(shell.threads[0].id, t2);
+}

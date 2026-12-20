@@ -1,0 +1,874 @@
+//! Platform-neutral view models shared by every native client (SwiftUI via `nc-ffi`, and GPUI
+//! directly). All presentation decisions — tool summaries, result text, markdown parsing, diff
+//! line parsing, path shortening, and catalog name lookup — live here so UI layers stay thin.
+
+use nc_protocol::wire::ops;
+use nc_protocol::{ItemKind, ItemStatus, RequestStatus, ThreadStatus, TurnStatus};
+use serde_json::Value;
+
+use crate::Connection;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostView {
+    pub id: String,
+    /// What the server calls itself.
+    pub name: String,
+    /// `host:port`.
+    pub address: String,
+    pub connection: ConnectionView,
+    /// What it can run; `None` until it has answered once.
+    pub catalog: Option<CatalogView>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Offline,
+    Connecting,
+    Online,
+    Refused,
+}
+
+impl From<Connection> for ConnectionState {
+    fn from(c: Connection) -> Self {
+        match c {
+            Connection::Offline => ConnectionState::Offline,
+            Connection::Connecting => ConnectionState::Connecting,
+            Connection::Online => ConnectionState::Online,
+            Connection::Refused => ConnectionState::Refused,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionView {
+    pub state: ConnectionState,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellView {
+    pub projects: Vec<ProjectView>,
+    pub accounts: Vec<AccountView>,
+    pub domains: Vec<DomainView>,
+    /// Pinned first, then most recently active first.
+    pub threads: Vec<ThreadRow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectView {
+    pub id: String,
+    pub host_id: String,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountView {
+    pub id: String,
+    pub host_id: String,
+    /// The provider kind, as in the catalog: "claude", "antigravity".
+    pub provider: String,
+    /// The login's name: "work".
+    pub label: String,
+    /// "Claude (work)".
+    pub name: String,
+    /// False when the provider says this login is signed out, so threads can't run with it.
+    /// A login that hasn't been checked yet counts as signed in.
+    pub signed_in: bool,
+    pub email: Option<String>,
+    /// The authorization domain the login belongs to, if any.
+    pub domain_id: Option<String>,
+}
+
+/// An authorization domain on a host: the logins, directories and credentials that go together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainView {
+    pub id: String,
+    pub host_id: String,
+    pub name: String,
+    /// The directories whose threads belong to it.
+    pub roots: Vec<String>,
+    /// The credentials its agents are given, and nothing else of the host's.
+    pub authorities: Vec<AuthorityView>,
+}
+
+/// A credential a domain's agents are given: the name the host has it under, and the family
+/// of tools it is for ("ssh", "git", "aws", "kubernetes", "github", "gcloud", "docker").
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthorityView {
+    pub name: String,
+    pub family: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainCheckView {
+    pub authorities: Vec<AuthorityStateView>,
+    /// Authorities the host has for this domain, whether the domain names them or not.
+    pub available: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthorityStateView {
+    pub name: String,
+    pub family: String,
+    pub had: bool,
+    /// The chain it stands on when had; why not when not.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogView {
+    /// The server's host name.
+    pub host: String,
+    pub providers: Vec<ProviderView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderView {
+    pub kind: String,
+    pub name: String,
+    pub default_model: String,
+    pub models: Vec<ModelView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirListingView {
+    pub path: String,
+    /// The path with the home directory as `~`.
+    pub display: String,
+    pub parent: Option<String>,
+    pub home: String,
+    pub dirs: Vec<String>,
+}
+
+/// A thread to start: where, who, which model, and its first message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewThread {
+    pub host_id: String,
+    pub path: String,
+    pub add_dirs: Vec<String>,
+    pub account_id: String,
+    pub model: String,
+    pub text: String,
+    /// In a git worktree of its own, on a new branch.
+    pub worktree: bool,
+}
+
+/// Where and with what a thread runs, in words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadInfo {
+    pub host_id: String,
+    pub host_name: String,
+    pub project_name: String,
+    pub project_path: String,
+    pub add_dirs: Vec<String>,
+    pub account_id: String,
+    /// "Claude (work)".
+    pub account_name: String,
+    pub model: String,
+    /// "Haiku 5.5", or the model's id when the catalog doesn't know it.
+    pub model_name: String,
+    /// The branch of the thread's own worktree, when it has one.
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadState {
+    Idle,
+    Running,
+    /// An approval is waiting.
+    Waiting,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadRow {
+    pub id: String,
+    pub title: String,
+    pub info: ThreadInfo,
+    pub state: ThreadState,
+    pub pending_requests: u32,
+    pub pinned: bool,
+    pub archived: bool,
+    /// Unix ms.
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnState {
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnView {
+    pub id: String,
+    pub ordinal: u32,
+    pub state: TurnState,
+    /// Why the turn began, when the user didn't start it: the server continuing after a
+    /// restart, or the agent reacting to a background command.
+    pub heading: Option<String>,
+    /// What ended it, in words, when it didn't simply complete.
+    pub note: Option<String>,
+    /// Unix ms.
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub cost_usd: Option<f64>,
+    /// What the turn changed in the working directory; `None` when it changed nothing, or
+    /// nothing is known yet.
+    pub changes: Option<ChangesView>,
+    /// True when the turn has a pre-turn snapshot that can be restored.
+    pub can_rollback: bool,
+    /// True once a rollback restored the working directory to before this turn's changes.
+    pub rolled_back: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangesView {
+    /// "3 files changed".
+    pub summary: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileDiffView {
+    pub path: String,
+    /// Where it was before, for a rename.
+    pub old_path: Option<String>,
+    pub change: FileChangeKind,
+    /// `None` for a binary file.
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+    pub lines: Vec<DiffLineView>,
+    /// The patch was too large to show; only its counts are known.
+    pub too_large: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Hunk,
+    Context,
+    Added,
+    Removed,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffLineView {
+    pub kind: DiffLineKind,
+    pub text: String,
+    /// Its number in the file before and after.
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKindView {
+    User,
+    Assistant,
+    Thinking,
+    Tool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemState {
+    Streaming,
+    Done,
+    Aborted,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemView {
+    pub id: String,
+    pub turn_id: String,
+    pub kind: ItemKindView,
+    pub state: ItemState,
+    /// Markdown for assistant text; plain for the rest.
+    pub text: String,
+    /// Assistant text, parsed: draw these instead of `text`. Empty for other kinds.
+    pub blocks: Vec<MdBlock>,
+    pub tool_name: Option<String>,
+    /// One line about the call: the file, the command, the pattern.
+    pub tool_summary: Option<String>,
+    /// The call's input, pretty-printed JSON.
+    pub tool_input: Option<String>,
+    /// The tool's result as text.
+    pub result: Option<String>,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestState {
+    Pending,
+    Allowed,
+    Denied,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestView {
+    pub id: String,
+    pub item_id: Option<String>,
+    pub tool_name: String,
+    pub summary: String,
+    pub input: String,
+    pub state: RequestState,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadView {
+    pub id: String,
+    pub title: String,
+    pub info: ThreadInfo,
+    pub state: ThreadState,
+    pub pinned: bool,
+    pub archived: bool,
+    pub turns: Vec<TurnView>,
+    pub items: Vec<ItemView>,
+    pub requests: Vec<RequestView>,
+    /// Messages sent during the running turn, waiting to be the next turns; oldest first.
+    pub queued: Vec<QueuedView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedView {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MdKind {
+    Paragraph,
+    Heading {
+        level: u8,
+    },
+    Code {
+        language: Option<String>,
+    },
+    ListItem {
+        marker: String,
+    },
+    Rule,
+    /// The cells are in `cells`, row by row, the header row first.
+    Table {
+        columns: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdBlock {
+    pub kind: MdKind,
+    /// List nesting.
+    pub depth: u32,
+    pub quoted: bool,
+    pub spans: Vec<MdSpan>,
+    /// A code block's text.
+    pub code: String,
+    /// A table's cells.
+    pub cells: Vec<Vec<MdSpan>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strike: bool,
+    pub link: Option<String>,
+}
+
+pub fn catalog_view(c: &ops::CatalogReply) -> CatalogView {
+    CatalogView {
+        host: c.host.clone(),
+        providers: c
+            .providers
+            .iter()
+            .map(|p| ProviderView {
+                kind: p.kind.clone(),
+                name: p.name.clone(),
+                default_model: p.default_model.clone(),
+                models: p
+                    .models
+                    .iter()
+                    .map(|m| ModelView {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        description: m.description.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+pub fn dir_listing_view(l: ops::DirListing) -> DirListingView {
+    DirListingView {
+        display: tilde(&l.path, &l.home),
+        path: l.path,
+        parent: l.parent,
+        home: l.home,
+        dirs: l.dirs,
+    }
+}
+
+pub fn domain_check_view(checked: ops::DomainChecked) -> DomainCheckView {
+    DomainCheckView {
+        authorities: checked
+            .authorities
+            .into_iter()
+            .map(|a| AuthorityStateView {
+                name: a.name,
+                family: a.family,
+                had: a.had,
+                detail: a.detail,
+            })
+            .collect(),
+        available: checked.available,
+    }
+}
+
+pub fn file_diff_view(f: ops::FileDiff) -> FileDiffView {
+    use crate::diff::LineKind;
+    let lines = f
+        .patch
+        .as_deref()
+        .map(crate::diff::lines)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| DiffLineView {
+            kind: match l.kind {
+                LineKind::Hunk => DiffLineKind::Hunk,
+                LineKind::Context => DiffLineKind::Context,
+                LineKind::Added => DiffLineKind::Added,
+                LineKind::Removed => DiffLineKind::Removed,
+                LineKind::Note => DiffLineKind::Note,
+            },
+            text: l.text,
+            old: l.old,
+            new: l.new,
+        })
+        .collect();
+    FileDiffView {
+        too_large: f.patch.is_none(),
+        path: f.change.path,
+        old_path: f.change.old_path,
+        change: match f.change.change {
+            nc_protocol::Change::Added => FileChangeKind::Added,
+            nc_protocol::Change::Modified => FileChangeKind::Modified,
+            nc_protocol::Change::Deleted => FileChangeKind::Deleted,
+            nc_protocol::Change::Renamed => FileChangeKind::Renamed,
+        },
+        added: f.change.added,
+        removed: f.change.removed,
+        lines,
+    }
+}
+
+pub fn shell_view(
+    s: &nc_protocol::Shell,
+    host_id: &str,
+    host_name: &str,
+    catalog: Option<&ops::CatalogReply>,
+) -> ShellView {
+    ShellView {
+        threads: s
+            .threads
+            .iter()
+            .map(|t| ThreadRow {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                info: thread_info(t, Some(s), host_id, host_name, catalog),
+                state: thread_state(t.status),
+                pending_requests: t.pending_requests,
+                pinned: t.pinned,
+                archived: t.archived,
+                updated_at: t.updated_at,
+            })
+            .collect(),
+        projects: s
+            .projects
+            .iter()
+            .map(|p| ProjectView {
+                id: p.id.clone(),
+                host_id: host_id.to_owned(),
+                name: p.name.clone(),
+                path: p.path.clone(),
+            })
+            .collect(),
+        accounts: s
+            .accounts
+            .iter()
+            .map(|a| AccountView {
+                id: a.id.clone(),
+                host_id: host_id.to_owned(),
+                provider: a.provider.clone(),
+                label: a.label.clone(),
+                name: account_name(a, catalog),
+                signed_in: a.signed_in.unwrap_or(true),
+                email: a.email.clone(),
+                domain_id: a.domain_id.clone(),
+            })
+            .collect(),
+        domains: s
+            .domains
+            .iter()
+            .map(|d| DomainView {
+                id: d.id.clone(),
+                host_id: host_id.to_owned(),
+                name: d.name.clone(),
+                roots: d.roots.clone(),
+                authorities: d
+                    .authorities
+                    .iter()
+                    .map(|a| AuthorityView {
+                        name: a.name.clone(),
+                        family: a.family.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+pub fn thread_view(
+    d: nc_protocol::ThreadDetail,
+    shell: Option<&nc_protocol::Shell>,
+    host_id: &str,
+    host_name: &str,
+    catalog: Option<&ops::CatalogReply>,
+) -> ThreadView {
+    ThreadView {
+        id: d.thread.id.clone(),
+        title: d.thread.title.clone(),
+        info: thread_info(&d.thread, shell, host_id, host_name, catalog),
+        state: thread_state(d.thread.status),
+        pinned: d.thread.pinned,
+        archived: d.thread.archived,
+        turns: d
+            .turns
+            .iter()
+            .map(|t| TurnView {
+                id: t.id.clone(),
+                ordinal: t.ordinal,
+                state: match t.status {
+                    TurnStatus::Running => TurnState::Running,
+                    TurnStatus::Completed => TurnState::Completed,
+                    TurnStatus::Interrupted => TurnState::Interrupted,
+                    TurnStatus::Failed => TurnState::Failed,
+                },
+                heading: t.origin.clone().or_else(|| {
+                    t.continues
+                        .is_some()
+                        .then(|| "Continued after the server restarted".to_owned())
+                }),
+                note: turn_note(t),
+                started_at: t.started_at,
+                ended_at: t.ended_at,
+                cost_usd: t.cost_usd,
+                changes: t.checkpoint.as_ref().and_then(changes_view),
+                can_rollback: t
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|c| c.before.as_ref())
+                    .is_some(),
+                rolled_back: t.rolled_back,
+            })
+            .collect(),
+        items: d
+            .items
+            .iter()
+            .map(|i| ItemView {
+                id: i.id.clone(),
+                turn_id: i.turn_id.clone(),
+                kind: match i.kind {
+                    ItemKind::UserText => ItemKindView::User,
+                    ItemKind::AssistantText => ItemKindView::Assistant,
+                    ItemKind::Thinking => ItemKindView::Thinking,
+                    ItemKind::ToolCall => ItemKindView::Tool,
+                },
+                state: match i.status {
+                    ItemStatus::Streaming => ItemState::Streaming,
+                    ItemStatus::Done => ItemState::Done,
+                    ItemStatus::Aborted => ItemState::Aborted,
+                },
+                text: i.text.clone(),
+                blocks: if i.kind == ItemKind::AssistantText {
+                    markdown(&i.text)
+                } else {
+                    vec![]
+                },
+                tool_name: i.tool.as_ref().map(|t| t.name.clone()),
+                tool_summary: i.tool.as_ref().map(|t| tool_summary(&t.name, &t.input)),
+                tool_input: i.tool.as_ref().map(|t| pretty(&t.input)),
+                result: i.result.as_ref().map(result_text),
+                is_error: i.is_error,
+            })
+            .collect(),
+        requests: d
+            .requests
+            .iter()
+            .map(|r| RequestView {
+                id: r.id.clone(),
+                item_id: r.item_id.clone(),
+                tool_name: r.tool_name.clone(),
+                summary: r
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| tool_summary(&r.tool_name, &r.input)),
+                input: pretty(&r.input),
+                state: match r.status {
+                    RequestStatus::Pending => RequestState::Pending,
+                    RequestStatus::Allowed => RequestState::Allowed,
+                    RequestStatus::Denied => RequestState::Denied,
+                    RequestStatus::Expired => RequestState::Expired,
+                },
+            })
+            .collect(),
+        queued: d
+            .queued
+            .iter()
+            .map(|q| QueuedView {
+                id: q.id.clone(),
+                text: q.text.clone(),
+            })
+            .collect(),
+    }
+}
+
+pub fn markdown(text: &str) -> Vec<MdBlock> {
+    use crate::markdown::{BlockKind, Span, parse};
+    let spans = |spans: Vec<Span>| -> Vec<MdSpan> {
+        spans
+            .into_iter()
+            .map(|s| MdSpan {
+                text: s.text,
+                bold: s.bold,
+                italic: s.italic,
+                code: s.code,
+                strike: s.strike,
+                link: s.link,
+            })
+            .collect()
+    };
+    parse(text)
+        .into_iter()
+        .map(|b| MdBlock {
+            kind: match b.kind {
+                BlockKind::Paragraph => MdKind::Paragraph,
+                BlockKind::Heading { level } => MdKind::Heading { level },
+                BlockKind::Code { language } => MdKind::Code { language },
+                BlockKind::ListItem { marker } => MdKind::ListItem { marker },
+                BlockKind::Rule => MdKind::Rule,
+                BlockKind::Table { columns } => MdKind::Table { columns },
+            },
+            depth: b.depth,
+            quoted: b.quoted,
+            spans: spans(b.spans),
+            code: b.code,
+            cells: b.cells.into_iter().map(spans).collect(),
+        })
+        .collect()
+}
+
+pub fn tilde(path: &str, home: &str) -> String {
+    match path.strip_prefix(home) {
+        Some("") => "~".into(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
+/// One line about a tool call, from the input fields that say what it does.
+pub fn tool_summary(name: &str, input: &Value) -> String {
+    let field = |k: &str| input.get(k).and_then(Value::as_str);
+    let line = match name {
+        "Bash" => field("command"),
+        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+            field("file_path").or(field("notebook_path"))
+        }
+        "Grep" | "Glob" => field("pattern"),
+        "WebFetch" => field("url"),
+        "WebSearch" => field("query"),
+        "Task" | "Agent" => field("description"),
+        _ => None,
+    }
+    .or_else(|| {
+        input
+            .as_object()
+            .and_then(|o| o.values().find_map(Value::as_str))
+    });
+    let line = line.unwrap_or_default().lines().next().unwrap_or_default();
+    let mut s: String = line.chars().take(120).collect();
+    if line.chars().count() > 120 {
+        s.push('…');
+    }
+    s
+}
+
+/// A tool result as text: providers send a string, or a list of content blocks.
+pub fn result_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+fn thread_state(s: ThreadStatus) -> ThreadState {
+    match s {
+        ThreadStatus::Idle => ThreadState::Idle,
+        ThreadStatus::Running => ThreadState::Running,
+        ThreadStatus::Waiting => ThreadState::Waiting,
+    }
+}
+
+fn provider_name(kind: &str, catalog: Option<&ops::CatalogReply>) -> String {
+    catalog
+        .and_then(|c| c.providers.iter().find(|p| p.kind == kind))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| {
+            let mut c = kind.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        })
+}
+
+fn account_name(a: &nc_protocol::Account, catalog: Option<&ops::CatalogReply>) -> String {
+    format!("{} ({})", provider_name(&a.provider, catalog), a.label)
+}
+
+fn thread_info(
+    t: &nc_protocol::Thread,
+    shell: Option<&nc_protocol::Shell>,
+    host_id: &str,
+    host_name: &str,
+    catalog: Option<&ops::CatalogReply>,
+) -> ThreadInfo {
+    let project = shell.and_then(|s| s.projects.iter().find(|p| p.id == t.project_id));
+    let account = shell.and_then(|s| s.accounts.iter().find(|a| a.id == t.account_id));
+    let model_name = catalog
+        .zip(account)
+        .and_then(|(c, a)| c.providers.iter().find(|p| p.kind == a.provider))
+        .and_then(|p| p.models.iter().find(|m| m.id == t.model))
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| t.model.clone());
+    ThreadInfo {
+        host_id: host_id.to_owned(),
+        host_name: host_name.to_owned(),
+        project_name: project.map(|p| p.name.clone()).unwrap_or_default(),
+        project_path: project.map(|p| p.path.clone()).unwrap_or_default(),
+        add_dirs: t.add_dirs.clone(),
+        account_id: t.account_id.clone(),
+        account_name: account
+            .map(|a| account_name(a, catalog))
+            .unwrap_or_default(),
+        model: t.model.clone(),
+        model_name,
+        branch: t.worktree.as_ref().map(|w| w.branch.clone()),
+    }
+}
+
+fn changes_view(c: &nc_protocol::Checkpoint) -> Option<ChangesView> {
+    let n = c.files.len();
+    if n == 0 {
+        return None;
+    }
+    Some(ChangesView {
+        summary: if n == 1 {
+            "1 file changed".into()
+        } else {
+            format!("{n} files changed")
+        },
+        added: c.files.iter().filter_map(|f| f.added).sum(),
+        removed: c.files.iter().filter_map(|f| f.removed).sum(),
+    })
+}
+
+fn turn_note(t: &nc_protocol::Turn) -> Option<String> {
+    let cause = match t.cause.as_deref() {
+        Some("server_restart") => Some("Cut short when the server restarted."),
+        Some("server_shutdown") => Some("Cut short when the server stopped."),
+        Some("provider_exited") => Some("The agent stopped unexpectedly."),
+        Some("interrupt_unanswered") => Some("Stopped: the agent didn't respond to the interrupt."),
+        _ => None,
+    };
+    match (t.status, cause, &t.error) {
+        (TurnStatus::Completed | TurnStatus::Running, _, _) => None,
+        (_, Some(c), _) => Some(c.to_owned()),
+        (TurnStatus::Failed, None, Some(e)) => Some(e.clone()),
+        (TurnStatus::Interrupted, None, _) => Some("Interrupted.".to_owned()),
+        (TurnStatus::Failed, None, None) => Some("Failed.".to_owned()),
+    }
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_summaries() {
+        assert_eq!(
+            tool_summary("Bash", &json!({"command": "ls -la\necho"})),
+            "ls -la"
+        );
+        assert_eq!(
+            tool_summary("Write", &json!({"file_path": "/a/b.txt", "content": "x"})),
+            "/a/b.txt"
+        );
+        assert_eq!(
+            tool_summary("mcp__x__y", &json!({"n": 1, "q": "find"})),
+            "find"
+        );
+        assert_eq!(
+            tool_summary("Bash", &json!({"command": "x".repeat(200)}))
+                .chars()
+                .count(),
+            121
+        );
+    }
+
+    #[test]
+    fn result_texts() {
+        assert_eq!(result_text(&json!("ok")), "ok");
+        assert_eq!(
+            result_text(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])),
+            "a\nb"
+        );
+    }
+
+    #[test]
+    fn tilde_shortening() {
+        assert_eq!(tilde("/Users/ncohen", "/Users/ncohen"), "~");
+        assert_eq!(tilde("/Users/ncohen/src", "/Users/ncohen"), "~/src");
+        assert_eq!(tilde("/Users/ncohen2", "/Users/ncohen"), "/Users/ncohen2");
+        assert_eq!(tilde("/tmp", "/Users/ncohen"), "/tmp");
+    }
+}

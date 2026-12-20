@@ -1,9 +1,39 @@
 import SwiftUI
 
-/// One thread: its turns and their items, approval cards, and the composer.
+/// Actions a pure thread view can invoke, decoupled from `AppModel` for offline `#Preview`s.
+struct ThreadActions {
+    var send: (String) -> Void = { _ in }
+    var interrupt: () -> Void = {}
+    var unqueue: (String) -> Void = { _ in }
+    var respond: (String, Bool) -> Void = { _, _ in }
+    var rollback: (String) -> Void = { _ in }
+    var loadDiff: (String) async -> [FileDiffView]? = { _ in [] }
+}
+
+/// Thin `AppModel` binding for a thread.
 struct ThreadDetailView: View {
     @Environment(AppModel.self) private var model
     let thread: ThreadView
+
+    var body: some View {
+        ThreadContentView(
+            thread: thread,
+            actions: ThreadActions(
+                send: { model.send($0) },
+                interrupt: { model.interrupt() },
+                unqueue: { model.unqueue($0) },
+                respond: { model.respond($0, allow: $1) },
+                rollback: { model.rollbackTurn(thread: thread.id, turn: $0, toBefore: true) },
+                loadDiff: { await model.turnDiff(thread: thread.id, turn: $0) }
+            )
+        )
+    }
+}
+
+/// Pure, value-driven thread view: its turns and items, approval cards, diffs, and composer.
+struct ThreadContentView: View {
+    let thread: ThreadView
+    var actions = ThreadActions()
     /// Only auto-scroll as text streams while the user is already near the bottom.
     @State private var atBottom = true
 
@@ -16,14 +46,18 @@ struct ThreadDetailView: View {
                     LazyVStack(alignment: .leading, spacing: 14) {
                         ForEach(thread.turns, id: \.id) { turn in
                             TurnSection(
-                                threadId: thread.id,
                                 threadIdle: thread.state == .idle,
                                 turn: turn,
                                 items: thread.items.filter { $0.turnId == turn.id },
-                                requests: thread.requests
+                                requests: thread.requests,
+                                onRespond: actions.respond,
+                                onRollback: { actions.rollback(turn.id) },
+                                onLoadDiff: { await actions.loadDiff(turn.id) }
                             )
                         }
-                        ForEach(thread.queued, id: \.id) { QueuedRow(message: $0) }
+                        ForEach(thread.queued, id: \.id) { message in
+                            QueuedRow(message: message, onUnqueue: { actions.unqueue(message.id) })
+                        }
                         Color.clear.frame(height: 1).id("end")
                     }
                     .padding(20)
@@ -51,7 +85,12 @@ struct ThreadDetailView: View {
                 }
                 .onAppear { scroll.scrollTo("end", anchor: .bottom) }
             }
-            ThreadComposer(running: thread.state != .idle, info: thread.info)
+            ThreadComposer(
+                running: thread.state != .idle,
+                info: thread.info,
+                onSend: actions.send,
+                onInterrupt: actions.interrupt
+            )
         }
         .navigationTitle(thread.title)
         .inlineTitle()
@@ -66,19 +105,19 @@ struct ThreadHeader: View {
     var body: some View {
         // Scrolls sideways when the window or the phone is too narrow for all of it.
         ScrollView(.horizontal, showsIndicators: false) {
-          HStack(spacing: 14) {
-            Label(host, systemImage: "server.rack")
-            Label(info.addDirs.isEmpty ? info.projectName : "\(info.projectName) +\(info.addDirs.count)", systemImage: "folder")
-                .help(([info.projectPath] + info.addDirs).joined(separator: "\n"))
-            if let branch = info.branch {
-                Label(branch, systemImage: "arrow.triangle.branch").help("This thread's own worktree")
+            HStack(spacing: 14) {
+                Label(host, systemImage: "server.rack")
+                Label(info.addDirs.isEmpty ? info.projectName : "\(info.projectName) +\(info.addDirs.count)", systemImage: "folder")
+                    .help(([info.projectPath] + info.addDirs).joined(separator: "\n"))
+                if let branch = info.branch {
+                    Label(branch, systemImage: "arrow.triangle.branch").help("This thread's own worktree")
+                }
+                Label(info.accountName, systemImage: "person.crop.circle")
+                Label(info.modelName, systemImage: "cpu")
             }
-            Label(info.accountName, systemImage: "person.crop.circle")
-            Label(info.modelName, systemImage: "cpu")
-          }
-          .fixedSize()
-          .padding(.horizontal, 20)
-          .padding(.vertical, 7)
+            .fixedSize()
+            .padding(.horizontal, 20)
+            .padding(.vertical, 7)
         }
         .labelStyle(.titleAndIcon)
         .font(.callout)
@@ -88,12 +127,13 @@ struct ThreadHeader: View {
 }
 
 struct TurnSection: View {
-    @Environment(AppModel.self) private var model
-    let threadId: String
     let threadIdle: Bool
     let turn: TurnView
     let items: [ItemView]
     let requests: [RequestView]
+    var onRespond: (String, Bool) -> Void = { _, _ in }
+    var onRollback: () -> Void = {}
+    var onLoadDiff: () async -> [FileDiffView]? = { [] }
     @State private var confirmingRollback = false
 
     var body: some View {
@@ -103,11 +143,15 @@ struct TurnSection: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(items, id: \.id) { item in
-                ItemRow(item: item, request: requests.first { $0.itemId == item.id && $0.state == .pending })
+                ItemRow(
+                    item: item,
+                    request: requests.first { $0.itemId == item.id && $0.state == .pending },
+                    onRespond: onRespond
+                )
             }
             // Approvals not tied to a shown tool call.
-            ForEach(requests.filter { r in r.state == .pending && !items.contains { $0.id == r.itemId } && r.itemId == nil }, id: \.id) {
-                ApprovalCard(request: $0)
+            ForEach(requests.filter { r in r.state == .pending && !items.contains { $0.id == r.itemId } && r.itemId == nil }, id: \.id) { request in
+                ApprovalCard(request: request, onRespond: { onRespond(request.id, $0) })
             }
             if let note = turn.note {
                 Label(note, systemImage: turn.state == .failed ? "exclamationmark.triangle" : "stop.circle")
@@ -116,7 +160,7 @@ struct TurnSection: View {
             if turn.changes != nil || turn.rolledBack || (turn.canRollback && threadIdle) {
                 HStack(spacing: 10) {
                     if let changes = turn.changes {
-                        ChangesRow(threadId: threadId, turnId: turn.id, changes: changes)
+                        ChangesRow(changes: changes, loadDiff: onLoadDiff)
                     }
                     if turn.rolledBack {
                         Label("Rolled back", systemImage: "arrow.uturn.backward")
@@ -139,9 +183,7 @@ struct TurnSection: View {
             "Restore files to before this turn?",
             isPresented: $confirmingRollback
         ) {
-            Button("Restore", role: .destructive) {
-                model.rollbackTurn(thread: threadId, turn: turn.id, toBefore: true)
-            }
+            Button("Restore", role: .destructive, action: onRollback)
         } message: {
             Text("The working directory will be restored to its pre-turn checkpoint snapshot (HEAD and ignored files are untouched).")
         }
@@ -171,10 +213,10 @@ func duration(from start: Int64, to end: Int64) -> String {
     return seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(String(format: "%02d", seconds % 60))s"
 }
 
-/// A message sent while Claude was working: it becomes the next turn. It can be withdrawn.
+/// A message sent while an agent is working: it becomes the next turn. It can be withdrawn.
 struct QueuedRow: View {
-    @Environment(AppModel.self) private var model
     let message: QueuedView
+    var onUnqueue: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -185,7 +227,7 @@ struct QueuedRow: View {
                 .foregroundStyle(.secondary)
             HStack(spacing: 6) {
                 Label("Queued", systemImage: "clock").font(.caption).foregroundStyle(.secondary)
-                Button { model.unqueue(message.id) } label: { Image(systemName: "xmark.circle.fill") }
+                Button(action: onUnqueue) { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
                     .help("Don't send this")
                     .accessibilityLabel("Remove queued message")
@@ -199,6 +241,7 @@ struct QueuedRow: View {
 struct ItemRow: View {
     let item: ItemView
     let request: RequestView?
+    var onRespond: (String, Bool) -> Void = { _, _ in }
 
     var body: some View {
         switch item.kind {
@@ -222,7 +265,7 @@ struct ItemRow: View {
         case .tool:
             VStack(alignment: .leading, spacing: 6) {
                 ToolRow(item: item)
-                if let request { ApprovalCard(request: request) }
+                if let request { ApprovalCard(request: request, onRespond: { onRespond(request.id, $0) }) }
             }
         }
     }
@@ -261,8 +304,8 @@ struct ToolRow: View {
 }
 
 struct ApprovalCard: View {
-    @Environment(AppModel.self) private var model
     let request: RequestView
+    var onRespond: (Bool) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -271,9 +314,9 @@ struct ApprovalCard: View {
             if !request.summary.isEmpty { Text(request.summary).font(.callout) }
             Code(text: request.input)
             HStack(spacing: 10) {
-                Button("Deny") { model.respond(request.id, allow: false) }
+                Button("Deny") { onRespond(false) }
                     .buttonStyle(.bordered)
-                Button("Allow") { model.respond(request.id, allow: true) }.keyboardShortcut(.defaultAction)
+                Button("Allow") { onRespond(true) }.keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             }
             #if os(iOS)
@@ -330,11 +373,11 @@ struct ComposerBox<Choices: View>: View {
                         .accessibilityLabel("Stop")
                         .keyboardShortcut(".", modifiers: .command)
                 }
-                // While Claude works, a typed message can still be sent: it queues.
+                // While an agent works, a typed message can still be sent: it queues.
                 if !running || ready {
                     Button(action: send) { Image(systemName: "arrow.up").fontWeight(.semibold).frame(width: 14, height: 14) }
                         .buttonStyle(.borderedProminent).clipShape(Circle())
-                        .help(running ? "Send when Claude finishes (⌘↩)" : "Send (⌘↩)")
+                        .help(running ? "Queue for next turn (⌘↩)" : "Send (⌘↩)")
                         .accessibilityLabel("Send")
                         .keyboardShortcut(.return, modifiers: .command)
                         .disabled(!ready)
@@ -358,13 +401,14 @@ struct ComposerBox<Choices: View>: View {
 }
 
 struct ThreadComposer: View {
-    @Environment(AppModel.self) private var model
     let running: Bool
     let info: ThreadInfo
+    var onSend: (String) -> Void = { _ in }
+    var onInterrupt: () -> Void = {}
     @State private var text = ""
 
     var body: some View {
-        ComposerBox(text: $text, prompt: "Reply…", running: running, canSend: true, send: send, stop: model.interrupt) {
+        ComposerBox(text: $text, prompt: "Reply…", running: running, canSend: true, send: send, stop: onInterrupt) {
             Text("\(info.accountName) · \(info.modelName)").font(.callout).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: 860)
@@ -375,7 +419,7 @@ struct ThreadComposer: View {
     }
 
     private func send() {
-        model.send(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        onSend(text.trimmingCharacters(in: .whitespacesAndNewlines))
         text = ""
     }
 }

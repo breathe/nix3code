@@ -120,18 +120,49 @@ struct Sidebar: View {
 
 }
 
-/// The sidebar's rows: threads that need attention first, then the rest under their projects.
-/// Drawn by hand rather than as a List, so rows can carry what they need and
-/// `scripts/render-app` can draw them.
+/// Actions a pure sidebar view can invoke, decoupled from `AppModel` for offline `#Preview`s.
+struct SidebarActions {
+    var select: (String) -> Void = { _ in }
+    var pin: (String, Bool) -> Void = { _, _ in }
+    var rename: (String, String) -> Void = { _, _ in }
+    var archive: (String, Bool) -> Void = { _, _ in }
+    var delete: (String) -> Void = { _ in }
+}
+
+/// Thin `AppModel` binding for the sidebar rows (also used by `Snapshot.swift`).
 struct SidebarRows: View {
     @Environment(AppModel.self) private var model
+
+    var body: some View {
+        SidebarContentView(
+            threads: model.shell?.threads ?? [],
+            severalHosts: model.hosts.count > 1,
+            selection: model.selection,
+            actions: SidebarActions(
+                select: { model.selection = $0 },
+                pin: { model.pinThread($0, pinned: $1) },
+                rename: { model.renameThread($0, title: $1) },
+                archive: { model.archiveThread($0, archived: $1) },
+                delete: { model.deleteThread($0) }
+            )
+        )
+    }
+}
+
+/// Pure, value-driven sidebar rows: waiting and working first, then pinned, then by project,
+/// with archived threads tucked into a disclosure group.
+struct SidebarContentView: View {
+    let threads: [ThreadRow]
+    let severalHosts: Bool
+    let selection: String?
+    var actions = SidebarActions()
+
     @State private var renaming: ThreadRow?
     @State private var renameText = ""
     @State private var deleting: ThreadRow?
     @State private var showArchived = false
 
     var body: some View {
-        let threads = model.shell?.threads ?? []
         let active = threads.filter { !$0.archived }
         let archived = threads.filter { $0.archived }
         let waiting = active.filter { $0.state == .waiting }
@@ -173,7 +204,7 @@ struct SidebarRows: View {
             Button("Cancel", role: .cancel) { renaming = nil }
             Button("Rename") {
                 let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !title.isEmpty { model.renameThread(row.id, title: title) }
+                if !title.isEmpty { actions.rename(row.id, title) }
                 renaming = nil
             }
         }
@@ -182,15 +213,13 @@ struct SidebarRows: View {
             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
             presenting: deleting
         ) { row in
-            Button("Delete", role: .destructive) { model.deleteThread(row.id) }
+            Button("Delete", role: .destructive) { actions.delete(row.id) }
         } message: { row in
             Text(row.info.branch != nil
                  ? "This removes the thread, its worktree branch (\(row.info.branch!)), and its checkpoint refs."
                  : "This removes the thread and its checkpoint refs.")
         }
     }
-
-    private var severalHosts: Bool { model.hosts.count > 1 }
 
     private func key(_ row: ThreadRow) -> [String] { [row.info.hostId, row.info.projectName] }
 
@@ -204,8 +233,8 @@ struct SidebarRows: View {
     }
 
     @ViewBuilder private func threadButton(_ row: ThreadRow, showProject: Bool) -> some View {
-        let selected = model.selection == row.id
-        Button { model.selection = row.id } label: {
+        let selected = selection == row.id
+        Button { actions.select(row.id) } label: {
             ThreadRowView(row: row, showProject: showProject, showHost: showProject && severalHosts)
                 .padding(.horizontal, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -215,13 +244,13 @@ struct SidebarRows: View {
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .contextMenu {
-            Button(row.pinned ? "Unpin" : "Pin") { model.pinThread(row.id, pinned: !row.pinned) }
+            Button(row.pinned ? "Unpin" : "Pin") { actions.pin(row.id, !row.pinned) }
             Button("Rename…") {
                 renameText = row.title
                 renaming = row
             }
             Button(row.archived ? "Unarchive" : "Archive") {
-                model.archiveThread(row.id, archived: !row.archived)
+                actions.archive(row.id, !row.archived)
             }
             .disabled(row.state != .idle && !row.archived)
             Divider()
@@ -277,15 +306,29 @@ func shortAge(_ unixMs: Int64) -> String {
     }
 }
 
-/// The hosts this Mac is enrolled with, whether each is reachable, and a way to add one.
+/// The hosts this device is enrolled with, whether each is reachable, and a way to add one.
 struct HostList: View {
     @Environment(AppModel.self) private var model
+
+    var body: some View {
+        HostListContent(
+            hosts: model.hosts,
+            onForget: { model.forget(host: $0) },
+            onAddHost: { model.addingHost = true }
+        )
+    }
+}
+
+/// Pure presentation view for the sidebar host footer.
+struct HostListContent: View {
+    let hosts: [HostView]
+    var onForget: (String) -> Void = { _ in }
+    var onAddHost: () -> Void = {}
     @State private var forgetting: HostView?
 
     var body: some View {
-        @Bindable var model = model
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(model.hosts, id: \.id) { host in
+            ForEach(hosts, id: \.id) { host in
                 HStack(spacing: 8) {
                     Circle().fill(color(host.connection.state)).frame(width: 7, height: 7)
                     Text(host.name).font(.callout).lineLimit(1)
@@ -298,7 +341,7 @@ struct HostList: View {
                     Button("Forget \(host.name)…") { forgetting = host }
                 }
             }
-            Button { model.addingHost = true } label: { Label("Add a host…", systemImage: "plus") }
+            Button(action: onAddHost) { Label("Add a host…", systemImage: "plus") }
                 .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14)
@@ -310,7 +353,7 @@ struct HostList: View {
             isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
             presenting: forgetting
         ) { host in
-            Button("Forget", role: .destructive) { model.forget(host: host.id) }
+            Button("Forget", role: .destructive) { onForget(host.id) }
         } message: { _ in
             Text("Its threads leave this \(Platform.deviceKind)'s list; nothing on the host is deleted. To use it again, enroll again.")
         }

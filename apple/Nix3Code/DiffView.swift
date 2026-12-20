@@ -2,13 +2,16 @@ import SwiftUI
 
 /// Under a turn: what it changed, which opens the diff.
 struct ChangesRow: View {
-    let threadId: String
-    let turnId: String
     let changes: ChangesView
+    let loadDiff: () async -> [FileDiffView]?
     @State private var showing = false
+    @State private var files: [FileDiffView]?
 
     var body: some View {
-        Button { showing = true } label: {
+        Button {
+            files = nil
+            showing = true
+        } label: {
             HStack(spacing: 6) {
                 Image(systemName: "doc.on.doc")
                 Text(changes.summary)
@@ -22,17 +25,17 @@ struct ChangesRow: View {
         .buttonStyle(.plain)
         .help("Show what this turn changed")
         .accessibilityIdentifier("turn.changes")
-        .sheet(isPresented: $showing) { TurnDiffView(threadId: threadId, turnId: turnId) }
+        .sheet(isPresented: $showing) {
+            TurnDiffSheet(files: files)
+                .task { files = await loadDiff() ?? [] }
+        }
     }
 }
 
-/// A turn's diff: each file, then its lines.
-struct TurnDiffView: View {
-    @Environment(AppModel.self) private var model
+/// Pure presentation view for a turn's file diffs (used by `TurnDiffView`, `ChangesRow`, and `#Preview`).
+struct TurnDiffSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let threadId: String
-    let turnId: String
-    @State private var files: [FileDiffView]?
+    let files: [FileDiffView]?
 
     var body: some View {
         NavigationStack {
@@ -55,7 +58,19 @@ struct TurnDiffView: View {
             }
         }
         .panelSize(width: 820, height: 640)
-        .task { files = await model.turnDiff(thread: threadId, turn: turnId) ?? [] }
+    }
+}
+
+/// Thin `AppModel` wrapper used by `Snapshot.swift` to render the diff panel alone.
+struct TurnDiffView: View {
+    @Environment(AppModel.self) private var model
+    let threadId: String
+    let turnId: String
+    @State private var files: [FileDiffView]?
+
+    var body: some View {
+        TurnDiffSheet(files: files)
+            .task { files = await model.turnDiff(thread: threadId, turn: turnId) ?? [] }
     }
 }
 
