@@ -8,17 +8,17 @@
 # apple/build/renders/. The app draws its own window into the file, so this needs no
 # permissions and works with the screen locked; popovers and menus are not captured.
 set -euo pipefail
-[ -n "${NIX_CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
+[ -n "${NIX3CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 
 out=apple/build/renders
 work=$(mktemp -d)
 port=7399
-app=apple/DerivedData/Build/Products/Debug/NixCode.app/Contents/MacOS/NixCode
+app=apple/DerivedData/Build/Products/Debug/Nix3Code.app/Contents/MacOS/Nix3Code
 mkdir -p "$out" target
 
 scripts/build-apple >/dev/null
-(cd apple && xcodebuild build -project NixCode.xcodeproj -scheme NixCode -configuration Debug \
+(cd apple && xcodebuild build -project Nix3Code.xcodeproj -scheme Nix3Code -configuration Debug \
   -destination 'platform=macOS,arch=arm64' -derivedDataPath DerivedData -quiet 2>&1 | grep -E "error|warning: " || true)
 cargo build -q -p nc-server --example fixture
 
@@ -44,8 +44,8 @@ done
 # shot <name> <screen> <width> <height> [dark] [panel]
 shot() {
   local name=$1 screen=$2 width=$3 height=$4 dark=${5:-} panel=${6:-}
-  NIX_CODE_PANEL="$panel" NIX_CODE_APP_DATA="$work/app" NIX_CODE_AUTO_ENROLL="127.0.0.1:$port,127.0.0.1:$((port - 1))" NIX_CODE_OPEN="$screen" \
-    NIX_CODE_SNAPSHOT="$PWD/$out/$name.png" NIX_CODE_WINDOW="${width}x${height}" \
+  NIX3CODE_PANEL="$panel" NIX3CODE_APP_DATA="$work/app" NIX3CODE_AUTO_ENROLL="127.0.0.1:$port,127.0.0.1:$((port - 1))" NIX3CODE_OPEN="$screen" \
+    NIX3CODE_SNAPSHOT="$PWD/$out/$name.png" NIX3CODE_WINDOW="${width}x${height}" \
     "$app" ${dark:+-AppleInterfaceStyle Dark} -ApplePersistenceIgnoreState YES >"$work/app.log" 2>&1 &
   app_pid=$!
   wait "$app_pid" || { echo "$name: the app did not write a snapshot" >&2; cat "$work/app.log" >&2; }

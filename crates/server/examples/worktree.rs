@@ -1,7 +1,7 @@
 //! A worktree thread against the real, pinned `claude` on Haiku: it writes a file in its
 //! own worktree, and the turn's snapshot and diff say so.
 //!
-//! nix develop -c cargo run -p nc-server --example worktree -- ~/.nix-code/accounts/recorder
+//! nix develop -c cargo run -p nc-server --example worktree -- ~/.nix3code/accounts/recorder
 
 use std::process::Command;
 use std::sync::Arc;
@@ -39,8 +39,8 @@ async fn main() {
     let cfg = Config {
         home: base.join("home"),
         git,
-        claude: std::env::var("NIX_CODE_CLAUDE")
-            .expect("NIX_CODE_CLAUDE (run inside nix develop)")
+        claude: std::env::var("NIX3CODE_CLAUDE")
+            .expect("NIX3CODE_CLAUDE (run inside nix develop)")
             .into(),
         env: std::env::vars().collect(),
         // Edits need no approval here, so the turn runs on its own.

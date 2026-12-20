@@ -5,6 +5,6 @@ DerivedData/
 xcuserdata/
 .build/
 apple/build/
-apple/NixCode/Generated/
+apple/Nix3Code/Generated/
 apple/.team
 .provable/

@@ -74,11 +74,11 @@
         "rev": "4f0f660cf7a93883786828063679a9d8178e93aa",
         "revCount": 401,
         "type": "git",
-        "url": "ssh://git@github.com/breathe/provable"
+        "url": "https://github.com/breathe/provable"
       },
       "original": {
         "type": "git",
-        "url": "ssh://git@github.com/breathe/provable"
+        "url": "https://github.com/breathe/provable"
       }
     },
     "root": {

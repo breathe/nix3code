@@ -1,6 +1,6 @@
 //! Record the adapter's fixtures against the real, pinned `claude` on Haiku.
 //!
-//! nix develop -c cargo run -p nc-claude --bin record -- --config-dir ~/.nix-code/accounts/recorder [scenario…]
+//! nix develop -c cargo run -p nc-claude --bin record -- --config-dir ~/.nix3code/accounts/recorder [scenario…]
 //!
 //! Writes redacted NDJSON to `crates/claude/fixtures/`. Each scenario checks its own outcome,
 //! so a run that prints "ok" for all of them produced fixtures the tests can replay.
@@ -27,7 +27,7 @@ async fn main() {
             s => only.push(s.to_owned()),
         }
     }
-    let config_dir = config_dir.expect("--config-dir DIR (a signed-in nix-code account directory)");
+    let config_dir = config_dir.expect("--config-dir DIR (a signed-in nix3code account directory)");
     assert!(
         config_dir.is_absolute(),
         "--config-dir must be absolute: it keys the keychain login"

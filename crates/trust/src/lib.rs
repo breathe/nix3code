@@ -1,4 +1,4 @@
-//! nix-code's one trust model. Every request is allowed by a chain of proofs, and each link can
+//! nix3code's one trust model. Every request is allowed by a chain of proofs, and each link can
 //! only narrow what the one before allowed:
 //!
 //! 1. **identity**: `user(..)` in the token's authority block, issued by the server after the
@@ -120,7 +120,7 @@ pub fn unix_now() -> u64 {
 
 // ---------- the server's root key and the tokens it issues ----------
 
-/// The server's Ed25519 root key. Kept as a file in nix-code's home (mode 0600).
+/// The server's Ed25519 root key. Kept as a file in nix3code's home (mode 0600).
 pub struct Authority {
     root: KeyPair,
 }
@@ -293,7 +293,7 @@ pub fn signing_input(
 ) -> Vec<u8> {
     let body_hash: [u8; 32] = Sha256::digest(body).into();
     format!(
-        "nix-code-request-v1\n{method}\n{path}\n{}\n{ts}\n{}\n{}",
+        "nix3code-request-v1\n{method}\n{path}\n{}\n{ts}\n{}\n{}",
         hex::encode(body_hash),
         hex::encode(nonce),
         hex::encode(binding)

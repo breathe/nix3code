@@ -1,4 +1,4 @@
-//! nix-code's domain events and the snapshot types built from them.
+//! nix3code's domain events and the snapshot types built from them.
 //!
 //! Events are the only thing written; every table and every client view is a fold over them.
 //! Thread-scoped events carry their `thread_id` so the log can be filtered per thread.

@@ -6,14 +6,14 @@
 #
 # Screenshots land in apple/build/renders/ios-walk/NN-<step>.png. Works with the screen locked.
 set -euo pipefail
-[ -n "${NIX_CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
+[ -n "${NIX3CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 
 shots="$PWD/apple/build/renders/ios-walk"
 work=$(mktemp -d)
 port=7395
-bundle=dev.nix-code.app
-sim=nix-code-render
+bundle=dev.nix3code.app
+sim=nix3code-render
 rm -rf "$shots" && mkdir -p "$shots"
 
 scripts/build-apple debug ios >/dev/null
@@ -49,8 +49,8 @@ done
 xcrun simctl uninstall "$udid" $bundle 2>/dev/null || true
 
 cd apple
-TEST_RUNNER_NIX_CODE_SERVERS="127.0.0.1:$port,127.0.0.1:$((port - 1))" TEST_RUNNER_NIX_CODE_SHOTS="$shots" \
-  xcodebuild test -project NixCode.xcodeproj -scheme NixCode -configuration Debug \
-  -destination "id=$udid" -derivedDataPath DerivedData -only-testing:NixCodeUITests 2>&1 \
+TEST_RUNNER_NIX3CODE_SERVERS="127.0.0.1:$port,127.0.0.1:$((port - 1))" TEST_RUNNER_NIX3CODE_SHOTS="$shots" \
+  xcodebuild test -project Nix3Code.xcodeproj -scheme Nix3Code -configuration Debug \
+  -destination "id=$udid" -derivedDataPath DerivedData -only-testing:Nix3CodeUITests 2>&1 \
   | grep -E "error:|Test Case|never appeared|still there|\*\* TEST|Executed" || true
 ls "$shots"

@@ -331,7 +331,7 @@ pub mod ops {
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct EnrollStarted {
         pub enrollment_id: String,
-        /// Show this; the owner types it into `nix-code devices approve` on the server.
+        /// Show this; the owner types it into `nix3code devices approve` on the server.
         pub code: String,
     }
 

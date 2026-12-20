@@ -1,9 +1,9 @@
--- Trust state: plain tables, not events. `nix-code devices …` writes them directly, beside a
+-- Trust state: plain tables, not events. `nix3code devices …` writes them directly, beside a
 -- running server, as the local half of enrolment.
 
 CREATE TABLE enrolments (
   id          TEXT PRIMARY KEY,
-  code        TEXT NOT NULL,           -- shown by the app, typed into `nix-code devices approve`
+  code        TEXT NOT NULL,           -- shown by the app, typed into `nix3code devices approve`
   device_key  BLOB NOT NULL,           -- SEC1 P-256
   user        TEXT NOT NULL,           -- the Tailscale login it came from
   label       TEXT NOT NULL,

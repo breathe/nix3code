@@ -524,7 +524,7 @@ fn enroll_start(server: &Server, caller: &Caller, a: ops::EnrollStart) -> Result
         .engine
         .with_store(|s| s.create_enrollment(&enrollment))
         .map_err(store_fail)?;
-    tracing::info!(code = %enrollment.code, label = %enrollment.label, "enrollment waiting: run `nix-code devices approve {}`", enrollment.code);
+    tracing::info!(code = %enrollment.code, label = %enrollment.label, "enrollment waiting: run `nix3code devices approve {}`", enrollment.code);
     ok(ops::EnrollStarted {
         enrollment_id: enrollment.id,
         code: enrollment.code,

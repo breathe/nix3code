@@ -316,11 +316,11 @@ fn the_tailscale_peer_must_be_the_tokens_user() {
         &someone_else,
         &o,
     ));
-    // A tagged node can't stand in for the user, even with nix-code's tag.
+    // A tagged node can't stand in for the user, even with nix3code's tag.
     let tagged = Peer {
         node: "ci.".into(),
         user: None,
-        tags: vec!["tag:nix-code".into()],
+        tags: vec!["tag:nix3code".into()],
     };
     denied(send(
         &c,

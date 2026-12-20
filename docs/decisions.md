@@ -49,7 +49,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 
 - The adapter speaks the `claude` CLI's stream-json control protocol directly: one process per
   session, tolerant parsing, `is_error` checked on every `result`.
-- nix-code's tools reach Claude as an SDK-type MCP server over the control channel; no extra
+- nix3code's tools reach Claude as an SDK-type MCP server over the control channel; no extra
   process.
 - The `claude` version is pinned in Nix; a version mismatch warns. Fixtures are re-recorded with
   cheap Haiku scenarios on every bump. The spike transcripts are the first fixtures.
@@ -60,7 +60,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 
 ## Agent CLIs
 
-- nix-code packages every agent CLI it runs (`claude` now; `codex` and Antigravity with their
+- nix3code packages every agent CLI it runs (`claude` now; `codex` and Antigravity with their
   adapters). Each lives in `nix/agents/<name>/`: a pinned release manifest, a `package.nix`, and
   an `update` script that pins the latest (or a given) release. They are flake packages, so
   they install with `nix profile install` or home-manager, and they are in the dev shell.
@@ -72,9 +72,9 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 
 ## Provider accounts
 
-- nix-code owns every provider login and never uses the global one (`~/.claude`, `~/.codex`,
+- nix3code owns every provider login and never uses the global one (`~/.claude`, `~/.codex`,
   …). A **provider account** is a record (id, provider, label) with its own config directory
-  under nix-code's home, passed to the child (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or the ACP
+  under nix3code's home, passed to the child (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or the ACP
   agent's equivalent). Credentials, sessions and settings for that login live only there.
 - A thread is bound to one account when it starts. Resuming a provider session needs the same
   account (sessions are stored in its config directory), so moving a thread to another account
@@ -95,7 +95,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   login-keychain item per directory, service `Claude Code-credentials-<first 8 hex of
   sha256(dir)>`, account `$USER`; a `.credentials.json` in the directory is the plaintext
   fallback leg. The hash is over the exact string: `/tmp/x`, `/private/tmp/x` and `/private/tmp/x/`
-  are three different logins. So nix-code passes one canonical absolute path per account, always
+  are three different logins. So nix3code passes one canonical absolute path per account, always
   the same, and removing an account runs `claude auth logout` in it before deleting the
   directory. Sessions live in `<dir>/projects`. A fresh directory reports `loggedIn: false` even
   when the global login exists. On Linux the file is read (verified on `max-framework`).
@@ -133,8 +133,8 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   by Git reads `~/.ssh`, and curl reads `~/.netrc`. A user per domain is the step after.
 - Which authorities a session was given is logged by name and chain; it is not yet an
   event in the thread's record.
-- `nix-code domains` lists each domain with whether the machine has its authorities;
-  `nix-code domain run <name> -- <command>` runs a command as its agents would.
+- `nix3code domains` lists each domain with whether the machine has its authorities;
+  `nix3code domain run <name> -- <command>` runs a command as its agents would.
 - Tokens do not carry a domain yet: a device that may start threads may start them in any
   domain. `account.assign`, `domain.set` and `domain.check` are operations like any other.
 - A tailnet is not part of a domain. A server is in one tailnet; another party's work on
@@ -142,15 +142,15 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 
 ## Phase 1
 
-- Crates: `protocol`, `trust`, `store`, `claude`, `server` (the `nix-code` binary, with
-  orchestration as a module until Codex arrives), `client` + `ffi`. Home is `~/.nix-code`.
-- On macOS the server is a launchd user agent (`dev.nix-code.server`), running as the user
+- Crates: `protocol`, `trust`, `store`, `claude`, `server` (the `nix3code` binary, with
+  orchestration as a module until Codex arrives), `client` + `ffi`. Home is `~/.nix3code`.
+- On macOS the server is a launchd user agent (`dev.nix3code.server`), running as the user
   outside the App Sandbox; in development it runs in the foreground with the agent stopped.
-- Install: the flake's `nix-code` package is the server binary with the pinned `claude`'s store
+- Install: the flake's `nix3code` package is the server binary with the pinned `claude`'s store
   path compiled in (no wrapper, so the binary launchd runs is the one that knows its agent).
-  `nix-code service install` writes the launchd plist pointing at that binary, starts it, and
+  `nix3code service install` writes the launchd plist pointing at that binary, starts it, and
   is run again after an upgrade; `service uninstall` removes it and keeps the state. Logs go to
-  `~/.nix-code/logs/server.log`. Linux gets a systemd unit when a Linux server is set up for
+  `~/.nix3code/logs/server.log`. Linux gets a systemd unit when a Linux server is set up for
   real.
 - Wire: one WebSocket on the tailnet, JSON frames. The upgrade and every client→server command
   are signed; commands carry their body as a string so the signature covers the exact bytes.
@@ -169,7 +169,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   Narrowing is still by appended checks, and operations the server doesn't know are refused
   before the policy runs.
 - Enrollment: a device whose Tailscale login matches the server node's owner shows a short code;
-  it is enrolled once `nix-code devices approve <code>` runs on the server host (a local write
+  it is enrolled once `nix3code devices approve <code>` runs on the server host (a local write
   to the store, not a network auth path). Tagged nodes can't enroll as users. Enrollment runs on
   the same WebSocket: without a token, the upgrade checks only the device's proof and that the
   peer is the owner, and the connection may send only `enroll.start` and `enroll.poll`.
@@ -181,11 +181,11 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - Identity in this tailnet: the user's devices sign in as the user (an Apple private-relay
   login); servers like `max-framework` join as `tag:server` through the Google
   workload-identity installer in `nixos-home/infra/tailscale`. The policy there lets members
-  reach everything and lets tagged servers reach nothing, which is all nix-code needs: clients
+  reach everything and lets tagged servers reach nothing, which is all nix3code needs: clients
   connect in, the server only answers, and whois goes to the local daemon. A later
   server-to-server feature would add one narrow grant.
 - A tagged server has no Tailscale user of its own (LocalAPI says `tagged-devices`), so it is
-  given its owner once with `nix-code serve --owner <login>`, kept in `<home>/owner`; a
+  given its owner once with `nix3code serve --owner <login>`, kept in `<home>/owner`; a
   different `--owner` later is refused. Verified with the server on `max-framework` and the
   Mac enrolling over the tailnet.
 - A thread's own agent archiving or settling its thread takes effect when its turn ends. T3 Code
@@ -216,19 +216,19 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   and agent processes. A device enrolls with each host separately; the client core keeps one
   connection per host and shows them as one set of views, each thread, login and project
   carrying its host. Servers never talk to each other, and there is no coordinator. A server
-  names itself with `NIX_CODE_HOST_NAME`, or the machine's host name.
+  names itself with `NIX3CODE_HOST_NAME`, or the machine's host name.
 - Forgetting a host is local: the device drops its connection and token. The server keeps
-  listing the device until `nix-code devices revoke`.
+  listing the device until `nix3code devices revoke`.
 
 ## Worktrees and turn diffs
 
 - A thread can run in a **worktree** of its own (`thread.start` with `worktree`): `git worktree
-  add -b nix-code/<title-slug>-<6 hex>` from what the directory's repository has checked out,
+  add -b nix3code/<title-slug>-<6 hex>` from what the directory's repository has checked out,
   under `<home>/worktrees/<repository>/`. The agent works at the chosen directory's place in
   it; the project, its domain and its main checkout stay as they were. Worktrees are not yet
   removed: that comes with archiving.
 - Every turn is **snapshotted** before it starts and after it ends, as commits on hidden refs
-  (`refs/nix-code/checkpoints/<thread>/<turn>/{before,after}`), never a branch. A snapshot is
+  (`refs/nix3code/checkpoints/<thread>/<turn>/{before,after}`), never a branch. A snapshot is
   built in a copy of the checkout's index (`git add --all`, `write-tree`, `commit-tree`), so
   the user's index, branch and stash are never touched, and only files changed since the
   index was written are read again. Untracked files are in it; ignored ones are not.
@@ -243,14 +243,14 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - A directory in no git repository has no snapshots and no diffs. Only the thread's working
   directory is snapshotted, not its extra directories.
 - `git` is pinned (`gitMinimal`) and compiled into the server like `claude`, never found on
-  `PATH`; `NIX_CODE_GIT` names another in the dev shell.
+  `PATH`; `NIX3CODE_GIT` names another in the dev shell.
 - Not built: restoring a snapshot (rollback), and removing old snapshots.
 
 ## Looking at the app
 
 - `scripts/render-app` draws every screen to `apple/build/renders/` against
   `examples/fixture`: a server with the fake `claude` and canned threads in each state. The app
-  draws its own window into the file (`NIX_CODE_SNAPSHOT`), so it needs no permissions and
+  draws its own window into the file (`NIX3CODE_SNAPSHOT`), so it needs no permissions and
   works with the screen locked. The sidebar's rows go to a second file, because the sidebar's
   glass doesn't draw into a bitmap; popovers and menus aren't captured.
 
@@ -261,17 +261,17 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   bindings) and `app` (Xcode builds the Mac app around `core`; a host check, since Xcode is
   outside Nix). `nix develop -c provable prove` runs what changed; `provable admit --only-judge main`
   judges a commit from those passes. `nix flake check` stays, and is what Linux runs.
-- The `main` target's channel offers `app` on the Mac: the built `NixCode.app`, published to
+- The `main` target's channel offers `app` on the Mac: the built `Nix3Code.app`, published to
   `refs/provable/channel/main` when the gate admits a commit, for a home configuration to
   follow.
 - It also offers `ios`, the iPhone app, built by the checks `core-ios` and `ios` (both host
   checks: Xcode compiles the C for iOS and signs). It is signed for development by the team
-  named in `~/.nix-code/team`, which stays out of the repository; the check fails if the
+  named in `~/.nix3code/team`, which stays out of the repository; the check fails if the
   build was signed by any other team. Its profile holds every phone registered with that
   team. Its build number is derived from what it is built of, so the home configuration
   that puts it on the phones can tell which build each has.
 - The server is offered on the Mac as a build (`server`): `provable prove --builds` builds the
-  `nix-code` package, pushes it with its closure (the pinned `claude`, its wrapper's tools)
+  `nix3code` package, pushes it with its closure (the pinned `claude`, its wrapper's tools)
   to a binary cache and signs it, and the gate admits a commit only when the cache holds it.
   The cache and the signing key belong to the machine, so the dev shell names them
   (`PROVABLE_BINARY_CACHE`); the flake declares only the public keys of the machines that
@@ -285,9 +285,9 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   asks the cache for both.
 - max-framework follows the channel too: its own configuration installs each admitted
   Linux server from the cache and restarts the service once no turn is running
-  (`modules/services/nix-code-server.nix` in the home repository).
+  (`modules/services/nix3code-server.nix` in the home repository).
 - The channel is signed. The `main` target lists the keys allowed to move it
-  (`channelKeys`), the gate signs each channel commit as the authority `nix-code-channel`,
+  (`channelKeys`), the gate signs each channel commit as the authority `nix3code-channel`,
   and a follower pins the same key, so it follows only what this gate admitted. On the Mac
   that gates, the authority is a key its Secure Enclave holds: it signs and is never read,
   and what is on disk is a handle no other machine can use.
@@ -295,7 +295,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - The gate pushes the channel to `origin` (`channelRemote`), a private repository on
   GitHub, so a machine other than the one that gated can follow it. Followers fetch it with
   the SSH key they already hold.
-- `nix-code turns` says how many turns are running and exits 75 when any is, reading the
+- `nix3code turns` says how many turns are running and exits 75 when any is, reading the
   database without migrating it. What installs a new server asks the new build first, so a
   restart never ends a turn.
 - provable is a private repository, so the input is `git+ssh`: the Mac and max-framework each
@@ -314,8 +314,8 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - The simulator has no Secure Enclave. A software key stands in, compiled only for the
   simulator, so no build that can run on a device contains it.
 - `scripts/render-ios` screenshots the app in a headless simulator of its own
-  (`nix-code-render`) against the fixture servers, like `scripts/render-app` for the Mac.
-- `scripts/test-ios` runs a UI test (`apple/NixCodeUITests`) in that simulator: it taps
+  (`nix3code-render`) against the fixture servers, like `scripts/render-app` for the Mac.
+- `scripts/test-ios` runs a UI test (`apple/Nix3CodeUITests`) in that simulator: it taps
   through the list, an approval, the new-thread screen with its menus, folder browser and
   sheets, sends a message and forgets a host, saving a screenshot at each step. This is how
   interaction is checked without a person, and without the Mac's screen being unlocked.
@@ -335,7 +335,7 @@ for required behaviour (`apps/server/src/orchestration-v2/`, mainly `ClaudeAdapt
   interrupt Claude never answers is ended after a grace period (10 s) by killing the session;
   empty thinking blocks are never shown; a graceful shutdown doesn't count toward the cap.
 - **Different on purpose:** T3 Code blocks a continuation when an approval was pending on the
-  cut turn; nix-code continues and lets the model ask again (chosen at the start of phase 1).
+  cut turn; nix3code continues and lets the model ask again (chosen at the start of phase 1).
 - **Deferred:** error classification (auth expiry with a `claude auth login` hint, usage limits,
   API overload codes), rate-limit notices that keep the turn open, steering and queued messages,
   subagent threads, AskUserQuestion and MCP elicitation, "always allow" suggestions, plan mode,

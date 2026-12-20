@@ -27,7 +27,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .thread_name("nix-code-core")
+            .thread_name("nix3code-core")
             .build()
             .expect("tokio runtime")
     })
@@ -257,7 +257,7 @@ impl Core {
     }
 
     /// Stop talking to a host and delete this device's token for it. The server still lists
-    /// the device until it is revoked there (`nix-code devices revoke`).
+    /// the device until it is revoked there (`nix3code devices revoke`).
     pub fn forget_host(&self, host_id: String) {
         let _rt = runtime().enter();
         let host = {
@@ -557,7 +557,7 @@ pub struct PendingEnrollment {
 
 #[uniffi::export]
 impl PendingEnrollment {
-    /// Show this; the owner runs `nix-code devices approve <code>` on the server.
+    /// Show this; the owner runs `nix3code devices approve <code>` on the server.
     pub fn code(&self) -> String {
         self.code.clone()
     }

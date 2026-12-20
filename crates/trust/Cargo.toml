@@ -1,6 +1,6 @@
 [package]
 name = "nc-trust"
-description = "nix-code's one trust model: device-bound Biscuit tokens, signed requests, one policy"
+description = "nix3code's one trust model: device-bound Biscuit tokens, signed requests, one policy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

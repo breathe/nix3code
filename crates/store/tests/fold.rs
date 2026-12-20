@@ -45,7 +45,7 @@ fn batches() -> Vec<Vec<Event>> {
             add_dirs: vec![],
             worktree: Some(Worktree {
                 path: "/wt/two".into(),
-                branch: "nix-code/two-abc123".into(),
+                branch: "nix3code/two-abc123".into(),
                 base: "c0".into(),
             }),
         }],

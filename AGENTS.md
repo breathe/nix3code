@@ -1,4 +1,4 @@
-# nix-code
+# nix3code
 
 A coding-agent environment: a Rust server that runs agent CLIs (Claude Code, Codex, ACP agents)
 on your machines, and native clients (SwiftUI on macOS and iOS, GPUI on Linux) that talk to it
@@ -18,7 +18,7 @@ Minimal, solid, opinionated. Do not add machinery the current phase doesn't need
   input.
 - **Fast dev cycles.** Keep crates small, keep Swift free of logic, keep builds incremental.
 - **Xcode project** uses the JSON `.xcproj` format with synchronized folders. No fastlane.
-- **Runs beside T3 Code.** Never read or write `~/.t3`; nix-code's state lives in its own home.
+- **Runs beside T3 Code.** Never read or write `~/.t3`; nix3code's state lives in its own home.
 
 ## Reference
 

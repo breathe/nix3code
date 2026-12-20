@@ -1,4 +1,4 @@
-//! nix-code's client core, shared by every app: it enrolls the device, keeps one signed
+//! nix3code's client core, shared by every app: it enrolls the device, keeps one signed
 //! WebSocket to the server (reconnecting as needed), holds the shell and open threads, folds
 //! events and streamed text into them, and tells the app when a view changed. Apps render
 //! what [`Client::shell`] and [`Client::thread`] return and call the command methods.
@@ -165,7 +165,7 @@ impl Client {
     }
 
     /// Start enrolling with the server at `server` (`host:port`). Show the returned code; the
-    /// owner approves it on the server with `nix-code devices approve <code>`. Then call
+    /// owner approves it on the server with `nix3code devices approve <code>`. Then call
     /// [`Enrollment::wait`].
     pub async fn enroll(&self, server: &str, label: &str) -> Result<Enrollment> {
         let handle = conn::connect(server, self.inner.key.clone(), None, None).await?;

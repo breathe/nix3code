@@ -134,11 +134,11 @@ impl Git {
             .ok()
             .filter(|h| !h.is_empty());
         let mut c = self.command(&top);
-        c.args(["commit-tree", &tree, "-m", "nix-code checkpoint"])
-            .env("GIT_AUTHOR_NAME", "nix-code")
-            .env("GIT_AUTHOR_EMAIL", "nix-code@localhost")
-            .env("GIT_COMMITTER_NAME", "nix-code")
-            .env("GIT_COMMITTER_EMAIL", "nix-code@localhost");
+        c.args(["commit-tree", &tree, "-m", "nix3code checkpoint"])
+            .env("GIT_AUTHOR_NAME", "nix3code")
+            .env("GIT_AUTHOR_EMAIL", "nix3code@localhost")
+            .env("GIT_COMMITTER_NAME", "nix3code")
+            .env("GIT_COMMITTER_EMAIL", "nix3code@localhost");
         if let Some(head) = &head {
             c.args(["-p", head]);
         }

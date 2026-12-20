@@ -5,22 +5,22 @@ import SwiftUI
 /// For `scripts/render-app`: draw the window into a PNG and quit. The app draws itself, so
 /// this works with the screen locked and needs no screen-recording permission.
 ///
-///   NIX_CODE_SNAPSHOT=<file.png>   where to write
-///   NIX_CODE_WINDOW=<w>x<h>        the window's size in points
-///   NIX_CODE_PANEL=folders|login|host|diff   draw that popover or sheet alone, in place of the window
+///   NIX3CODE_SNAPSHOT=<file.png>   where to write
+///   NIX3CODE_WINDOW=<w>x<h>        the window's size in points
+///   NIX3CODE_PANEL=folders|login|host|diff   draw that popover or sheet alone, in place of the window
 @MainActor
 enum Snapshot {
     static func scheduleIfAsked() {
         let env = ProcessInfo.processInfo.environment
-        guard let path = env["NIX_CODE_SNAPSHOT"] else { return }
-        let size = env["NIX_CODE_WINDOW"]?.split(separator: "x").compactMap { Double($0) } ?? []
+        guard let path = env["NIX3CODE_SNAPSHOT"] else { return }
+        let size = env["NIX3CODE_WINDOW"]?.split(separator: "x").compactMap { Double($0) } ?? []
         Task {
             // Let the connection, the thread and the layout settle.
             try? await Task.sleep(for: .seconds(1.5))
             guard let window = NSApp.windows.first(where: { $0.contentView != nil && $0.frame.height > 200 }) else { exit(1) }
             if size.count == 2 { window.setFrame(NSRect(x: 60, y: 60, width: size[0], height: size[1]), display: true) }
             try? await Task.sleep(for: .seconds(2))
-            if let panel = env["NIX_CODE_PANEL"], !panel.isEmpty {
+            if let panel = env["NIX3CODE_PANEL"], !panel.isEmpty {
                 await drawPanel(panel, to: path)
                 exit(0)
             }

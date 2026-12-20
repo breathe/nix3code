@@ -18,7 +18,7 @@ fn setup() -> Vec<Event> {
             account_id: "a".into(),
             provider: "claude".into(),
             label: "Personal".into(),
-            config_dir: "/home/me/.nix-code/accounts/a".into(),
+            config_dir: "/home/me/.nix3code/accounts/a".into(),
         },
         Event::ThreadCreated {
             thread_id: T.into(),

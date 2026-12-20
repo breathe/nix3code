@@ -1,7 +1,7 @@
 //! The restart path against the real, pinned `claude` on Haiku: start a turn, kill the
 //! server mid-turn (dropping the engine kills the child, like a crash), then recover.
 //!
-//! nix develop -c cargo run -p nc-server --example restart -- ~/.nix-code/accounts/recorder
+//! nix develop -c cargo run -p nc-server --example restart -- ~/.nix3code/accounts/recorder
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,8 +23,8 @@ async fn main() {
         let cfg = Config {
             home: base.join("home"),
             git: nc_server::testkit::git(),
-            claude: std::env::var("NIX_CODE_CLAUDE")
-                .expect("NIX_CODE_CLAUDE (run inside nix develop)")
+            claude: std::env::var("NIX3CODE_CLAUDE")
+                .expect("NIX3CODE_CLAUDE (run inside nix develop)")
                 .into(),
             env: std::env::vars().collect(),
             permission_mode: "default".into(),

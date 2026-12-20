@@ -3,13 +3,13 @@
 #
 #   scripts/run-ios [device name]     default: the first connected iPhone
 #
-# Signing: the development team id comes from $NIX_CODE_TEAM or the untracked file
+# Signing: the development team id comes from $NIX3CODE_TEAM or the untracked file
 # apple/.team, so it stays out of the repo. Xcode manages the profile.
 set -euo pipefail
-[ -n "${NIX_CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
+[ -n "${NIX3CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 
-team=${NIX_CODE_TEAM:-$(cat apple/.team 2>/dev/null || true)}
+team=${NIX3CODE_TEAM:-$(cat apple/.team 2>/dev/null || true)}
 [ -n "$team" ] || { echo "run-ios: put your development team id in apple/.team" >&2; exit 1; }
 
 devices=$(mktemp)
@@ -33,12 +33,12 @@ read -r udid id name <<<"$device"
 echo "building for $name"
 
 scripts/build-apple debug ios >/dev/null
-(cd apple && xcodebuild build -project NixCode.xcodeproj -scheme NixCode -configuration Debug \
+(cd apple && xcodebuild build -project Nix3Code.xcodeproj -scheme Nix3Code -configuration Debug \
   -destination "id=$udid" -derivedDataPath DerivedData -quiet \
   -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
   CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY="Apple Development" DEVELOPMENT_TEAM="$team")
 
-app=apple/DerivedData/Build/Products/Debug-iphoneos/NixCode.app
+app=apple/DerivedData/Build/Products/Debug-iphoneos/Nix3Code.app
 xcrun devicectl device install app --device "$id" "$app" >/dev/null
-xcrun devicectl device process launch --device "$id" --terminate-existing dev.nix-code.app >/dev/null
+xcrun devicectl device process launch --device "$id" --terminate-existing dev.nix3code.app >/dev/null
 echo "launched on $name"

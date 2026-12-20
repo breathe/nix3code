@@ -10,9 +10,9 @@ final class Walkthrough: XCTestCase {
 
     override func setUp() {
         continueAfterFailure = false
-        app.launchEnvironment["NIX_CODE_AUTO_ENROLL"] = env["NIX_CODE_SERVERS"] ?? ""
+        app.launchEnvironment["NIX3CODE_AUTO_ENROLL"] = env["NIX3CODE_SERVERS"] ?? ""
         // On the Mac, a scratch data directory: never the user's own enrollments.
-        if let data = env["NIX_CODE_APP_DATA"] { app.launchEnvironment["NIX_CODE_APP_DATA"] = data }
+        if let data = env["NIX3CODE_APP_DATA"] { app.launchEnvironment["NIX3CODE_APP_DATA"] = data }
         app.launch()
     }
 
@@ -259,10 +259,10 @@ final class Walkthrough: XCTestCase {
     }
     #endif
 
-    /// Saves the screen as `<NIX_CODE_SHOTS>/NN-name.png`.
+    /// Saves the screen as `<NIX3CODE_SHOTS>/NN-name.png`.
     private func shot(_ name: String) {
         step += 1
-        guard let dir = env["NIX_CODE_SHOTS"] else { return }
+        guard let dir = env["NIX3CODE_SHOTS"] else { return }
         let file = URL(fileURLWithPath: dir).appendingPathComponent(String(format: "%02d-%@.png", step, name))
         // On the Mac only the app's own window: never the rest of the screen.
         #if os(macOS)

@@ -51,7 +51,7 @@ async fn main() {
             )
             .unwrap();
             println!(
-                "code {}  (run: nix-code devices approve {})",
+                "code {}  (run: nix3code devices approve {})",
                 started.code, started.code
             );
             loop {

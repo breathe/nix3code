@@ -15,7 +15,7 @@ use nc_protocol::{Domain, DomainAuthority};
 use provable_trust::{Acquired, Delivery, Given, Routes};
 
 /// The variable an agent can read to know its domain.
-pub const NAME: &str = "NIX_CODE_DOMAIN";
+pub const NAME: &str = "NIX3CODE_DOMAIN";
 
 /// The variable, in the login shell's environment, that names the machine's routes file:
 /// the one provable reads too.

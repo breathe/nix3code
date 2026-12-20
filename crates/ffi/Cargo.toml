@@ -1,6 +1,6 @@
 [package]
 name = "nc-ffi"
-description = "The UniFFI surface of nix-code's client core, for the Swift apps"
+description = "The UniFFI surface of nix3code's client core, for the Swift apps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

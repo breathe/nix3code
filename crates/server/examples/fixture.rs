@@ -192,7 +192,7 @@ async fn worktree_thread(w: &World, repo: &Path, account: &str) {
     std::fs::write(repo.join("crates/store/src/lib.rs"), STORE_BEFORE).unwrap();
     std::fs::write(
         repo.join("README.md"),
-        "# nix-code\n\nA coding-agent environment.\n",
+        "# nix3code\n\nA coding-agent environment.\n",
     )
     .unwrap();
     git(repo, &["init", "--quiet", "--initial-branch=main"]);
@@ -231,7 +231,7 @@ async fn worktree_thread(w: &World, repo: &Path, account: &str) {
     std::fs::write(wt.join("crates/store/src/lib.rs"), STORE_AFTER).unwrap();
     std::fs::write(
         wt.join("README.md"),
-        "# nix-code\n\nA coding-agent environment: a Rust server and native clients.\n",
+        "# nix3code\n\nA coding-agent environment: a Rust server and native clients.\n",
     )
     .unwrap();
     std::fs::create_dir_all(wt.join("crates/store/tests")).unwrap();
@@ -292,9 +292,9 @@ async fn populate(w: &World, src: &Path) {
         std::fs::create_dir_all(&d).unwrap();
         d
     };
-    let (nix_code, website, notes) = (dir("nix-code"), dir("website"), dir("notes"));
+    let (nix3code, website, notes) = (dir("nix3code"), dir("website"), dir("notes"));
     for sub in ["crates", "apple", "docs", "scripts"] {
-        std::fs::create_dir_all(nix_code.join(sub)).unwrap();
+        std::fs::create_dir_all(nix3code.join(sub)).unwrap();
     }
     let work = w.engine.add_account("work", None).unwrap();
     let home = w.engine.add_account("home", None).unwrap();
@@ -333,7 +333,7 @@ async fn populate(w: &World, src: &Path) {
         (&notes, &home, "Summarize this week's notes"),
         (&website, &home, "Why is the build slow on CI?"),
         (&website, &work, "Update the pricing page copy"),
-        (&nix_code, &work, "Bump claude to the latest release"),
+        (&nix3code, &work, "Bump claude to the latest release"),
     ] {
         let id = w
             .finished(
@@ -352,7 +352,7 @@ async fn populate(w: &World, src: &Path) {
     // A command left running that finishes after the turn: the agent starts a turn itself.
     let t = w
         .finished(
-            &nix_code,
+            &nix3code,
             &work,
             "sonnet",
             "Run the test suite in the background",
@@ -378,7 +378,7 @@ async fn populate(w: &World, src: &Path) {
     // A long, rich reply.
     let t = w
         .finished(
-            &nix_code,
+            &nix3code,
             &work,
             "opus",
             "Explain how the event store works",
@@ -393,7 +393,7 @@ async fn populate(w: &World, src: &Path) {
     // Tool calls, a second turn, and a failure.
     let t = w
         .finished(
-            &nix_code,
+            &nix3code,
             &work,
             "haiku",
             "Fix the flaky enrollment test",
@@ -435,17 +435,17 @@ async fn populate(w: &World, src: &Path) {
     w.idle(&t).await;
 
     // Waiting on an approval, with a second directory.
-    let extra = nix_code.join("docs").to_string_lossy().into_owned();
+    let extra = nix3code.join("docs").to_string_lossy().into_owned();
     let t = w
         .begin(
-            &nix_code,
+            &nix3code,
             &[extra],
             &work,
             "fable",
             "Install the server as a launchd service",
             vec![
                 Step::Text("The plist is written. Loading it needs your say-so.".into()),
-                tool("Bash", json!({"command": "launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.nix-code.server.plist", "description": "Load the launchd agent"})),
+                tool("Bash", json!({"command": "launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.nix3code.server.plist", "description": "Load the launchd agent"})),
                 Step::Text("Loaded.".into()),
             ],
         )
@@ -454,7 +454,7 @@ async fn populate(w: &World, src: &Path) {
 
     // Still running.
     w.begin(
-        &nix_code,
+        &nix3code,
         &[],
         &home,
         "opus",
@@ -491,7 +491,7 @@ async fn main() {
     unsafe {
         std::env::set_var("HOME", &home);
         if let Some(name) = a.get(2) {
-            std::env::set_var("NIX_CODE_HOST_NAME", name);
+            std::env::set_var("NIX3CODE_HOST_NAME", name);
         }
     }
     let fake = Fake::default();

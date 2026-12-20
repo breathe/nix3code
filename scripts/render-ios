@@ -7,18 +7,18 @@
 # A screen is a thread title prefix, `+` for the new-thread draft, or `list`. Images land in
 # apple/build/renders/ios-<name>.png.
 set -euo pipefail
-[ -n "${NIX_CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
+[ -n "${NIX3CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 
 out=apple/build/renders
 work=$(mktemp -d)
 port=7397
-bundle=dev.nix-code.app
-sim=nix-code-render
+bundle=dev.nix3code.app
+sim=nix3code-render
 mkdir -p "$out"
 
 scripts/build-apple debug ios >/dev/null
-(cd apple && xcodebuild build -project NixCode.xcodeproj -scheme NixCode -configuration Debug \
+(cd apple && xcodebuild build -project Nix3Code.xcodeproj -scheme Nix3Code -configuration Debug \
   -destination 'generic/platform=iOS Simulator' -derivedDataPath DerivedData -quiet 2>&1 | grep -E "error|warning: " || true)
 cargo build -q -p nc-server --example fixture
 
@@ -50,15 +50,15 @@ done
 
 # A fresh install each run: the fixture servers are new, so old enrollments mean nothing.
 xcrun simctl uninstall "$udid" $bundle 2>/dev/null || true
-xcrun simctl install "$udid" apple/DerivedData/Build/Products/Debug-iphonesimulator/NixCode.app
+xcrun simctl install "$udid" apple/DerivedData/Build/Products/Debug-iphonesimulator/Nix3Code.app
 
 # shot <name> <screen> [dark]
 shot() {
   local name=$1 screen=$2 dark=${3:-}
   xcrun simctl ui "$udid" appearance "${dark:-light}" >/dev/null
   xcrun simctl terminate "$udid" $bundle 2>/dev/null || true
-  SIMCTL_CHILD_NIX_CODE_AUTO_ENROLL="127.0.0.1:$port,127.0.0.1:$((port - 1))" \
-    SIMCTL_CHILD_NIX_CODE_OPEN="$([ "$screen" = list ] || echo "$screen")" \
+  SIMCTL_CHILD_NIX3CODE_AUTO_ENROLL="127.0.0.1:$port,127.0.0.1:$((port - 1))" \
+    SIMCTL_CHILD_NIX3CODE_OPEN="$([ "$screen" = list ] || echo "$screen")" \
     xcrun simctl launch "$udid" $bundle >/dev/null
   sleep 5
   xcrun simctl io "$udid" screenshot "$out/ios-$name.png" >/dev/null 2>&1

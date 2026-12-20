@@ -1,6 +1,6 @@
 // Draws the app icon and writes every size the asset catalog wants: the macOS sizes on their
 // plate, and one full-bleed 1024 for iOS (which rounds the corners itself).
-// Usage: swift scripts/make-icon.swift apple/NixCode/Assets.xcassets/AppIcon.appiconset
+// Usage: swift scripts/make-icon.swift apple/Nix3Code/Assets.xcassets/AppIcon.appiconset
 import AppKit
 
 let out = URL(fileURLWithPath: CommandLine.arguments[1])

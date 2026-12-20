@@ -189,7 +189,7 @@ async fn a_turn_records_what_it_changed_and_nothing_else() {
         " M a.txt\n?? b.txt\n?? before.txt\n"
     );
     // The snapshots are kept on hidden refs, not branches.
-    let refs = w.git(&["for-each-ref", "--format=%(refname)", "refs/nix-code"]);
+    let refs = w.git(&["for-each-ref", "--format=%(refname)", "refs/nix3code"]);
     assert_eq!(refs.lines().count(), 2, "{refs}");
     assert_eq!(w.git(&["branch", "--format=%(refname:short)"]), "main\n");
 
@@ -218,7 +218,7 @@ async fn a_worktree_thread_works_on_its_own_branch() {
     let thread = e.thread(&t).unwrap().unwrap().thread;
     let wt = thread.worktree.expect("a worktree");
     assert!(
-        wt.branch.starts_with("nix-code/fix-the-build-"),
+        wt.branch.starts_with("nix3code/fix-the-build-"),
         "{}",
         wt.branch
     );

@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct NixCodeApp: App {
+struct Nix3CodeApp: App {
     @State private var model = AppModel.shared
 
     #if os(macOS)
@@ -9,7 +9,7 @@ struct NixCodeApp: App {
     #endif
 
     var body: some Scene {
-        WindowGroup("nix-code") {
+        WindowGroup("nix3code") {
             RootView()
                 .environment(model)
                 #if os(macOS)

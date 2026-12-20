@@ -1,5 +1,5 @@
 {
-  description = "nix-code: a coding-agent environment with native clients";
+  description = "nix3code: a coding-agent environment with native clients";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   # nixpkgs' rustc ships std for the host only; fenix adds the iOS std libraries.
@@ -8,10 +8,9 @@
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
-  # Checks with evidence, and the gate main must pass: see docs/decisions.md, "provable". The
-  # repository is private, so it is fetched over SSH with the key each machine already has.
+  # Checks with evidence, and the gate main must pass: see docs/decisions.md, "provable".
   inputs.provable = {
-    url = "git+ssh://git@github.com/breathe/provable";
+    url = "git+https://github.com/breathe/provable";
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
@@ -43,7 +42,7 @@
           )
         );
 
-      # Agent CLIs pinned by nix-code, each in nix/agents/<name> with an `update` script.
+      # Agent CLIs pinned by nix3code, each in nix/agents/<name> with an `update` script.
       agents = pkgs: {
         claude = pkgs.callPackage ./nix/agents/claude/package.nix { };
       };
@@ -132,7 +131,7 @@
           everyCargo = ''
             export CARGO_HOME="$TMPDIR/cargo" CARGO_NET_OFFLINE=true
             mkdir -p "$CARGO_HOME"
-            stable="$CARGO_TARGET_DIR/nix-code-vendor"
+            stable="$CARGO_TARGET_DIR/nix3code-vendor"
             mkdir -p "$stable/.from"
             for crate in ${vendor}/*; do
               [ -d "$crate" ] || continue
@@ -154,7 +153,7 @@
             sed "s|directory = \"cargo-vendor-dir\"|directory = \"$stable\"|" \
               ${vendor}/.cargo/config.toml > "$CARGO_HOME/config.toml"
           '';
-          core = pkgs.writeShellScript "nix-code-core" ''
+          core = pkgs.writeShellScript "nix3code-core" ''
             set -euo pipefail
             ${everyCargo}
             target=aarch64-apple-darwin
@@ -172,25 +171,25 @@
           appSource = nixpkgs.lib.fileset.toSource {
             root = ./apple;
             fileset = nixpkgs.lib.fileset.unions [
-              ./apple/NixCode
-              ./apple/NixCodeUITests
-              ./apple/NixCode.xcodeproj/project.xcproj
+              ./apple/Nix3Code
+              ./apple/Nix3CodeUITests
+              ./apple/Nix3Code.xcodeproj/project.xcproj
             ];
           };
-          app = pkgs.writeShellScript "nix-code-app" ''
+          app = pkgs.writeShellScript "nix3code-app" ''
             set -euo pipefail
-            mkdir -p build NixCode/Generated
-            cp "$CORE/nc_ffi.swift" NixCode/Generated/nc_ffi.swift
+            mkdir -p build Nix3Code/Generated
+            cp "$CORE/nc_ffi.swift" Nix3Code/Generated/nc_ffi.swift
             /usr/bin/xcodebuild -create-xcframework -library "$CORE/libnc_ffi.a" \
-              -headers "$CORE/headers" -output build/NixCodeCore.xcframework >/dev/null
-            /usr/bin/xcodebuild build -project NixCode.xcodeproj -scheme NixCode \
+              -headers "$CORE/headers" -output build/Nix3CodeCore.xcframework >/dev/null
+            /usr/bin/xcodebuild build -project Nix3Code.xcodeproj -scheme Nix3Code \
               -configuration Release -destination 'platform=macOS,arch=arm64' \
               -derivedDataPath "$TMPDIR/derived" -quiet
-            cp -R "$TMPDIR/derived/Build/Products/Release/NixCode.app" "$OUT/NixCode.app"
+            cp -R "$TMPDIR/derived/Build/Products/Release/Nix3Code.app" "$OUT/Nix3Code.app"
           '';
           # The same core for an iPhone. A host check: the C in its dependencies is compiled
           # for iOS by Xcode's compiler, which only the machine has; cargo is still the pinned one.
-          coreIos = pkgs.writeShellScript "nix-code-core-ios" ''
+          coreIos = pkgs.writeShellScript "nix3code-core-ios" ''
             set -euo pipefail
             export PATH="${toolchainFor pkgs}/bin:$PATH"
             ${everyCargo}
@@ -206,33 +205,33 @@
             cp "$TMPDIR/gen/nc_ffiFFI.modulemap" "$OUT/headers/nc_ffiFFI/module.modulemap"
           '';
           # The iPhone app, signed for the phones registered with the development team. The team
-          # id stays out of the repository: it is read from ~/.nix-code/team. The build number is
+          # id stays out of the repository: it is read from ~/.nix3code/team. The build number is
           # derived from what the app is built of, so a phone's installed build says which it has.
-          ios = pkgs.writeShellScript "nix-code-ios" ''
+          ios = pkgs.writeShellScript "nix3code-ios" ''
             set -euo pipefail
             export USER="''${USER:-$(/usr/bin/id -un)}" LOGNAME="''${LOGNAME:-$(/usr/bin/id -un)}"
-            team=$(cat "$HOME/.nix-code/team" 2>/dev/null || true)
-            [ -n "$team" ] || { echo "put your development team id in ~/.nix-code/team" >&2; exit 1; }
-            mkdir -p build NixCode/Generated
-            cp "$CORE/nc_ffi.swift" NixCode/Generated/nc_ffi.swift
-            hash=$( (/usr/bin/find NixCode NixCode.xcodeproj -type f -print0 | LC_ALL=C /usr/bin/sort -z \
+            team=$(cat "$HOME/.nix3code/team" 2>/dev/null || cat "$HOME/.nix-code/team" 2>/dev/null || true)
+            [ -n "$team" ] || { echo "put your development team id in ~/.nix3code/team" >&2; exit 1; }
+            mkdir -p build Nix3Code/Generated
+            cp "$CORE/nc_ffi.swift" Nix3Code/Generated/nc_ffi.swift
+            hash=$( (/usr/bin/find Nix3Code Nix3Code.xcodeproj -type f -print0 | LC_ALL=C /usr/bin/sort -z \
               | /usr/bin/xargs -0 /usr/bin/shasum -a 256; /usr/bin/shasum -a 256 < "$CORE/libnc_ffi.a") \
               | /usr/bin/shasum -a 256 | /usr/bin/cut -c1-7)
             version=$((16#$hash))
             /usr/bin/xcodebuild -create-xcframework -library "$CORE/libnc_ffi.a" \
-              -headers "$CORE/headers" -output build/NixCodeCore.xcframework >/dev/null
-            /usr/bin/xcodebuild build -project NixCode.xcodeproj -scheme NixCode \
+              -headers "$CORE/headers" -output build/Nix3CodeCore.xcframework >/dev/null
+            /usr/bin/xcodebuild build -project Nix3Code.xcodeproj -scheme Nix3Code \
               -configuration Release -destination 'generic/platform=iOS' \
               -derivedDataPath "$TMPDIR/derived" -allowProvisioningUpdates \
               CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY="Apple Development" \
               DEVELOPMENT_TEAM="$team" CURRENT_PROJECT_VERSION="$version" -quiet
-            app="$TMPDIR/derived/Build/Products/Release-iphoneos/NixCode.app"
+            app="$TMPDIR/derived/Build/Products/Release-iphoneos/Nix3Code.app"
             # Signed by that team and no other, whatever identities the keychain holds.
             signed=$(/usr/bin/security cms -D -i "$app/embedded.mobileprovision" \
               | /usr/bin/plutil -extract TeamIdentifier.0 raw -o - -)
-            [ "$signed" = "$team" ] || { echo "signed by team $signed, not the one in ~/.nix-code/team" >&2; exit 1; }
-            /usr/bin/ditto "$app" "$OUT/NixCode.app"
-            echo "NixCode for iPhone, build $version"
+            [ "$signed" = "$team" ] || { echo "signed by team $signed, not the one in ~/.nix3code/team" >&2; exit 1; }
+            /usr/bin/ditto "$app" "$OUT/Nix3Code.app"
+            echo "Nix3Code for iPhone, build $version"
           '';
         in
         {
@@ -309,24 +308,24 @@
           // args
         );
 
-      # The `nix-code` binary, with the pinned agent's store path compiled in: installing it
+      # The `nix3code` binary, with the pinned agent's store path compiled in: installing it
       # brings its own `claude`, and nothing on the host's PATH is ever used.
       server =
         pkgs:
         workspaceFor pkgs {
-          pname = "nix-code";
+          pname = "nix3code";
           cargoBuildFlags = [
             "-p"
             "nc-server"
             "--bin"
-            "nix-code"
+            "nix3code"
           ];
-          NIX_CODE_PINNED_CLAUDE = "${(agents pkgs).claude}/bin/claude";
+          NIX3CODE_PINNED_CLAUDE = "${(agents pkgs).claude}/bin/claude";
           # And the git it makes worktrees and turn snapshots with.
-          NIX_CODE_PINNED_GIT = "${pkgs.gitMinimal}/bin/git";
+          NIX3CODE_PINNED_GIT = "${pkgs.gitMinimal}/bin/git";
           # `nix flake check` runs the tests.
           doCheck = false;
-          meta.mainProgram = "nix-code";
+          meta.mainProgram = "nix3code";
         };
     in
     {
@@ -334,8 +333,8 @@
         pkgs:
         agents pkgs
         // rec {
-          nix-code = server pkgs;
-          default = nix-code;
+          nix3code = server pkgs;
+          default = nix3code;
         }
       );
 
@@ -344,7 +343,7 @@
         {
           # The whole workspace: build, test, clippy (warnings are errors) and rustfmt.
           workspace = workspaceFor pkgs {
-            pname = "nix-code-workspace";
+            pname = "nix3code-workspace";
             nativeCheckInputs = [ pkgs.gitMinimal ];
             # The listener's tests bind 127.0.0.1.
             __darwinAllowLocalNetworking = true;
@@ -354,7 +353,7 @@
             '';
             installPhase = "touch $out";
           };
-          nix-code = server pkgs;
+          nix3code = server pkgs;
         }
         // agents pkgs
       );
@@ -427,6 +426,7 @@
         # The gate signs the channel's commit as this authority, and a follower pins the key:
         # only what this gate admitted is followed. The gating Mac has it as a key its Secure
         # Enclave holds (its routes file says so); the key never exists as a file.
+        # Kept as `nix-code-channel` until a renamed hardware key is endorsed in nixos-home.
         channelAuthority = "nix-code-channel";
         channelKeys = [
           "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNDRDzlchwPhbrT5u12fAlJ9aqyqqJjmX1PbpBwvOJK+KlJK7AMYXIa1ijEZ0xuTcq1xSVD2FJAV0SmofBWwVWM="
@@ -488,10 +488,10 @@
             # PROVABLE_AUTHORITIES). Nothing here is worked out on entering the shell: the
             # shell is declared, so provable's shell hook can load it.
             PROVABLE_BINARY_CACHE = "s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache";
-            NIX_CODE_DEV_SHELL = "1";
+            NIX3CODE_DEV_SHELL = "1";
             # The pinned agent the dev server runs, by store path (never a PATH lookup).
-            NIX_CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
-            NIX_CODE_GIT = "${pkgs.gitMinimal}/bin/git";
+            NIX3CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
+            NIX3CODE_GIT = "${pkgs.gitMinimal}/bin/git";
           };
         }
       );

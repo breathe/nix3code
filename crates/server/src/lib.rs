@@ -1,4 +1,4 @@
-//! The nix-code server: `engine` turns commands into events and runs provider sessions;
+//! The nix3code server: `engine` turns commands into events and runs provider sessions;
 //! `listener` serves clients over the tailnet; `tailnet` asks Tailscale who they are.
 
 pub mod domain;

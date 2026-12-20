@@ -1,6 +1,6 @@
 [package]
 name = "nc-store"
-description = "nix-code's event log and projections on SQLite"
+description = "nix3code's event log and projections on SQLite"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -54,7 +54,7 @@ impl SpawnConfig {
             &self.permission_mode,
             "--model",
             &self.model,
-            // Only the MCP servers nix-code passes (none yet), never a project's .mcp.json.
+            // Only the MCP servers nix3code passes (none yet), never a project's .mcp.json.
             "--strict-mcp-config",
             "--mcp-config",
             r#"{"mcpServers":{}}"#,
@@ -132,7 +132,7 @@ mod tests {
             claude: "/nix/store/x-claude/bin/claude".into(),
             cwd: "/tmp".into(),
             add_dirs: vec!["/src/lib".into()],
-            config_dir: "/Users/me/.nix-code/accounts/a".into(),
+            config_dir: "/Users/me/.nix3code/accounts/a".into(),
             model: "haiku".into(),
             permission_mode: "default".into(),
             start: Start::Resume {
@@ -152,6 +152,6 @@ mod tests {
             .filter(|(k, _)| *k == "CLAUDE_CONFIG_DIR")
             .collect();
         assert_eq!(dir.len(), 1);
-        assert_eq!(dir[0].1.unwrap(), "/Users/me/.nix-code/accounts/a");
+        assert_eq!(dir[0].1.unwrap(), "/Users/me/.nix3code/accounts/a");
     }
 }

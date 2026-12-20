@@ -1,5 +1,5 @@
 //! The listener end to end: a WebSocket client enrolls, is approved through the store (as
-//! `nix-code devices approve` does), reconnects with its token and runs a thread; and every
+//! `nix3code devices approve` does), reconnects with its token and runs a thread; and every
 //! link of the chain refuses what it should.
 
 use std::net::SocketAddr;
@@ -240,7 +240,7 @@ async fn enroll(w: &World) -> (FileKey, String) {
     let status: ops::EnrollStatus =
         serde_json::from_value(c.call("enroll.poll", poll.clone()).await.unwrap()).unwrap();
     assert_eq!(status, ops::EnrollStatus::Pending);
-    // The owner runs `nix-code devices approve <code>` on the server.
+    // The owner runs `nix3code devices approve <code>` on the server.
     w.engine
         .with_store(|s| s.approve_enrollment(&started.code, now_ms()))
         .unwrap()
@@ -396,7 +396,7 @@ async fn refusals() {
     *w.peer.0.lock().unwrap() = Peer {
         node: "ci.".into(),
         user: None,
-        tags: vec!["tag:nix-code".into()],
+        tags: vec!["tag:nix3code".into()],
     };
     assert_eq!(
         connect(w.addr, FileKey::generate(), None).await.err(),

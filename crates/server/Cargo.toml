@@ -1,13 +1,13 @@
 [package]
 name = "nc-server"
-description = "The nix-code server: orchestration, listeners, and the nix-code binary"
+description = "The nix3code server: orchestration, listeners, and the nix3code binary"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "nix-code"
+name = "nix3code"
 path = "src/main.rs"
 
 [dependencies]

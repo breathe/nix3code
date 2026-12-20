@@ -1,18 +1,18 @@
-//! `nix-code`: the server, and the local half of device enrollment.
+//! `nix3code`: the server, and the local half of device enrollment.
 //!
-//!   nix-code serve [--port N] [--owner LOGIN]
+//!   nix3code serve [--port N] [--owner LOGIN]
 //!                                      serve on this node's tailnet address; a tagged node
 //!                                      (a server joined by tag) needs --owner once
-//!   nix-code devices list
-//!   nix-code devices approve <code>    approve the device showing this code
-//!   nix-code devices revoke <key>      revoke a device by (a prefix of) its key
-//!   nix-code service install           run the server at login: a launchd user agent on
+//!   nix3code devices list
+//!   nix3code devices approve <code>    approve the device showing this code
+//!   nix3code devices revoke <key>      revoke a device by (a prefix of) its key
+//!   nix3code service install           run the server at login: a launchd user agent on
 //!                                      macOS, a systemd user service on Linux
-//!   nix-code service uninstall
+//!   nix3code service uninstall
 //!
-//! State lives in `$NIX_CODE_HOME` (default `~/.nix-code`). The agent binary is the pinned
-//! `claude` whose store path the Nix package compiles in; `NIX_CODE_CLAUDE` (set by the dev
-//! shell) names another absolute path. `git` is found the same way (`NIX_CODE_GIT`).
+//! State lives in `$NIX3CODE_HOME` (default `~/.nix3code`). The agent binary is the pinned
+//! `claude` whose store path the Nix package compiles in; `NIX3CODE_CLAUDE` (set by the dev
+//! shell) names another absolute path. `git` is found the same way (`NIX3CODE_GIT`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -55,27 +55,27 @@ async fn main() {
         ["service", "uninstall"] => service::uninstall(),
         _ => {
             eprintln!(
-                "usage: nix-code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | turns | domains | domain run <name> -- <command> | service install | service uninstall"
+                "usage: nix3code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | turns | domains | domain run <name> -- <command> | service install | service uninstall"
             );
             std::process::exit(2);
         }
     };
     if let Err(e) = result {
-        eprintln!("nix-code: {e}");
+        eprintln!("nix3code: {e}");
         std::process::exit(1);
     }
 }
 
 fn home() -> PathBuf {
-    match std::env::var_os("NIX_CODE_HOME") {
+    match std::env::var_os("NIX3CODE_HOME") {
         Some(h) => PathBuf::from(h),
-        None => PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".nix-code"),
+        None => PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".nix3code"),
     }
 }
 
 /// The store paths of the pinned `claude` and `git`, compiled in by the Nix package.
-const PINNED_CLAUDE: Option<&str> = option_env!("NIX_CODE_PINNED_CLAUDE");
-const PINNED_GIT: Option<&str> = option_env!("NIX_CODE_PINNED_GIT");
+const PINNED_CLAUDE: Option<&str> = option_env!("NIX3CODE_PINNED_CLAUDE");
+const PINNED_GIT: Option<&str> = option_env!("NIX3CODE_PINNED_GIT");
 
 /// A tool the server runs: the path in `variable`, or the one this build pins; always an
 /// absolute path, never a PATH lookup.
@@ -96,25 +96,25 @@ fn tool(name: &str, variable: &str, pinned: Option<&str>) -> Result<PathBuf, Err
 }
 
 fn claude() -> Result<PathBuf, Error> {
-    tool("claude", "NIX_CODE_CLAUDE", PINNED_CLAUDE)
+    tool("claude", "NIX3CODE_CLAUDE", PINNED_CLAUDE)
 }
 
 fn git() -> Result<PathBuf, Error> {
-    tool("git", "NIX_CODE_GIT", PINNED_GIT)
+    tool("git", "NIX3CODE_GIT", PINNED_GIT)
 }
 
 fn service_install() -> Result<(), Error> {
     // Only a tool this build does not pin needs its path written into the service.
     let mut tools = vec![];
     for (variable, path, pinned) in [
-        ("NIX_CODE_CLAUDE", claude()?, PINNED_CLAUDE),
-        ("NIX_CODE_GIT", git()?, PINNED_GIT),
+        ("NIX3CODE_CLAUDE", claude()?, PINNED_CLAUDE),
+        ("NIX3CODE_GIT", git()?, PINNED_GIT),
     ] {
         if pinned.map(Path::new) != Some(path.as_path()) {
             tools.push((variable.to_owned(), path.to_string_lossy().into_owned()));
         }
     }
-    service::install(&home(), tools, std::env::var_os("NIX_CODE_HOME").is_some())
+    service::install(&home(), tools, std::env::var_os("NIX3CODE_HOME").is_some())
 }
 
 fn now_ms() -> i64 {
@@ -298,7 +298,7 @@ fn store() -> Result<Store, Error> {
     let path = home().join("state.sqlite");
     if !path.exists() {
         return Err(format!(
-            "no nix-code state at {} (start the server once first)",
+            "no nix3code state at {} (start the server once first)",
             path.display()
         )
         .into());
@@ -361,7 +361,7 @@ fn domain_run(name: &str, command: &[&str]) -> Result<(), Error> {
     let here: Vec<(String, String)> = std::env::vars().collect();
     let run = nc_server::domain::environment(Some(domain), &here);
     for missing in &run.missing {
-        eprintln!("nix-code: not given {missing}");
+        eprintln!("nix3code: not given {missing}");
     }
     let failed = std::process::Command::new(command[0])
         .args(&command[1..])

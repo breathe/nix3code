@@ -38,11 +38,11 @@ final class AppModel {
 
     init() {
         do {
-            // NIX_CODE_APP_DATA points a dev or test run at a scratch directory.
-            let dir = try env["NIX_CODE_APP_DATA"].map { URL(fileURLWithPath: $0) }
+            // NIX3CODE_APP_DATA points a dev or test run at a scratch directory.
+            let dir = try env["NIX3CODE_APP_DATA"].map { URL(fileURLWithPath: $0) }
                 ?? FileManager.default
                 .url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                .appendingPathComponent("nix-code", isDirectory: true)
+                .appendingPathComponent("nix3code", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let signer = try EnclaveSigner(blob: dir.appendingPathComponent("device-key.blob"))
             let core = Core(stateDir: dir.appendingPathComponent("core").path, signer: signer)
@@ -54,7 +54,7 @@ final class AppModel {
             }
             // Test runs enroll with fixture servers that approve by themselves.
             let known = Set(hosts.map(\.address))
-            for server in (env["NIX_CODE_AUTO_ENROLL"] ?? "").split(separator: ",").map(String.init) where !known.contains(server) {
+            for server in (env["NIX3CODE_AUTO_ENROLL"] ?? "").split(separator: ",").map(String.init) where !known.contains(server) {
                 enroll(server: server, label: "test")
             }
         } catch {
@@ -73,8 +73,8 @@ final class AppModel {
                 switch change {
                 case .hosts:
                     self.hosts = core.hosts()
-                    // NIX_CODE_FORGET: a test run forgets this host once it is online.
-                    if let name = self.env["NIX_CODE_FORGET"], let host = self.hosts.first(where: { $0.name == name && $0.connection.state == .online }) {
+                    // NIX3CODE_FORGET: a test run forgets this host once it is online.
+                    if let name = self.env["NIX3CODE_FORGET"], let host = self.hosts.first(where: { $0.name == name && $0.connection.state == .online }) {
                         self.forget(host: host.id)
                     }
                 case .shell:
@@ -88,10 +88,10 @@ final class AppModel {
         }
     }
 
-    /// NIX_CODE_OPEN picks what a test run shows: a thread by title, or `+` for a new thread.
+    /// NIX3CODE_OPEN picks what a test run shows: a thread by title, or `+` for a new thread.
     private var opened = false
     private func openRequested() {
-        guard !opened, let want = env["NIX_CODE_OPEN"], !want.isEmpty, let shell else { return }
+        guard !opened, let want = env["NIX3CODE_OPEN"], !want.isEmpty, let shell else { return }
         if want == "+" {
             opened = true
             composing = true

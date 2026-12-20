@@ -1,4 +1,4 @@
-//! `nix-code service install|uninstall`: run the server as a launchd user agent on macOS, or
+//! `nix3code service install|uninstall`: run the server as a launchd user agent on macOS, or
 //! a systemd user service on Linux.
 //!
 //! The agent runs this very binary (`serve`), starts at login, and is restarted whenever it
@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const LABEL: &str = "dev.nix-code.server";
+pub const LABEL: &str = "dev.nix3code.server";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -79,14 +79,14 @@ pub fn unit(agent: &Agent) -> String {
         env.push_str(&format!("Environment=\"{}={}\"\n", esc(k), esc(v)));
     }
     format!(
-        "[Unit]\nDescription=nix-code server\nAfter=network-online.target\n\n\
+        "[Unit]\nDescription=nix3code server\nAfter=network-online.target\n\n\
          [Service]\nExecStart=\"{}\" serve\n{env}Restart=always\nRestartSec=2\n\n\
          [Install]\nWantedBy=default.target\n",
         esc(&agent.program.to_string_lossy())
     )
 }
 
-const UNIT: &str = "nix-code.service";
+const UNIT: &str = "nix3code.service";
 
 fn unit_path() -> PathBuf {
     let config = match std::env::var_os("XDG_CONFIG_HOME") {
@@ -142,7 +142,7 @@ fn uninstall_systemd() -> Result<(), Error> {
     let _ = systemctl(&["disable", "--now", UNIT])?;
     std::fs::remove_file(&path)?;
     let _ = systemctl(&["daemon-reload"])?;
-    println!("uninstalled {UNIT} (state in ~/.nix-code is kept)");
+    println!("uninstalled {UNIT} (state in ~/.nix3code is kept)");
     Ok(())
 }
 
@@ -179,8 +179,8 @@ fn bootout() -> Result<bool, Error> {
     Err("the running server did not stop within 30 seconds".into())
 }
 
-/// `tools`: the variables naming the tools a build has no pinned path for (`NIX_CODE_CLAUDE`,
-/// `NIX_CODE_GIT`); a packaged binary knows its own, a dev build has to be told.
+/// `tools`: the variables naming the tools a build has no pinned path for (`NIX3CODE_CLAUDE`,
+/// `NIX3CODE_GIT`); a packaged binary knows its own, a dev build has to be told.
 pub fn install(
     home: &Path,
     tools: Vec<(String, String)>,
@@ -192,7 +192,7 @@ pub fn install(
     let mut env = tools;
     if home_overridden {
         env.push((
-            "NIX_CODE_HOME".to_owned(),
+            "NIX3CODE_HOME".to_owned(),
             home.to_string_lossy().into_owned(),
         ));
     }
@@ -237,7 +237,7 @@ pub fn uninstall() -> Result<(), Error> {
         Err(e) => return Err(e.into()),
     };
     if stopped || removed {
-        println!("uninstalled {LABEL} (state in ~/.nix-code is kept)");
+        println!("uninstalled {LABEL} (state in ~/.nix3code is kept)");
     } else {
         println!("{LABEL} was not installed");
     }
@@ -251,27 +251,27 @@ mod tests {
     #[test]
     fn the_plist_runs_serve_and_escapes_paths() {
         let p = plist(&Agent {
-            program: "/nix/store/abc-nix-code/bin/nix-code".into(),
-            log: "/Users/a&b/.nix-code/logs/server.log".into(),
-            env: vec![("NIX_CODE_HOME".into(), "/tmp/<x>".into())],
+            program: "/nix/store/abc-nix3code/bin/nix3code".into(),
+            log: "/Users/a&b/.nix3code/logs/server.log".into(),
+            env: vec![("NIX3CODE_HOME".into(), "/tmp/<x>".into())],
         });
         assert!(p.contains(
-            "<string>/nix/store/abc-nix-code/bin/nix-code</string>\n    <string>serve</string>"
+            "<string>/nix/store/abc-nix3code/bin/nix3code</string>\n    <string>serve</string>"
         ));
-        assert!(p.contains("/Users/a&amp;b/.nix-code/logs/server.log"));
-        assert!(p.contains("<key>NIX_CODE_HOME</key>\n    <string>/tmp/&lt;x&gt;</string>"));
+        assert!(p.contains("/Users/a&amp;b/.nix3code/logs/server.log"));
+        assert!(p.contains("<key>NIX3CODE_HOME</key>\n    <string>/tmp/&lt;x&gt;</string>"));
         assert!(p.contains("<key>KeepAlive</key>\n  <true/>"));
     }
 
     #[test]
     fn the_unit_runs_serve_restarts_and_escapes() {
         let u = unit(&Agent {
-            program: "/nix/store/abc-nix-code/bin/nix-code".into(),
+            program: "/nix/store/abc-nix3code/bin/nix3code".into(),
             log: "/unused".into(),
-            env: vec![("NIX_CODE_HOME".into(), "/srv/100% mine".into())],
+            env: vec![("NIX3CODE_HOME".into(), "/srv/100% mine".into())],
         });
-        assert!(u.contains("ExecStart=\"/nix/store/abc-nix-code/bin/nix-code\" serve\n"));
-        assert!(u.contains("Environment=\"NIX_CODE_HOME=/srv/100%% mine\"\n"));
+        assert!(u.contains("ExecStart=\"/nix/store/abc-nix3code/bin/nix3code\" serve\n"));
+        assert!(u.contains("Environment=\"NIX3CODE_HOME=/srv/100%% mine\"\n"));
         assert!(u.contains("Restart=always"));
         assert!(u.contains("WantedBy=default.target"));
     }

@@ -14,7 +14,7 @@ struct EnrollView: View {
             Text(adding ? "Add a host" : "Enroll this \(Platform.deviceKind)").font(.title)
             if let code = model.enrollmentCode {
                 Text("On the server, run:").foregroundStyle(.secondary)
-                Text("nix-code devices approve \(code)")
+                Text("nix3code devices approve \(code)")
                     .font(.system(.title2, design: .monospaced)).textSelection(.enabled)
                     .padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                 HStack { ProgressView().controlSize(.small); Text("Waiting for approval…").foregroundStyle(.secondary) }

@@ -94,7 +94,7 @@ struct Login {
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Config {
-    /// nix-code's home: the database and the account directories live here.
+    /// nix3code's home: the database and the account directories live here.
     pub home: PathBuf,
     /// The pinned `claude`, by absolute path.
     pub claude: PathBuf,
@@ -813,7 +813,7 @@ impl Engine {
                 &uuid::Uuid::new_v4().simple().to_string()[..6]
             );
             let root = inner.cfg.home.join("worktrees").join(&repo).join(&name);
-            let branch = format!("nix-code/{name}");
+            let branch = format!("nix3code/{name}");
             let base = git
                 .worktree_add(&top, &root, &branch)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
@@ -1301,7 +1301,7 @@ fn workdir(shell: &Shell, thread: &Thread) -> Result<PathBuf> {
 
 /// The hidden ref that keeps one of a turn's snapshots: `before` or `after`.
 fn checkpoint_ref(thread_id: &str, turn_id: &str, when: &str) -> String {
-    format!("refs/nix-code/checkpoints/{thread_id}/{turn_id}/{when}")
+    format!("refs/nix3code/checkpoints/{thread_id}/{turn_id}/{when}")
 }
 
 /// Snapshot an ended turn's working directory and record what the turn changed. A directory
@@ -1789,9 +1789,9 @@ fn title_of(text: &str) -> String {
     title
 }
 
-/// What this server calls itself: `NIX_CODE_HOST_NAME`, or the machine's host name.
+/// What this server calls itself: `NIX3CODE_HOST_NAME`, or the machine's host name.
 fn hostname() -> String {
-    if let Ok(name) = std::env::var("NIX_CODE_HOST_NAME")
+    if let Ok(name) = std::env::var("NIX3CODE_HOST_NAME")
         && !name.is_empty()
     {
         return name;

@@ -5,11 +5,11 @@
 #
 #   scripts/bump-claude [version]
 #
-# Recording uses the signed-in account in $NIX_CODE_RECORDER (default
-# ~/.nix-code/accounts/recorder) and costs a few cents of Haiku.
+# Recording uses the signed-in account in $NIX3CODE_RECORDER (default
+# ~/.nix3code/accounts/recorder) and costs a few cents of Haiku.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-recorder=${NIX_CODE_RECORDER:-$HOME/.nix-code/accounts/recorder}
+recorder=${NIX3CODE_RECORDER:-$HOME/.nix3code/accounts/recorder}
 
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "bump-claude: the working tree has changes; commit or stash them first" >&2
