@@ -235,6 +235,46 @@ pub mod ops {
         pub turn_id: String,
     }
 
+    fn default_true() -> bool {
+        true
+    }
+
+    /// Restore the thread's working directory to a turn's checkpoint. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TurnRollback {
+        pub thread_id: String,
+        pub turn_id: String,
+        #[serde(default = "default_true")]
+        pub to_before: bool,
+    }
+
+    /// → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadRename {
+        pub thread_id: String,
+        pub title: String,
+    }
+
+    /// → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadPin {
+        pub thread_id: String,
+        pub pinned: bool,
+    }
+
+    /// → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadArchive {
+        pub thread_id: String,
+        pub archived: bool,
+    }
+
+    /// Delete a thread and clean up its worktree and checkpoint refs. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadDelete {
+        pub thread_id: String,
+    }
+
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct TurnDiff {
         pub files: Vec<FileDiff>,

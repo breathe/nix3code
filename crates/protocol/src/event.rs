@@ -143,6 +143,23 @@ pub enum Event {
         turn_id: String,
         checkpoint: crate::Checkpoint,
     },
+    /// The thread's title was changed.
+    ThreadRenamed { thread_id: String, title: String },
+    /// The thread was pinned or unpinned in the sidebar.
+    ThreadPinned { thread_id: String, pinned: bool },
+    /// The thread was archived or unarchived.
+    ThreadArchived { thread_id: String, archived: bool },
+    /// The thread was deleted (and its worktree / checkpoint refs cleaned up).
+    ThreadDeleted { thread_id: String },
+    /// The working directory was restored to a turn's checkpoint commit.
+    TurnRolledBack {
+        thread_id: String,
+        target_turn_id: String,
+        commit: String,
+        /// When true, restored to `before` `target_turn_id` (marking it and later turns rolled
+        /// back); when false, restored to `after` `target_turn_id` (marking only later turns).
+        to_before: bool,
+    },
 }
 
 impl Event {
@@ -167,7 +184,12 @@ impl Event {
             | RequestOpened { thread_id, .. }
             | RequestResolved { thread_id, .. }
             | TurnEnded { thread_id, .. }
-            | TurnCheckpointed { thread_id, .. } => Some(thread_id),
+            | TurnCheckpointed { thread_id, .. }
+            | ThreadRenamed { thread_id, .. }
+            | ThreadPinned { thread_id, .. }
+            | ThreadArchived { thread_id, .. }
+            | ThreadDeleted { thread_id, .. }
+            | TurnRolledBack { thread_id, .. } => Some(thread_id),
         }
     }
 
@@ -193,6 +215,11 @@ impl Event {
             RequestResolved { .. } => "request_resolved",
             TurnEnded { .. } => "turn_ended",
             TurnCheckpointed { .. } => "turn_checkpointed",
+            ThreadRenamed { .. } => "thread_renamed",
+            ThreadPinned { .. } => "thread_pinned",
+            ThreadArchived { .. } => "thread_archived",
+            ThreadDeleted { .. } => "thread_deleted",
+            TurnRolledBack { .. } => "turn_rolled_back",
         }
     }
 }

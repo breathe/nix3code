@@ -452,6 +452,33 @@ async fn run(
             let a: ops::TurnDiffGet = args(&cmd.body)?;
             ok(e.turn_diff(&a.thread_id, &a.turn_id).await?)
         }
+        "turn.rollback" => {
+            let a: ops::TurnRollback = args(&cmd.body)?;
+            e.rollback_turn(&a.thread_id, &a.turn_id, a.to_before)
+                .await?;
+            ok(())
+        }
+        "thread.rename" => {
+            let a: ops::ThreadRename = args(&cmd.body)?;
+            e.rename_thread(&a.thread_id, &a.title)?;
+            ok(())
+        }
+        "thread.pin" => {
+            let a: ops::ThreadPin = args(&cmd.body)?;
+            e.pin_thread(&a.thread_id, a.pinned)?;
+            ok(())
+        }
+        "thread.archive" => {
+            let a: ops::ThreadArchive = args(&cmd.body)?;
+            e.archive_thread(&a.thread_id, a.archived).await?;
+            ok(())
+        }
+        "thread.delete" => {
+            let a: ops::ThreadDelete = args(&cmd.body)?;
+            e.delete_thread(&a.thread_id).await?;
+            subs.threads.remove(&a.thread_id);
+            ok(())
+        }
         "catalog" => {
             let _: ops::Catalog = args(&cmd.body)?;
             ok(e.catalog())

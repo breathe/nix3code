@@ -376,6 +376,57 @@ impl Client {
         )
     }
 
+    /// Restore the thread's working directory to a turn's checkpoint (`before` when `to_before`
+    /// is true, `after` otherwise).
+    pub async fn rollback_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        to_before: bool,
+    ) -> Result<()> {
+        self.call(
+            "turn.rollback",
+            json!({ "thread_id": thread_id, "turn_id": turn_id, "to_before": to_before }),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn rename_thread(&self, thread_id: &str, title: &str) -> Result<()> {
+        self.call(
+            "thread.rename",
+            json!({ "thread_id": thread_id, "title": title }),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn pin_thread(&self, thread_id: &str, pinned: bool) -> Result<()> {
+        self.call(
+            "thread.pin",
+            json!({ "thread_id": thread_id, "pinned": pinned }),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn archive_thread(&self, thread_id: &str, archived: bool) -> Result<()> {
+        self.call(
+            "thread.archive",
+            json!({ "thread_id": thread_id, "archived": archived }),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn delete_thread(&self, thread_id: &str) -> Result<()> {
+        self.call("thread.delete", json!({ "thread_id": thread_id }))
+            .await
+            .map(drop)?;
+        self.inner.state.lock().unwrap().threads.remove(thread_id);
+        Ok(())
+    }
+
     /// The providers and models the server can run.
     pub async fn catalog(&self) -> Result<ops::CatalogReply> {
         decode(self.call("catalog", json!({})).await?)

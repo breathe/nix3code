@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/008_domains.sql"),
     include_str!("migrations/009_domain_authorities.sql"),
     include_str!("migrations/010_worktrees_checkpoints.sql"),
+    include_str!("migrations/011_lifecycle_rollback.sql"),
 ];
 
 #[derive(Debug)]
@@ -230,7 +231,7 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let threads = self.threads("1 = 1 ORDER BY updated_at DESC, id", [])?;
+        let threads = self.threads("1 = 1 ORDER BY pinned DESC, updated_at DESC, id", [])?;
         Ok(Shell {
             seq: self.last_seq()?,
             projects,
@@ -246,7 +247,7 @@ impl Store {
         };
         let turns = self
             .conn
-            .prepare("SELECT id, ordinal, status, continues, cause, error, cost_usd, started_at, ended_at, origin, checkpoint FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
+            .prepare("SELECT id, ordinal, status, continues, cause, error, cost_usd, started_at, ended_at, origin, checkpoint, rolled_back FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
             .query_map([id], |r| {
                 Ok(Turn {
                     id: r.get(0)?,
@@ -260,6 +261,7 @@ impl Store {
                     started_at: r.get(7)?,
                     ended_at: r.get(8)?,
                     checkpoint: json_col(r, 10)?,
+                    rolled_back: r.get::<_, i64>(11)? != 0,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -322,7 +324,7 @@ impl Store {
     fn threads<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Thread>> {
         let sql = format!(
             "SELECT id, project_id, account_id, title, model, provider_session_id, status, active_turn_id, last_seq, created_at, updated_at,
-               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending'), add_dirs, worktree
+               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending'), add_dirs, worktree, pinned, archived
              FROM threads WHERE {filter}"
         );
         Ok(self
@@ -344,6 +346,8 @@ impl Store {
                     pending_requests: r.get(11)?,
                     add_dirs: json_col(r, 12)?.unwrap_or_default(),
                     worktree: json_col(r, 13)?,
+                    pinned: r.get::<_, i64>(14)? != 0,
+                    archived: r.get::<_, i64>(15)? != 0,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -673,6 +677,57 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
                 "UPDATE turns SET checkpoint = ?2 WHERE id = ?1",
                 params![turn_id, serde_json::to_string(checkpoint)?],
             )?;
+        }
+        Event::ThreadRenamed { thread_id, title } => {
+            tx.execute(
+                "UPDATE threads SET title = ?2 WHERE id = ?1",
+                params![thread_id, title],
+            )?;
+        }
+        Event::ThreadPinned { thread_id, pinned } => {
+            tx.execute(
+                "UPDATE threads SET pinned = ?2 WHERE id = ?1",
+                params![thread_id, i64::from(*pinned)],
+            )?;
+        }
+        Event::ThreadArchived {
+            thread_id,
+            archived,
+        } => {
+            tx.execute(
+                "UPDATE threads SET archived = ?2 WHERE id = ?1",
+                params![thread_id, i64::from(*archived)],
+            )?;
+        }
+        Event::ThreadDeleted { thread_id } => {
+            tx.execute("DELETE FROM queued WHERE thread_id = ?1", [thread_id])?;
+            tx.execute("DELETE FROM requests WHERE thread_id = ?1", [thread_id])?;
+            tx.execute("DELETE FROM items WHERE thread_id = ?1", [thread_id])?;
+            tx.execute("DELETE FROM turns WHERE thread_id = ?1", [thread_id])?;
+            tx.execute("DELETE FROM threads WHERE id = ?1", [thread_id])?;
+        }
+        Event::TurnRolledBack {
+            thread_id,
+            target_turn_id,
+            to_before,
+            ..
+        } => {
+            let ordinal: Option<u32> = tx
+                .query_row(
+                    "SELECT ordinal FROM turns WHERE id = ?1 AND thread_id = ?2",
+                    [target_turn_id, thread_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(ordinal) = ordinal else {
+                return invariant(format!("turn {target_turn_id}: not in thread {thread_id}"));
+            };
+            let sql = if *to_before {
+                "UPDATE turns SET rolled_back = 1 WHERE thread_id = ?1 AND ordinal >= ?2"
+            } else {
+                "UPDATE turns SET rolled_back = 1 WHERE thread_id = ?1 AND ordinal > ?2"
+            };
+            tx.execute(sql, params![thread_id, ordinal])?;
         }
     }
     Ok(())

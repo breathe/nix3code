@@ -4,6 +4,8 @@ import SwiftUI
 struct ThreadDetailView: View {
     @Environment(AppModel.self) private var model
     let thread: ThreadView
+    /// Only auto-scroll as text streams while the user is already near the bottom.
+    @State private var atBottom = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -13,8 +15,13 @@ struct ThreadDetailView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
                         ForEach(thread.turns, id: \.id) { turn in
-                            TurnSection(threadId: thread.id, turn: turn, items: thread.items.filter { $0.turnId == turn.id },
-                                        requests: thread.requests)
+                            TurnSection(
+                                threadId: thread.id,
+                                threadIdle: thread.state == .idle,
+                                turn: turn,
+                                items: thread.items.filter { $0.turnId == turn.id },
+                                requests: thread.requests
+                            )
                         }
                         ForEach(thread.queued, id: \.id) { QueuedRow(message: $0) }
                         Color.clear.frame(height: 1).id("end")
@@ -25,7 +32,23 @@ struct ThreadDetailView: View {
                     .textSelection(.enabled)
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: thread) { scroll.scrollTo("end", anchor: .bottom) }
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let maxOffset = max(0, geo.contentSize.height - geo.containerSize.height)
+                    return geo.contentOffset.y >= maxOffset - 48
+                } action: { _, nearBottom in
+                    atBottom = nearBottom
+                }
+                .onChange(of: thread.id) {
+                    atBottom = true
+                    scroll.scrollTo("end", anchor: .bottom)
+                }
+                .onChange(of: thread.turns.count) {
+                    atBottom = true
+                    scroll.scrollTo("end", anchor: .bottom)
+                }
+                .onChange(of: thread) {
+                    if atBottom { scroll.scrollTo("end", anchor: .bottom) }
+                }
                 .onAppear { scroll.scrollTo("end", anchor: .bottom) }
             }
             ThreadComposer(running: thread.state != .idle, info: thread.info)
@@ -65,10 +88,13 @@ struct ThreadHeader: View {
 }
 
 struct TurnSection: View {
+    @Environment(AppModel.self) private var model
     let threadId: String
+    let threadIdle: Bool
     let turn: TurnView
     let items: [ItemView]
     let requests: [RequestView]
+    @State private var confirmingRollback = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -87,8 +113,37 @@ struct TurnSection: View {
                 Label(note, systemImage: turn.state == .failed ? "exclamationmark.triangle" : "stop.circle")
                     .font(.callout).foregroundStyle(turn.state == .failed ? .red : .secondary)
             }
-            if let changes = turn.changes { ChangesRow(threadId: threadId, turnId: turn.id, changes: changes) }
+            if turn.changes != nil || turn.rolledBack || (turn.canRollback && threadIdle) {
+                HStack(spacing: 10) {
+                    if let changes = turn.changes {
+                        ChangesRow(threadId: threadId, turnId: turn.id, changes: changes)
+                    }
+                    if turn.rolledBack {
+                        Label("Rolled back", systemImage: "arrow.uturn.backward")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if turn.canRollback && threadIdle && turn.changes != nil {
+                        Button { confirmingRollback = true } label: {
+                            Label("Restore", systemImage: "arrow.uturn.backward")
+                                .font(.callout)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .help("Restore files to before this turn")
+                        .accessibilityIdentifier("turn.rollback")
+                    }
+                }
+            }
             footer
+        }
+        .confirmationDialog(
+            "Restore files to before this turn?",
+            isPresented: $confirmingRollback
+        ) {
+            Button("Restore", role: .destructive) {
+                model.rollbackTurn(thread: threadId, turn: turn.id, toBefore: true)
+            }
+        } message: {
+            Text("The working directory will be restored to its pre-turn checkpoint snapshot (HEAD and ignored files are untouched).")
         }
     }
 
@@ -211,7 +266,7 @@ struct ApprovalCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Claude wants to use \(request.toolName)", systemImage: "hand.raised.fill")
+            Label("Approval needed for \(request.toolName)", systemImage: "hand.raised.fill")
                 .font(.headline).foregroundStyle(.orange)
             if !request.summary.isEmpty { Text(request.summary).font(.callout) }
             Code(text: request.input)

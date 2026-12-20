@@ -50,12 +50,17 @@ pub const OPERATIONS: &[&str] = &[
     "domain.check",
     "thread.create",
     "thread.start",
+    "thread.rename",
+    "thread.pin",
+    "thread.archive",
+    "thread.delete",
     "catalog",
     "fs.list",
     "thread.send",
     "thread.unqueue",
     "thread.interrupt",
     "turn.diff",
+    "turn.rollback",
     "request.respond",
 ];
 

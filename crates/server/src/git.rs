@@ -186,6 +186,76 @@ impl Git {
             })
             .collect())
     }
+
+    /// Restore the working tree holding `dir` to the exact tree of `commit`, leaving `HEAD`,
+    /// the checkout's own git index, and ignored files untouched.
+    pub fn restore(&self, dir: &Path, commit: &str) -> Result<()> {
+        let top = self
+            .toplevel(dir)
+            .ok_or_else(|| Error(format!("{} is in no git repository", dir.display())))?;
+        std::fs::create_dir_all(&self.scratch).map_err(|e| Error(e.to_string()))?;
+        let scratch = Scratch(
+            self.scratch
+                .join(format!("restore-{}", uuid::Uuid::new_v4().simple())),
+        );
+        let run_with_index = |args: &[&str]| -> Result<Vec<u8>> {
+            let mut c = self.command(&top);
+            c.env("GIT_INDEX_FILE", &scratch.0).args(args);
+            self.output(c)
+        };
+        run_with_index(&["read-tree", commit])?;
+        // Any non-ignored file on disk absent from `commit` was added after it; remove it.
+        let extras = run_with_index(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+        for rel in extras.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            let rel = String::from_utf8_lossy(rel);
+            let path = top.join(rel.as_ref());
+            if path.is_file() || path.is_symlink() {
+                let _ = std::fs::remove_file(&path);
+                let mut cur = path.parent();
+                while let Some(dir) = cur {
+                    if dir == top || std::fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+            }
+        }
+        run_with_index(&["checkout-index", "--all", "--force"])?;
+        Ok(())
+    }
+
+    /// Remove a thread's worktree and delete its branch (best-effort when already gone).
+    pub fn worktree_remove(&self, repo: &Path, worktree_path: &Path, branch: &str) -> Result<()> {
+        let Some(top) = self.toplevel(repo) else {
+            return Ok(());
+        };
+        if worktree_path.exists() {
+            let mut c = self.command(&top);
+            c.args(["worktree", "remove", "--force"]).arg(worktree_path);
+            let _ = self.output(c);
+        }
+        let _ = self.line(&top, &["worktree", "prune"]);
+        let _ = self.line(&top, &["branch", "-D", branch]);
+        Ok(())
+    }
+
+    /// Delete every hidden ref under `prefix` (e.g. `refs/nix3code/checkpoints/<thread>`).
+    pub fn prune_refs(&self, repo: &Path, prefix: &str) -> Result<usize> {
+        let Some(top) = self.toplevel(repo) else {
+            return Ok(0);
+        };
+        let mut c = self.command(&top);
+        c.args(["for-each-ref", "--format=%(refname)", prefix]);
+        let out = self.output(c)?;
+        let mut removed = 0;
+        for line in String::from_utf8_lossy(&out).lines() {
+            let r = line.trim();
+            if !r.is_empty() && self.line(&top, &["update-ref", "-d", r]).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 /// A temporary index, removed when dropped (with the lock git may have left beside it).

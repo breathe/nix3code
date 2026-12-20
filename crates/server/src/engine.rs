@@ -997,6 +997,136 @@ impl Engine {
         })
     }
 
+    /// Restore the thread's working directory to a turn's checkpoint commit (`before` if
+    /// `to_before` is true, `after` otherwise). Refuses while a turn is running.
+    pub async fn rollback_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        to_before: bool,
+    ) -> Result<()> {
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if detail.thread.active_turn_id.is_some() {
+            return Err(Error::Busy(thread_id.to_owned()));
+        }
+        let turn = detail
+            .turns
+            .iter()
+            .find(|t| t.id == turn_id)
+            .ok_or_else(|| Error::NotFound(format!("turn {turn_id}")))?;
+        let checkpoint = turn
+            .checkpoint
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("this turn has no checkpoint to restore".into()))?;
+        let commit = if to_before {
+            checkpoint
+                .before
+                .clone()
+                .ok_or_else(|| Error::Invalid("this turn has no pre-turn snapshot".into()))?
+        } else {
+            checkpoint.after.clone()
+        };
+        let dir = self.workdir(&detail.thread)?;
+        let inner = self.inner.clone();
+        let restore_commit = commit.clone();
+        tokio::task::spawn_blocking(move || inner.git.restore(&dir, &restore_commit))
+            .await
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        self.inner.append(vec![Event::TurnRolledBack {
+            thread_id: thread_id.to_owned(),
+            target_turn_id: turn_id.to_owned(),
+            commit,
+            to_before,
+        }])?;
+        Ok(())
+    }
+
+    pub fn rename_thread(&self, thread_id: &str, title: &str) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(Error::Invalid("a thread needs a title".into()));
+        }
+        if self.thread(thread_id)?.is_none() {
+            return Err(Error::NotFound(format!("thread {thread_id}")));
+        }
+        self.inner.append(vec![Event::ThreadRenamed {
+            thread_id: thread_id.to_owned(),
+            title: title.to_owned(),
+        }])?;
+        Ok(())
+    }
+
+    pub fn pin_thread(&self, thread_id: &str, pinned: bool) -> Result<()> {
+        if self.thread(thread_id)?.is_none() {
+            return Err(Error::NotFound(format!("thread {thread_id}")));
+        }
+        self.inner.append(vec![Event::ThreadPinned {
+            thread_id: thread_id.to_owned(),
+            pinned,
+        }])?;
+        Ok(())
+    }
+
+    pub async fn archive_thread(&self, thread_id: &str, archived: bool) -> Result<()> {
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if archived && detail.thread.active_turn_id.is_some() {
+            return Err(Error::Busy(thread_id.to_owned()));
+        }
+        if archived {
+            let session = self.inner.runs.lock().unwrap().remove(thread_id);
+            if let Some(session) = session {
+                session.close().await;
+            }
+        }
+        self.inner.append(vec![Event::ThreadArchived {
+            thread_id: thread_id.to_owned(),
+            archived,
+        }])?;
+        Ok(())
+    }
+
+    /// Delete a thread, stop any idle provider process for it, and clean up its worktree and
+    /// hidden checkpoint refs. Refuses while a turn is running.
+    pub async fn delete_thread(&self, thread_id: &str) -> Result<()> {
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if detail.thread.active_turn_id.is_some() {
+            return Err(Error::Busy(thread_id.to_owned()));
+        }
+        let project_path = self
+            .project_of(&detail.thread)
+            .ok()
+            .map(|p| PathBuf::from(p.path));
+        let worktree = detail.thread.worktree.clone();
+        let session = self.inner.runs.lock().unwrap().remove(thread_id);
+        if let Some(session) = session {
+            session.close().await;
+        }
+        self.inner.append(vec![Event::ThreadDeleted {
+            thread_id: thread_id.to_owned(),
+        }])?;
+        if let Some(repo) = project_path {
+            let inner = self.inner.clone();
+            let prefix = format!("refs/nix3code/checkpoints/{thread_id}");
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = inner.git.prune_refs(&repo, &prefix);
+                if let Some(wt) = worktree {
+                    let _ = inner
+                        .git
+                        .worktree_remove(&repo, Path::new(&wt.path), &wt.branch);
+                }
+            })
+            .await;
+        }
+        Ok(())
+    }
+
     fn project_of(&self, thread: &Thread) -> Result<nc_protocol::Project> {
         self.shell()?
             .projects
@@ -1963,6 +2093,7 @@ mod tests {
                 started_at: *started_at,
                 ended_at: None,
                 checkpoint: None,
+                rolled_back: false,
             })
             .collect();
         let thread = Thread {
@@ -1974,6 +2105,8 @@ mod tests {
             provider_session_id: "s".into(),
             add_dirs: vec![],
             worktree: None,
+            pinned: false,
+            archived: false,
             status: ThreadStatus::Idle,
             active_turn_id: None,
             pending_requests: 0,

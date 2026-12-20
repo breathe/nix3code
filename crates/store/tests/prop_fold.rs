@@ -85,6 +85,25 @@ enum Action {
         thread_idx: usize,
         files_count: u8,
     },
+    RenameThread {
+        thread_idx: usize,
+        title: String,
+    },
+    PinThread {
+        thread_idx: usize,
+        pinned: bool,
+    },
+    ArchiveThread {
+        thread_idx: usize,
+        archived: bool,
+    },
+    RollbackTurn {
+        thread_idx: usize,
+        to_before: bool,
+    },
+    DeleteThread {
+        thread_idx: usize,
+    },
     /// Force a batch boundary so Store::append is called with varying transaction sizes.
     FlushBatch,
 }
@@ -181,6 +200,19 @@ fn action_strategy() -> impl Strategy<Value = Action> {
             thread_idx,
             files_count,
         }),
+        (0usize..4, "[a-zA-Z0-9 ]{1,16}")
+            .prop_map(|(thread_idx, title)| Action::RenameThread { thread_idx, title }),
+        (0usize..4, any::<bool>())
+            .prop_map(|(thread_idx, pinned)| Action::PinThread { thread_idx, pinned }),
+        (0usize..4, any::<bool>()).prop_map(|(thread_idx, archived)| Action::ArchiveThread {
+            thread_idx,
+            archived,
+        }),
+        (0usize..4, any::<bool>()).prop_map(|(thread_idx, to_before)| Action::RollbackTurn {
+            thread_idx,
+            to_before,
+        }),
+        (0usize..4).prop_map(|thread_idx| Action::DeleteThread { thread_idx }),
         Just(Action::FlushBatch),
     ]
 }
@@ -188,6 +220,7 @@ fn action_strategy() -> impl Strategy<Value = Action> {
 #[derive(Default)]
 struct ThreadModel {
     id: String,
+    deleted: bool,
     active_turn: Option<String>,
     turns: Vec<String>,
     streaming_items: Vec<(String, ItemKind)>,
@@ -319,7 +352,9 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 thread_idx,
                 sid_num,
             } => {
-                if let Some(t) = threads.get(*thread_idx) {
+                if let Some(t) = threads.get(*thread_idx)
+                    && !t.deleted
+                {
                     cur.push(Event::SessionBound {
                         thread_id: t.id.clone(),
                         provider_session_id: format!("bound-{sid_num}"),
@@ -327,7 +362,9 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 }
             }
             Action::QueueMessage { thread_idx, text } => {
-                if let Some(t) = threads.get_mut(*thread_idx) {
+                if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
+                {
                     let mid = gen_id("m");
                     t.queued.push(mid.clone());
                     cur.push(Event::MessageQueued {
@@ -339,6 +376,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
             }
             Action::UnqueueOldest { thread_idx } => {
                 if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
                     && !t.queued.is_empty()
                 {
                     let mid = t.queued.remove(0);
@@ -354,6 +392,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 origin,
             } => {
                 if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
                     && t.active_turn.is_none()
                 {
                     let uid = gen_id("u");
@@ -374,6 +413,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 text,
             } => {
                 if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
                     && let Some(uid) = t.active_turn.clone()
                 {
                     let iid = gen_id("i");
@@ -406,6 +446,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
             }
             Action::AppendText { thread_idx, text } => {
                 if let Some(t) = threads.get(*thread_idx)
+                    && !t.deleted
                     && let Some((iid, _)) = t.streaming_items.last()
                 {
                     cur.push(Event::ItemTextAppended {
@@ -421,6 +462,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 aborted,
             } => {
                 if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
                     && let Some((iid, ik)) = t.streaming_items.pop()
                 {
                     cur.push(Event::ItemFinished {
@@ -438,6 +480,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 output,
             } => {
                 if let Some(t) = threads.get(*thread_idx)
+                    && !t.deleted
                     && let Some(iid) = t.tool_items.last()
                 {
                     cur.push(Event::ToolResultRecorded {
@@ -453,6 +496,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 tool_name,
             } => {
                 if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
                     && let Some(uid) = t.active_turn.clone()
                 {
                     let rid = gen_id("r");
@@ -473,6 +517,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 resolution,
             } => {
                 if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
                     && !t.pending_requests.is_empty()
                 {
                     let rid = t.pending_requests.remove(0);
@@ -494,6 +539,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 cost_cents,
             } => {
                 if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
                     && let Some(uid) = t.active_turn.take()
                 {
                     t.streaming_items.clear();
@@ -518,6 +564,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 files_count,
             } => {
                 if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
                     && let Some(uid) = t.turns.last().cloned()
                     && t.active_turn.as_deref() != Some(uid.as_str())
                     && t.checkpointed_turns.insert(uid.clone())
@@ -546,13 +593,78 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                     });
                 }
             }
+            Action::RenameThread { thread_idx, title } => {
+                if let Some(t) = threads.get(*thread_idx)
+                    && !t.deleted
+                {
+                    cur.push(Event::ThreadRenamed {
+                        thread_id: t.id.clone(),
+                        title: title.clone(),
+                    });
+                }
+            }
+            Action::PinThread { thread_idx, pinned } => {
+                if let Some(t) = threads.get(*thread_idx)
+                    && !t.deleted
+                {
+                    cur.push(Event::ThreadPinned {
+                        thread_id: t.id.clone(),
+                        pinned: *pinned,
+                    });
+                }
+            }
+            Action::ArchiveThread {
+                thread_idx,
+                archived,
+            } => {
+                if let Some(t) = threads.get(*thread_idx)
+                    && !t.deleted
+                {
+                    cur.push(Event::ThreadArchived {
+                        thread_id: t.id.clone(),
+                        archived: *archived,
+                    });
+                }
+            }
+            Action::RollbackTurn {
+                thread_idx,
+                to_before,
+            } => {
+                if let Some(t) = threads.get(*thread_idx)
+                    && !t.deleted
+                    && t.active_turn.is_none()
+                    && let Some(uid) = t.turns.last().cloned()
+                {
+                    cur.push(Event::TurnRolledBack {
+                        thread_id: t.id.clone(),
+                        target_turn_id: uid,
+                        commit: "aaa".into(),
+                        to_before: *to_before,
+                    });
+                }
+            }
+            Action::DeleteThread { thread_idx } => {
+                if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
+                    && t.active_turn.is_none()
+                {
+                    t.deleted = true;
+                    cur.push(Event::ThreadDeleted {
+                        thread_id: t.id.clone(),
+                    });
+                }
+            }
         }
     }
     if !cur.is_empty() {
         batches.push(cur);
     }
-    let thread_ids = threads.into_iter().map(|t| t.id).collect();
-    (batches, thread_ids)
+    let live_thread_ids = threads
+        .into_iter()
+        .filter(|t| !t.deleted)
+        .map(|t| t.id)
+        .collect();
+    (batches, live_thread_ids)
 }
 
 proptest! {

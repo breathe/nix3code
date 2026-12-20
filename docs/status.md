@@ -22,17 +22,8 @@ shrink to nothing.
   per-run attenuated Biscuit tokens for agent-to-server calls (`delegate_task`,
   `request_secret`, thread reads) do not exist yet.
 
-## Durability, worktrees & turn checkpoints
-
-- **Checkpoint rollback is not built.** Per-turn `before`/`after` snapshots and `turn.diff`
-  work, but restoring a working tree to a prior turn's checkpoint (and truncating/recording
-  the rollback cleanly) is not implemented.
-- **Worktree & checkpoint cleanup is not built.** Deleting/archiving a thread does not yet
-  remove its git worktree or prune `refs/nix3code/checkpoints/<thread>/*`.
-
 ## Daily-driver capabilities
 
-- **Thread lifecycle.** Archiving, pinning, renaming, and deleting threads are not built.
 - **Richer turn interaction.** Permission/interaction modes (e.g. auto-accept edits, plan
   mode), `AskUserQuestion` / structured choice cards, "always allow" rule suggestions, live
   steering of a running turn, editing/reordering queued messages, and composer attachments /
@@ -50,8 +41,6 @@ shrink to nothing.
 - **SwiftUI views are coupled to `AppModel` and lack `#Preview` storyboards.** Views read
   `@Environment(AppModel.self)` directly instead of taking plain view values + action closures,
   making pure offline previews harder.
-- **Forced scroll-to-bottom on streaming.** `ThreadView` currently scrolls to bottom on updates
-  even when the user has scrolled up to read earlier output.
 
 ## Packaging & delivery
 

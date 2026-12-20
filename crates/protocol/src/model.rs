@@ -74,6 +74,10 @@ pub struct Thread {
     /// The git worktree the thread's agent works in, when it has one of its own.
     #[serde(default)]
     pub worktree: Option<Worktree>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub status: ThreadStatus,
     pub active_turn_id: Option<String>,
     /// Approvals waiting on the user.
@@ -134,6 +138,9 @@ pub struct Turn {
     /// directory is not in a git repository.
     #[serde(default)]
     pub checkpoint: Option<Checkpoint>,
+    /// True once a rollback restored the working directory to before this turn's changes.
+    #[serde(default)]
+    pub rolled_back: bool,
 }
 
 /// A git worktree made for one thread, on a branch of its own.

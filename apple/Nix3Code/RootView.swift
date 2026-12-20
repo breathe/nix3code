@@ -125,12 +125,19 @@ struct Sidebar: View {
 /// `scripts/render-app` can draw them.
 struct SidebarRows: View {
     @Environment(AppModel.self) private var model
+    @State private var renaming: ThreadRow?
+    @State private var renameText = ""
+    @State private var deleting: ThreadRow?
+    @State private var showArchived = false
 
     var body: some View {
         let threads = model.shell?.threads ?? []
-        let waiting = threads.filter { $0.state == .waiting }
-        let running = threads.filter { $0.state == .running }
-        let idle = threads.filter { $0.state == .idle }
+        let active = threads.filter { !$0.archived }
+        let archived = threads.filter { $0.archived }
+        let waiting = active.filter { $0.state == .waiting }
+        let running = active.filter { $0.state == .running }
+        let pinned = active.filter { $0.state == .idle && $0.pinned }
+        let idle = active.filter { $0.state == .idle && !$0.pinned }
         // Projects (each on its host) in the order of their most recent thread.
         var projects: [[String]] = []
         for row in idle where !projects.contains(key(row)) { projects.append(key(row)) }
@@ -138,13 +145,49 @@ struct SidebarRows: View {
         return VStack(alignment: .leading, spacing: 2) {
             if !waiting.isEmpty { section("Waiting on you", waiting, showProject: true) }
             if !running.isEmpty { section("Working", running, showProject: true) }
+            if !pinned.isEmpty { section("Pinned", pinned, showProject: true) }
             ForEach(projects, id: \.self) { project in
                 let rows = idle.filter { key($0) == project }
                 section(severalHosts ? "\(project[1]) · \(rows[0].info.hostName)" : project[1], rows, showProject: false)
             }
+            if !archived.isEmpty {
+                DisclosureGroup(isExpanded: $showArchived) {
+                    ForEach(archived, id: \.id) { row in
+                        threadButton(row, showProject: true)
+                    }
+                } label: {
+                    Text("Archived (\(archived.count))")
+                        .font(.caption).fontWeight(.semibold).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8).padding(.top, 10)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
+        .alert(
+            "Rename thread",
+            isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
+            presenting: renaming
+        ) { row in
+            TextField("Title", text: $renameText)
+            Button("Cancel", role: .cancel) { renaming = nil }
+            Button("Rename") {
+                let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty { model.renameThread(row.id, title: title) }
+                renaming = nil
+            }
+        }
+        .confirmationDialog(
+            "Delete “\(deleting?.title ?? "this thread")”?",
+            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            presenting: deleting
+        ) { row in
+            Button("Delete", role: .destructive) { model.deleteThread(row.id) }
+        } message: { row in
+            Text(row.info.branch != nil
+                 ? "This removes the thread, its worktree branch (\(row.info.branch!)), and its checkpoint refs."
+                 : "This removes the thread and its checkpoint refs.")
+        }
     }
 
     private var severalHosts: Bool { model.hosts.count > 1 }
@@ -156,16 +199,34 @@ struct SidebarRows: View {
             .font(.caption).fontWeight(.semibold).foregroundStyle(.secondary)
             .padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 2)
         ForEach(threads, id: \.id) { row in
-            let selected = model.selection == row.id
-            Button { model.selection = row.id } label: {
-                ThreadRowView(row: row, showProject: showProject, showHost: showProject && severalHosts)
-                    .padding(.horizontal, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(selected ? AnyShapeStyle(.selection.opacity(0.9)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 7))
-                    .contentShape(Rectangle())
+            threadButton(row, showProject: showProject)
+        }
+    }
+
+    @ViewBuilder private func threadButton(_ row: ThreadRow, showProject: Bool) -> some View {
+        let selected = model.selection == row.id
+        Button { model.selection = row.id } label: {
+            ThreadRowView(row: row, showProject: showProject, showHost: showProject && severalHosts)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(selected ? AnyShapeStyle(.selection.opacity(0.9)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .contextMenu {
+            Button(row.pinned ? "Unpin" : "Pin") { model.pinThread(row.id, pinned: !row.pinned) }
+            Button("Rename…") {
+                renameText = row.title
+                renaming = row
             }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selected ? .isSelected : [])
+            Button(row.archived ? "Unarchive" : "Archive") {
+                model.archiveThread(row.id, archived: !row.archived)
+            }
+            .disabled(row.state != .idle && !row.archived)
+            Divider()
+            Button("Delete…", role: .destructive) { deleting = row }
+                .disabled(row.state != .idle)
         }
     }
 }
@@ -178,6 +239,9 @@ struct ThreadRowView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if row.pinned {
+                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary)
+                }
                 Text(row.title).lineLimit(1)
                 Spacer(minLength: 4)
                 switch row.state {

@@ -367,7 +367,8 @@ impl Core {
             }
         }
         if let Some(all) = &mut out {
-            all.threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+            all.threads
+                .sort_by_key(|t| (std::cmp::Reverse(t.pinned), std::cmp::Reverse(t.updated_at)));
         }
         out
     }
@@ -528,6 +529,40 @@ impl Core {
         let c = self.host_of(&thread_id)?.client.clone();
         let d = on_runtime(async move { c.turn_diff(&thread_id, &turn_id).await }).await?;
         Ok(d.files.into_iter().map(file_diff_view).collect())
+    }
+
+    /// Restore the thread's working tree to a turn's checkpoint.
+    pub async fn rollback_turn(
+        &self,
+        thread_id: String,
+        turn_id: String,
+        to_before: bool,
+    ) -> Result<()> {
+        let c = self.host_of(&thread_id)?.client.clone();
+        Ok(
+            on_runtime(async move { c.rollback_turn(&thread_id, &turn_id, to_before).await })
+                .await?,
+        )
+    }
+
+    pub async fn rename_thread(&self, thread_id: String, title: String) -> Result<()> {
+        let c = self.host_of(&thread_id)?.client.clone();
+        Ok(on_runtime(async move { c.rename_thread(&thread_id, &title).await }).await?)
+    }
+
+    pub async fn pin_thread(&self, thread_id: String, pinned: bool) -> Result<()> {
+        let c = self.host_of(&thread_id)?.client.clone();
+        Ok(on_runtime(async move { c.pin_thread(&thread_id, pinned).await }).await?)
+    }
+
+    pub async fn archive_thread(&self, thread_id: String, archived: bool) -> Result<()> {
+        let c = self.host_of(&thread_id)?.client.clone();
+        Ok(on_runtime(async move { c.archive_thread(&thread_id, archived).await }).await?)
+    }
+
+    pub async fn delete_thread(&self, thread_id: String) -> Result<()> {
+        let c = self.host_of(&thread_id)?.client.clone();
+        Ok(on_runtime(async move { c.delete_thread(&thread_id).await }).await?)
     }
 
     pub async fn send(&self, thread_id: String, text: String) -> Result<String> {
@@ -813,6 +848,8 @@ pub struct ThreadRow {
     pub info: ThreadInfo,
     pub state: ThreadState,
     pub pending_requests: u32,
+    pub pinned: bool,
+    pub archived: bool,
     /// Unix ms.
     pub updated_at: i64,
 }
@@ -842,6 +879,10 @@ pub struct TurnView {
     /// What the turn changed in the working directory; `None` when it changed nothing, or
     /// nothing is known yet.
     pub changes: Option<ChangesView>,
+    /// True when the turn has a pre-turn snapshot that can be restored.
+    pub can_rollback: bool,
+    /// True once a rollback restored the working directory to before this turn's changes.
+    pub rolled_back: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -1004,6 +1045,8 @@ pub struct ThreadView {
     pub title: String,
     pub info: ThreadInfo,
     pub state: ThreadState,
+    pub pinned: bool,
+    pub archived: bool,
     pub turns: Vec<TurnView>,
     pub items: Vec<ItemView>,
     pub requests: Vec<RequestView>,
@@ -1094,6 +1137,8 @@ fn shell_view(s: &nc_protocol::Shell, host: &Host) -> ShellView {
                 info: thread_info(t, Some(s), host),
                 state: thread_state(t.status),
                 pending_requests: t.pending_requests,
+                pinned: t.pinned,
+                archived: t.archived,
                 updated_at: t.updated_at,
             })
             .collect(),
@@ -1169,6 +1214,8 @@ fn thread_view(
         title: d.thread.title.clone(),
         info: thread_info(&d.thread, shell, host),
         state: thread_state(d.thread.status),
+        pinned: d.thread.pinned,
+        archived: d.thread.archived,
         turns: d
             .turns
             .iter()
@@ -1191,6 +1238,12 @@ fn thread_view(
                 ended_at: t.ended_at,
                 cost_usd: t.cost_usd,
                 changes: t.checkpoint.as_ref().and_then(changes_view),
+                can_rollback: t
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|c| c.before.as_ref())
+                    .is_some(),
+                rolled_back: t.rolled_back,
             })
             .collect(),
         items: d

@@ -180,6 +180,50 @@ final class AppModel {
         return files
     }
 
+    func rollbackTurn(thread: String, turn: String, toBefore: Bool = true) {
+        guard let core else { return }
+        Task {
+            await run { try await core.rollbackTurn(threadId: thread, turnId: turn, toBefore: toBefore) }
+            if selection == thread { self.thread = core.thread(id: thread) }
+        }
+    }
+
+    func renameThread(_ id: String, title: String) {
+        guard let core else { return }
+        Task {
+            await run { try await core.renameThread(threadId: id, title: title) }
+            shell = core.shell()
+            if selection == id { thread = core.thread(id: id) }
+        }
+    }
+
+    func pinThread(_ id: String, pinned: Bool) {
+        guard let core else { return }
+        Task {
+            await run { try await core.pinThread(threadId: id, pinned: pinned) }
+            shell = core.shell()
+            if selection == id { thread = core.thread(id: id) }
+        }
+    }
+
+    func archiveThread(_ id: String, archived: Bool) {
+        guard let core else { return }
+        Task {
+            await run { try await core.archiveThread(threadId: id, archived: archived) }
+            shell = core.shell()
+            if selection == id { thread = core.thread(id: id) }
+        }
+    }
+
+    func deleteThread(_ id: String) {
+        guard let core else { return }
+        Task {
+            await run { try await core.deleteThread(threadId: id) }
+            if selection == id { selection = nil }
+            shell = core.shell()
+        }
+    }
+
     func listDir(host: String, _ path: String?) async -> DirListingView? {
         guard let core else { return nil }
         var listing: DirListingView?

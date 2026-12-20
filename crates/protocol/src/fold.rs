@@ -91,6 +91,8 @@ impl Shell {
                 provider_session_id: provider_session_id.clone(),
                 add_dirs: add_dirs.clone(),
                 worktree: worktree.clone(),
+                pinned: false,
+                archived: false,
                 status: ThreadStatus::Idle,
                 active_turn_id: None,
                 pending_requests: 0,
@@ -98,6 +100,9 @@ impl Shell {
                 created_at: s.at,
                 updated_at: s.at,
             }),
+            Event::ThreadDeleted { thread_id } => {
+                self.threads.retain(|t| t.id != *thread_id);
+            }
             e => {
                 let Some(t) = e
                     .thread_id()
@@ -109,8 +114,9 @@ impl Shell {
             }
         }
         self.threads.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
@@ -126,6 +132,15 @@ fn thread_summary(t: &mut Thread, s: &Stored) {
             ..
         } => {
             t.provider_session_id = provider_session_id.clone();
+        }
+        Event::ThreadRenamed { title, .. } => {
+            t.title = title.clone();
+        }
+        Event::ThreadPinned { pinned, .. } => {
+            t.pinned = *pinned;
+        }
+        Event::ThreadArchived { archived, .. } => {
+            t.archived = *archived;
         }
         Event::TurnStarted { turn_id, .. } => {
             t.status = ThreadStatus::Running;
@@ -177,6 +192,7 @@ impl ThreadDetail {
                 started_at: s.at,
                 ended_at: None,
                 checkpoint: None,
+                rolled_back: false,
             }),
             Event::ItemStarted {
                 turn_id,
@@ -311,13 +327,29 @@ impl ThreadDetail {
             Event::MessageUnqueued { message_id, .. } => {
                 self.queued.retain(|q| &q.id != message_id)
             }
+            Event::TurnRolledBack {
+                target_turn_id,
+                to_before,
+                ..
+            } => {
+                if let Some(pos) = self.turns.iter().position(|t| t.id == *target_turn_id) {
+                    let start = if *to_before { pos } else { pos + 1 };
+                    for t in self.turns.iter_mut().skip(start) {
+                        t.rolled_back = true;
+                    }
+                }
+            }
             Event::ProjectAdded { .. }
             | Event::AccountAdded { .. }
             | Event::AccountChecked { .. }
             | Event::AccountAssigned { .. }
             | Event::DomainSet { .. }
             | Event::ThreadCreated { .. }
-            | Event::SessionBound { .. } => {}
+            | Event::SessionBound { .. }
+            | Event::ThreadRenamed { .. }
+            | Event::ThreadPinned { .. }
+            | Event::ThreadArchived { .. }
+            | Event::ThreadDeleted { .. } => {}
         }
     }
 }
