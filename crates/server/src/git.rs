@@ -256,6 +256,29 @@ impl Git {
         }
         Ok(removed)
     }
+
+    /// Tracked and non-ignored untracked files under `dir`, relative to `dir`. `None` when
+    /// `dir` is not inside a git checkout.
+    pub fn list_files(&self, dir: &Path) -> Result<Option<Vec<String>>> {
+        if self.toplevel(dir).is_none() {
+            return Ok(None);
+        }
+        let mut c = self.command(dir);
+        c.args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ]);
+        let out = self.output(c)?;
+        let files = out
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        Ok(Some(files))
+    }
 }
 
 /// A temporary index, removed when dropped (with the lock git may have left beside it).

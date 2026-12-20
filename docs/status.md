@@ -20,14 +20,9 @@ shrink to nothing.
 
 ## Daily-driver capabilities
 
-- **Richer turn interaction.** Permission/interaction modes (e.g. auto-accept edits, plan
-  mode), `AskUserQuestion` / structured choice cards, "always allow" rule suggestions, live
-  steering of a running turn, editing/reordering queued messages, and composer attachments /
-  `@`-mentions / `/` commands are not built.
-- **Error classification & notices.** Auth expiry hints, rate-limit notices, and overload
-  classification are not modeled yet.
-- **Workspace tools.** Interactive PTY terminals and workspace file search/read endpoints are
-  not built.
+- **Composer extras.** "Always allow" rule suggestions, composer file/image attachments, and
+  `/` slash commands are not built yet.
+- **Interactive PTY terminals.** Per-thread/project PTY terminals are not built yet.
 - **Agent-facing features.** Local MCP server, child threads (`delegate_task`),
   `request_secret`, thread search, automatic titles, HTML/browser previews, scheduled tasks,
   and usage meters are not built.

@@ -26,6 +26,7 @@ fn setup() -> Vec<Event> {
             account_id: "a".into(),
             title: "Fix the build".into(),
             model: "haiku".into(),
+            permission_mode: None,
             provider_session_id: "s-1".into(),
             add_dirs: vec![],
             worktree: None,

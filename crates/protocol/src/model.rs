@@ -60,6 +60,10 @@ pub enum ThreadStatus {
     Waiting,
 }
 
+fn default_permission_mode() -> String {
+    "default".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
@@ -67,6 +71,8 @@ pub struct Thread {
     pub account_id: String,
     pub title: String,
     pub model: String,
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String,
     pub provider_session_id: String,
     /// Extra directories the agent may work in, beside the project's.
     #[serde(default)]

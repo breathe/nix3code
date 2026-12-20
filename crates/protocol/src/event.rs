@@ -45,6 +45,9 @@ pub enum Event {
         account_id: String,
         title: String,
         model: String,
+        /// The permission/interaction mode (`"default"`, `"acceptEdits"`, `"plan"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
         /// The provider's session id, chosen up front so a crash before the first reply can
         /// still be resumed.
         provider_session_id: String,
@@ -55,6 +58,11 @@ pub enum Event {
         /// project's own checkout.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<crate::Worktree>,
+    },
+    /// The thread's permission/interaction mode changed.
+    ThreadModeSet {
+        thread_id: String,
+        permission_mode: String,
     },
     /// The provider assigned or replaced the session id for this thread (for example ACP's
     /// server-chosen `sessionId`).
@@ -68,6 +76,18 @@ pub enum Event {
         thread_id: String,
         message_id: String,
         text: String,
+    },
+    /// A queued message's text was edited before its turn started.
+    MessageEdited {
+        thread_id: String,
+        message_id: String,
+        text: String,
+    },
+    /// A queued message was moved to 0-based position `index` in the queue.
+    MessageReordered {
+        thread_id: String,
+        message_id: String,
+        index: u32,
     },
     /// A queued message left the queue: its turn started, or it was withdrawn.
     MessageUnqueued {
@@ -173,8 +193,11 @@ impl Event {
             | AccountAssigned { .. }
             | DomainSet { .. } => None,
             ThreadCreated { thread_id, .. }
+            | ThreadModeSet { thread_id, .. }
             | SessionBound { thread_id, .. }
             | MessageQueued { thread_id, .. }
+            | MessageEdited { thread_id, .. }
+            | MessageReordered { thread_id, .. }
             | MessageUnqueued { thread_id, .. }
             | TurnStarted { thread_id, .. }
             | ItemStarted { thread_id, .. }
@@ -203,8 +226,11 @@ impl Event {
             AccountAssigned { .. } => "account_assigned",
             DomainSet { .. } => "domain_set",
             ThreadCreated { .. } => "thread_created",
+            ThreadModeSet { .. } => "thread_mode_set",
             SessionBound { .. } => "session_bound",
             MessageQueued { .. } => "message_queued",
+            MessageEdited { .. } => "message_edited",
+            MessageReordered { .. } => "message_reordered",
             MessageUnqueued { .. } => "message_unqueued",
             TurnStarted { .. } => "turn_started",
             ItemStarted { .. } => "item_started",

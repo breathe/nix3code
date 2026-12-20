@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/009_domain_authorities.sql"),
     include_str!("migrations/010_worktrees_checkpoints.sql"),
     include_str!("migrations/011_lifecycle_rollback.sql"),
+    include_str!("migrations/012_modes_queue_order.sql"),
 ];
 
 #[derive(Debug)]
@@ -299,7 +300,7 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         let queued = self
             .conn
-            .prepare("SELECT id, text FROM queued WHERE thread_id = ?1 ORDER BY seq")?
+            .prepare("SELECT id, text FROM queued WHERE thread_id = ?1 ORDER BY position, seq")?
             .query_map([id], |r| {
                 Ok(nc_protocol::QueuedMessage {
                     id: r.get(0)?,
@@ -324,7 +325,7 @@ impl Store {
     fn threads<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Thread>> {
         let sql = format!(
             "SELECT id, project_id, account_id, title, model, provider_session_id, status, active_turn_id, last_seq, created_at, updated_at,
-               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending'), add_dirs, worktree, pinned, archived
+               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending'), add_dirs, worktree, pinned, archived, permission_mode
              FROM threads WHERE {filter}"
         );
         Ok(self
@@ -337,6 +338,7 @@ impl Store {
                     account_id: r.get(2)?,
                     title: r.get(3)?,
                     model: r.get(4)?,
+                    permission_mode: r.get(16)?,
                     provider_session_id: r.get(5)?,
                     status: dec_col(r, 6)?,
                     active_turn_id: r.get(7)?,
@@ -432,15 +434,26 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             account_id,
             title,
             model,
+            permission_mode,
             provider_session_id,
             add_dirs,
             worktree,
         } => {
             let worktree = worktree.as_ref().map(serde_json::to_string).transpose()?;
+            let mode = permission_mode.as_deref().unwrap_or("default");
             tx.execute(
-                "INSERT INTO threads (id, project_id, account_id, title, model, provider_session_id, status, last_seq, created_at, updated_at, add_dirs, worktree)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?8, ?8, ?9, ?10)",
-                params![thread_id, project_id, account_id, title, model, provider_session_id, seq, at, serde_json::to_string(add_dirs)?, worktree],
+                "INSERT INTO threads (id, project_id, account_id, title, model, permission_mode, provider_session_id, status, last_seq, created_at, updated_at, add_dirs, worktree)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'idle', ?8, ?9, ?9, ?10, ?11)",
+                params![thread_id, project_id, account_id, title, model, mode, provider_session_id, seq, at, serde_json::to_string(add_dirs)?, worktree],
+            )?;
+        }
+        Event::ThreadModeSet {
+            thread_id,
+            permission_mode,
+        } => {
+            tx.execute(
+                "UPDATE threads SET permission_mode = ?2 WHERE id = ?1",
+                params![thread_id, permission_mode],
             )?;
         }
         Event::TurnStarted {
@@ -589,9 +602,41 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             text,
         } => {
             tx.execute(
-                "INSERT INTO queued (id, thread_id, text, seq) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO queued (id, thread_id, text, seq, position)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), 0) + 1 FROM queued WHERE thread_id = ?2))",
                 params![message_id, thread_id, text, seq],
             )?;
+        }
+        Event::MessageEdited {
+            thread_id,
+            message_id,
+            text,
+        } => {
+            tx.execute(
+                "UPDATE queued SET text = ?3 WHERE id = ?1 AND thread_id = ?2",
+                params![message_id, thread_id, text],
+            )?;
+        }
+        Event::MessageReordered {
+            thread_id,
+            message_id,
+            index,
+        } => {
+            let mut ids: Vec<String> = tx
+                .prepare("SELECT id FROM queued WHERE thread_id = ?1 ORDER BY position, seq")?
+                .query_map([thread_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if let Some(pos) = ids.iter().position(|id| id == message_id) {
+                let item = ids.remove(pos);
+                let target = (*index as usize).min(ids.len());
+                ids.insert(target, item);
+                for (i, id) in ids.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE queued SET position = ?3 WHERE id = ?1 AND thread_id = ?2",
+                        params![id, thread_id, (i + 1) as i64],
+                    )?;
+                }
+            }
         }
         Event::MessageUnqueued {
             thread_id,

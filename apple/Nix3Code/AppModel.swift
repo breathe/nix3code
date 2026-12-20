@@ -139,9 +139,38 @@ final class AppModel {
         Task { await run { _ = try await core.send(threadId: id, text: text) } }
     }
 
+    func steer(_ text: String) {
+        guard let core, let id = selection else { return }
+        Task { await run { _ = try await core.steer(threadId: id, text: text) } }
+    }
+
+    func editQueued(_ messageId: String, text: String) {
+        guard let core, let id = selection else { return }
+        Task {
+            await run { try await core.editQueued(threadId: id, messageId: messageId, text: text) }
+            if selection == id { thread = core.thread(id: id) }
+        }
+    }
+
+    func moveQueued(_ messageId: String, to index: UInt32) {
+        guard let core, let id = selection else { return }
+        Task {
+            await run { try await core.moveQueued(threadId: id, messageId: messageId, index: index) }
+            if selection == id { thread = core.thread(id: id) }
+        }
+    }
+
     func unqueue(_ messageId: String) {
         guard let core, let id = selection else { return }
         Task { await run { try await core.unqueue(threadId: id, messageId: messageId) } }
+    }
+
+    func setThreadMode(_ mode: String) {
+        guard let core, let id = selection else { return }
+        Task {
+            await run { try await core.setThreadMode(threadId: id, permissionMode: mode) }
+            if selection == id { thread = core.thread(id: id) }
+        }
     }
 
     func interrupt() {
@@ -152,6 +181,16 @@ final class AppModel {
     func respond(_ requestId: String, allow: Bool) {
         guard let core, let id = selection else { return }
         Task { await run { try await core.respond(threadId: id, requestId: requestId, allow: allow) } }
+    }
+
+    func respondQuestions(_ requestId: String, answers: [String: String]) {
+        guard let core, let id = selection else { return }
+        Task { await run { try await core.respondQuestions(threadId: id, requestId: requestId, answers: answers) } }
+    }
+
+    func searchFiles(host: String, path: String, query: String) async -> [String] {
+        guard let core else { return [] }
+        return (try? await core.searchFiles(hostId: host, path: path, query: query, limit: 15)) ?? []
     }
 
     func startThread(_ new: NewThread) {

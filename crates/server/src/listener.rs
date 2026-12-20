@@ -437,16 +437,22 @@ async fn run(
         "thread.start" => {
             let a: ops::ThreadStart = args(&cmd.body)?;
             let (thread_id, turn_id) = e
-                .start_thread(
+                .start_thread_with_mode(
                     std::path::Path::new(&a.path),
                     &a.add_dirs,
                     &a.account_id,
                     &a.model,
                     &a.text,
                     a.worktree,
+                    a.permission_mode.as_deref(),
                 )
                 .await?;
             ok(ops::Started { thread_id, turn_id })
+        }
+        "thread.mode" => {
+            let a: ops::ThreadModeSet = args(&cmd.body)?;
+            e.set_thread_mode(&a.thread_id, &a.permission_mode).await?;
+            ok(())
         }
         "turn.diff" => {
             let a: ops::TurnDiffGet = args(&cmd.body)?;
@@ -487,11 +493,38 @@ async fn run(
             let a: ops::FsList = args(&cmd.body)?;
             ok(e.list_dir(a.path.as_deref().map(std::path::Path::new))?)
         }
+        "fs.search" => {
+            let a: ops::FsSearch = args(&cmd.body)?;
+            ok(
+                e.search_files(std::path::Path::new(&a.path), &a.query, a.limit)
+                    .await?,
+            )
+        }
+        "fs.read" => {
+            let a: ops::FsRead = args(&cmd.body)?;
+            ok(e.read_file(std::path::Path::new(&a.path), a.start_line, a.end_line)?)
+        }
         "thread.send" => {
             let a: ops::ThreadSend = args(&cmd.body)?;
             ok(ops::Created {
                 id: e.send(&a.thread_id, &a.text).await?,
             })
+        }
+        "thread.steer" => {
+            let a: ops::ThreadSteer = args(&cmd.body)?;
+            ok(ops::Created {
+                id: e.steer(&a.thread_id, &a.text).await?,
+            })
+        }
+        "thread.queue.edit" => {
+            let a: ops::ThreadQueueEdit = args(&cmd.body)?;
+            e.edit_queued(&a.thread_id, &a.message_id, &a.text)?;
+            ok(())
+        }
+        "thread.queue.move" => {
+            let a: ops::ThreadQueueMove = args(&cmd.body)?;
+            e.move_queued(&a.thread_id, &a.message_id, a.index)?;
+            ok(())
         }
         "thread.unqueue" => {
             let a: ops::ThreadUnqueue = args(&cmd.body)?;
@@ -505,7 +538,15 @@ async fn run(
         }
         "request.respond" => {
             let a: ops::RequestRespond = args(&cmd.body)?;
-            e.respond(&a.thread_id, &a.request_id, a.allow).await?;
+            e.respond_with(
+                &a.thread_id,
+                &a.request_id,
+                a.allow,
+                a.updated_input,
+                a.message,
+                a.interrupt.unwrap_or(false),
+            )
+            .await?;
             ok(())
         }
         other => Err(Fail(ErrorCode::BadRequest, format!("unknown op {other}"))),

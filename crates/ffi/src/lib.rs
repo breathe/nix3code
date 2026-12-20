@@ -3,6 +3,7 @@
 //! every Swift file. All multi-host orchestration and view assembly live in `nc-client` so
 //! SwiftUI and GPUI share them directly.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -168,6 +169,34 @@ impl Core {
         Ok(l.into())
     }
 
+    pub async fn search_files(
+        &self,
+        host_id: String,
+        path: String,
+        query: String,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>> {
+        let hub = self.hub.clone();
+        Ok(
+            on_runtime(async move { hub.search_files(&host_id, &path, &query, limit).await })
+                .await?,
+        )
+    }
+
+    pub async fn read_file(
+        &self,
+        host_id: String,
+        path: String,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<FileReadView> {
+        let hub = self.hub.clone();
+        let r =
+            on_runtime(async move { hub.read_file(&host_id, &path, start_line, end_line).await })
+                .await?;
+        Ok(r.into())
+    }
+
     pub async fn add_account(
         &self,
         host_id: String,
@@ -250,6 +279,14 @@ impl Core {
         Ok(on_runtime(async move { hub.start_thread(&new).await }).await?)
     }
 
+    pub async fn set_thread_mode(&self, thread_id: String, permission_mode: String) -> Result<()> {
+        let hub = self.hub.clone();
+        Ok(
+            on_runtime(async move { hub.set_thread_mode(&thread_id, &permission_mode).await })
+                .await?,
+        )
+    }
+
     pub async fn turn_diff(&self, thread_id: String, turn_id: String) -> Result<Vec<FileDiffView>> {
         let hub = self.hub.clone();
         let files = on_runtime(async move { hub.turn_diff(&thread_id, &turn_id).await }).await?;
@@ -294,6 +331,37 @@ impl Core {
         Ok(on_runtime(async move { hub.send(&thread_id, &text).await }).await?)
     }
 
+    pub async fn steer(&self, thread_id: String, text: String) -> Result<String> {
+        let hub = self.hub.clone();
+        Ok(on_runtime(async move { hub.steer(&thread_id, &text).await }).await?)
+    }
+
+    pub async fn edit_queued(
+        &self,
+        thread_id: String,
+        message_id: String,
+        text: String,
+    ) -> Result<()> {
+        let hub = self.hub.clone();
+        Ok(
+            on_runtime(async move { hub.edit_queued(&thread_id, &message_id, &text).await })
+                .await?,
+        )
+    }
+
+    pub async fn move_queued(
+        &self,
+        thread_id: String,
+        message_id: String,
+        index: u32,
+    ) -> Result<()> {
+        let hub = self.hub.clone();
+        Ok(
+            on_runtime(async move { hub.move_queued(&thread_id, &message_id, index).await })
+                .await?,
+        )
+    }
+
     pub async fn unqueue(&self, thread_id: String, message_id: String) -> Result<()> {
         let hub = self.hub.clone();
         Ok(on_runtime(async move { hub.unqueue(&thread_id, &message_id).await }).await?)
@@ -307,6 +375,20 @@ impl Core {
     pub async fn respond(&self, thread_id: String, request_id: String, allow: bool) -> Result<()> {
         let hub = self.hub.clone();
         Ok(on_runtime(async move { hub.respond(&thread_id, &request_id, allow).await }).await?)
+    }
+
+    pub async fn respond_questions(
+        &self,
+        thread_id: String,
+        request_id: String,
+        answers: HashMap<String, String>,
+    ) -> Result<()> {
+        let hub = self.hub.clone();
+        Ok(on_runtime(async move {
+            hub.respond_questions(&thread_id, &request_id, answers)
+                .await
+        })
+        .await?)
     }
 }
 
@@ -628,6 +710,31 @@ impl From<view::DirListingView> for DirListingView {
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FileReadView {
+    pub path: String,
+    pub content: String,
+    pub total_lines: u32,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub truncated: bool,
+    pub binary: bool,
+}
+
+impl From<view::FileReadView> for FileReadView {
+    fn from(v: view::FileReadView) -> Self {
+        FileReadView {
+            path: v.path,
+            content: v.content,
+            total_lines: v.total_lines,
+            start_line: v.start_line,
+            end_line: v.end_line,
+            truncated: v.truncated,
+            binary: v.binary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct NewThread {
     pub host_id: String,
     pub path: String,
@@ -636,6 +743,7 @@ pub struct NewThread {
     pub model: String,
     pub text: String,
     pub worktree: bool,
+    pub permission_mode: String,
 }
 
 impl From<NewThread> for view::NewThread {
@@ -648,6 +756,7 @@ impl From<NewThread> for view::NewThread {
             model: v.model,
             text: v.text,
             worktree: v.worktree,
+            permission_mode: v.permission_mode,
         }
     }
 }
@@ -663,6 +772,7 @@ pub struct ThreadInfo {
     pub account_name: String,
     pub model: String,
     pub model_name: String,
+    pub permission_mode: String,
     pub branch: Option<String>,
 }
 
@@ -678,6 +788,7 @@ impl From<view::ThreadInfo> for ThreadInfo {
             account_name: v.account_name,
             model: v.model,
             model_name: v.model_name,
+            permission_mode: v.permission_mode,
             branch: v.branch,
         }
     }
@@ -746,6 +857,27 @@ impl From<view::TurnState> for TurnState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TurnErrorKind {
+    None,
+    AuthExpired,
+    RateLimited,
+    Overloaded,
+    Other,
+}
+
+impl From<view::TurnErrorKind> for TurnErrorKind {
+    fn from(v: view::TurnErrorKind) -> Self {
+        match v {
+            view::TurnErrorKind::None => TurnErrorKind::None,
+            view::TurnErrorKind::AuthExpired => TurnErrorKind::AuthExpired,
+            view::TurnErrorKind::RateLimited => TurnErrorKind::RateLimited,
+            view::TurnErrorKind::Overloaded => TurnErrorKind::Overloaded,
+            view::TurnErrorKind::Other => TurnErrorKind::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct TurnView {
     pub id: String,
@@ -753,6 +885,7 @@ pub struct TurnView {
     pub state: TurnState,
     pub heading: Option<String>,
     pub note: Option<String>,
+    pub error_kind: TurnErrorKind,
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub cost_usd: Option<f64>,
@@ -769,6 +902,7 @@ impl From<view::TurnView> for TurnView {
             state: v.state.into(),
             heading: v.heading,
             note: v.note,
+            error_kind: v.error_kind.into(),
             started_at: v.started_at,
             ended_at: v.ended_at,
             cost_usd: v.cost_usd,
@@ -969,12 +1103,47 @@ impl From<view::RequestState> for RequestState {
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct QuestionOptionView {
+    pub label: String,
+    pub description: String,
+}
+
+impl From<view::QuestionOptionView> for QuestionOptionView {
+    fn from(v: view::QuestionOptionView) -> Self {
+        QuestionOptionView {
+            label: v.label,
+            description: v.description,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct QuestionView {
+    pub header: String,
+    pub question: String,
+    pub multi_select: bool,
+    pub options: Vec<QuestionOptionView>,
+}
+
+impl From<view::QuestionView> for QuestionView {
+    fn from(v: view::QuestionView) -> Self {
+        QuestionView {
+            header: v.header,
+            question: v.question,
+            multi_select: v.multi_select,
+            options: v.options.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct RequestView {
     pub id: String,
     pub item_id: Option<String>,
     pub tool_name: String,
     pub summary: String,
     pub input: String,
+    pub questions: Vec<QuestionView>,
     pub state: RequestState,
 }
 
@@ -986,6 +1155,7 @@ impl From<view::RequestView> for RequestView {
             tool_name: v.tool_name,
             summary: v.summary,
             input: v.input,
+            questions: v.questions.into_iter().map(Into::into).collect(),
             state: v.state.into(),
         }
     }

@@ -10,6 +10,7 @@ struct DraftView: View {
     @AppStorage("draft.model") private var modelId = ""
     @State private var addDirs: [String] = []
     @AppStorage("draft.worktree") private var worktree = false
+    @AppStorage("draft.mode") private var permissionMode = "default"
     @State private var picking: Picking?
     @State private var addingLogin = false
     @State private var signingIn = false
@@ -29,6 +30,7 @@ struct DraftView: View {
                 ComposerBox(text: $text, prompt: "Describe the task…", running: false, canSend: ready, send: send, stop: {}) {
                     loginMenu
                     modelMenu
+                    PermissionModeMenu(mode: permissionMode, disabled: false) { permissionMode = $0 }
                 }
                 if let missing { Text(missing).font(.caption).foregroundStyle(.secondary) }
             }
@@ -192,7 +194,7 @@ struct DraftView: View {
     private func send() {
         model.startThread(NewThread(hostId: hostId, path: directory, addDirs: addDirs, accountId: account,
                                     model: modelId, text: text.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    worktree: worktree))
+                                    worktree: worktree, permissionMode: permissionMode))
     }
 
     /// Fill in what was used last, or the first choice there is.

@@ -39,6 +39,7 @@ enum PreviewFixtures {
         accountName: "Claude (personal)",
         model: "claude-sonnet-4-6",
         modelName: "Sonnet 4.6",
+        permissionMode: "acceptEdits",
         branch: "nix3code/checkpoint-rollback"
     )
 
@@ -52,6 +53,7 @@ enum PreviewFixtures {
         accountName: "Antigravity (personal)",
         model: "gemini-4-neon",
         modelName: "Gemini 4 Neon",
+        permissionMode: "plan",
         branch: nil
     )
 
@@ -124,6 +126,27 @@ enum PreviewFixtures {
         toolName: "Bash",
         summary: "cargo test --workspace",
         input: "{\n  \"command\": \"cargo test --workspace\"\n}",
+        questions: [],
+        state: .pending
+    )
+
+    static let questionRequest = RequestView(
+        id: "req-q1",
+        itemId: nil,
+        toolName: "AskUserQuestion",
+        summary: "Which storage layout?",
+        input: "{}",
+        questions: [
+            QuestionView(
+                header: "Storage",
+                question: "Which checkpoint storage strategy should we use?",
+                multiSelect: false,
+                options: [
+                    QuestionOptionView(label: "Hidden git refs (Recommended)", description: "Zero impact on branches or user index"),
+                    QuestionOptionView(label: "Patch files in SQLite", description: "Works outside git repositories"),
+                ]
+            )
+        ],
         state: .pending
     )
 
@@ -174,6 +197,7 @@ enum PreviewFixtures {
                 state: .completed,
                 heading: nil,
                 note: nil,
+                errorKind: .none,
                 startedAt: nowMs - 180_000,
                 endedAt: nowMs - 142_000,
                 costUsd: 0.042,
@@ -187,6 +211,7 @@ enum PreviewFixtures {
                 state: .running,
                 heading: nil,
                 note: nil,
+                errorKind: .none,
                 startedAt: nowMs - 25_000,
                 endedAt: nil,
                 costUsd: nil,
@@ -335,6 +360,12 @@ enum PreviewFixtures {
 
 #Preview("Approval Card") {
     ApprovalCard(request: PreviewFixtures.pendingRequest)
+        .padding(20)
+        .frame(width: 560)
+}
+
+#Preview("Question Card") {
+    QuestionCard(request: PreviewFixtures.questionRequest)
         .padding(20)
         .frame(width: 560)
 }

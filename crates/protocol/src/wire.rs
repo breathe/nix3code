@@ -46,6 +46,7 @@ pub struct Command {
 /// Server → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerFrame {
     Reply {
         id: u64,
@@ -220,6 +221,9 @@ pub mod ops {
         /// directory's repository has checked out.
         #[serde(default)]
         pub worktree: bool,
+        /// Permission/interaction mode (`"default"`, `"acceptEdits"`, `"plan"`).
+        #[serde(default)]
+        pub permission_mode: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -330,11 +334,78 @@ pub mod ops {
         pub dirs: Vec<String>,
     }
 
+    /// Change a thread's permission/interaction mode (`"default"`, `"acceptEdits"`, `"plan"`). → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadModeSet {
+        pub thread_id: String,
+        pub permission_mode: String,
+    }
+
+    /// Search workspace files (gitignore-aware in git repos) for `@`-mentions and inspection.
+    /// → [`FileSearchReply`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct FsSearch {
+        pub path: String,
+        #[serde(default)]
+        pub query: String,
+        #[serde(default)]
+        pub limit: Option<u32>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct FileSearchReply {
+        pub files: Vec<String>,
+    }
+
+    /// Read a bounded slice of a file on the server. → [`FileReadReply`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct FsRead {
+        pub path: String,
+        #[serde(default)]
+        pub start_line: Option<u32>,
+        #[serde(default)]
+        pub end_line: Option<u32>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct FileReadReply {
+        pub path: String,
+        pub content: String,
+        pub total_lines: u32,
+        pub start_line: u32,
+        pub end_line: u32,
+        pub truncated: bool,
+        pub binary: bool,
+    }
+
     /// → [`Created`] (the turn)
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct ThreadSend {
         pub thread_id: String,
         pub text: String,
+    }
+
+    /// Interrupt a running turn (if any) and run `text` as the next turn immediately. → [`Created`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadSteer {
+        pub thread_id: String,
+        pub text: String,
+    }
+
+    /// Edit a queued message's text before its turn starts. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadQueueEdit {
+        pub thread_id: String,
+        pub message_id: String,
+        pub text: String,
+    }
+
+    /// Move a queued message to 0-based position `index`. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadQueueMove {
+        pub thread_id: String,
+        pub message_id: String,
+        pub index: u32,
     }
 
     /// Withdraw a message that is waiting for the running turn to end.
@@ -356,6 +427,15 @@ pub mod ops {
         pub thread_id: String,
         pub request_id: String,
         pub allow: bool,
+        /// Replacement tool input (e.g. `AskUserQuestion` with `answers` populated).
+        #[serde(default)]
+        pub updated_input: Option<serde_json::Value>,
+        /// Optional denial message forwarded to the agent.
+        #[serde(default)]
+        pub message: Option<String>,
+        /// When denying, whether to also interrupt the turn.
+        #[serde(default)]
+        pub interrupt: Option<bool>,
     }
 
     /// → [`EnrollStarted`]. Only on a connection without a token.

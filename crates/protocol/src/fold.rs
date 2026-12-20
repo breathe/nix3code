@@ -79,6 +79,7 @@ impl Shell {
                 account_id,
                 title,
                 model,
+                permission_mode,
                 provider_session_id,
                 add_dirs,
                 worktree,
@@ -88,6 +89,9 @@ impl Shell {
                 account_id: account_id.clone(),
                 title: title.clone(),
                 model: model.clone(),
+                permission_mode: permission_mode
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned()),
                 provider_session_id: provider_session_id.clone(),
                 add_dirs: add_dirs.clone(),
                 worktree: worktree.clone(),
@@ -132,6 +136,11 @@ fn thread_summary(t: &mut Thread, s: &Stored) {
             ..
         } => {
             t.provider_session_id = provider_session_id.clone();
+        }
+        Event::ThreadModeSet {
+            permission_mode, ..
+        } => {
+            t.permission_mode = permission_mode.clone();
         }
         Event::ThreadRenamed { title, .. } => {
             t.title = title.clone();
@@ -324,6 +333,22 @@ impl ThreadDetail {
                 id: message_id.clone(),
                 text: text.clone(),
             }),
+            Event::MessageEdited {
+                message_id, text, ..
+            } => {
+                if let Some(q) = self.queued.iter_mut().find(|q| &q.id == message_id) {
+                    q.text = text.clone();
+                }
+            }
+            Event::MessageReordered {
+                message_id, index, ..
+            } => {
+                if let Some(pos) = self.queued.iter().position(|q| &q.id == message_id) {
+                    let item = self.queued.remove(pos);
+                    let target = (*index as usize).min(self.queued.len());
+                    self.queued.insert(target, item);
+                }
+            }
             Event::MessageUnqueued { message_id, .. } => {
                 self.queued.retain(|q| &q.id != message_id)
             }
@@ -345,6 +370,7 @@ impl ThreadDetail {
             | Event::AccountAssigned { .. }
             | Event::DomainSet { .. }
             | Event::ThreadCreated { .. }
+            | Event::ThreadModeSet { .. }
             | Event::SessionBound { .. }
             | Event::ThreadRenamed { .. }
             | Event::ThreadPinned { .. }

@@ -372,6 +372,7 @@ async fn hub_merges_multiple_hosts_and_routes_commands() {
             model: "haiku".into(),
             text: "first".into(),
             worktree: false,
+            permission_mode: "default".into(),
         })
         .await
         .unwrap();
@@ -384,6 +385,7 @@ async fn hub_merges_multiple_hosts_and_routes_commands() {
             model: "haiku".into(),
             text: "second".into(),
             worktree: false,
+            permission_mode: "plan".into(),
         })
         .await
         .unwrap();

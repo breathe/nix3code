@@ -882,3 +882,105 @@ async fn a_login_runs_only_in_its_own_domains_directories() {
         Some(job.as_str())
     );
 }
+
+#[tokio::test]
+async fn modes_queue_edit_reorder_steer_and_fs_tools() {
+    let w = World::new("slice4");
+    std::fs::create_dir_all(w.project.join("src")).unwrap();
+    std::fs::write(
+        w.project.join("src/main.rs"),
+        "fn main() {\n    println!(\"hi\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w.project.join("src/lib.rs"),
+        "pub fn ok() -> bool { true }\n",
+    )
+    .unwrap();
+    std::fs::write(w.project.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+
+    let fake = Fake::default();
+    fake.script(vec![Step::Hang("working".into())]);
+    fake.script(vec![Step::Text("steered".into())]);
+    fake.script(vec![Step::Text("second".into())]);
+    fake.script(vec![Step::Text("first-edited".into())]);
+    let e = w.engine(&fake);
+    let a = e.add_account("Personal", None).unwrap();
+    let mut rx = e.subscribe();
+
+    // Start thread in plan mode.
+    let (t, _) = e
+        .start_thread_with_mode(&w.project, &[], &a, "haiku", "initial", false, Some("plan"))
+        .await
+        .unwrap();
+    until(&mut rx, "running", |ev| {
+        matches!(
+            ev,
+            Event::ItemStarted {
+                kind: ItemKind::AssistantText,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        e.thread(&t).unwrap().unwrap().thread.permission_mode,
+        "plan"
+    );
+
+    // Queue two messages, edit the first, reorder the second ahead of the first, then steer.
+    let m1 = e.send(&t, "first").await.unwrap();
+    let m2 = e.send(&t, "second").await.unwrap();
+    e.edit_queued(&t, &m1, "first-edited").unwrap();
+    e.move_queued(&t, &m2, 0).unwrap();
+    let queued = e.thread(&t).unwrap().unwrap().queued;
+    assert_eq!(
+        queued
+            .iter()
+            .map(|q| (q.id.as_str(), q.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(m2.as_str(), "second"), (m1.as_str(), "first-edited")]
+    );
+
+    // Steer interrupts the active turn and puts the steering message at index 0.
+    e.steer(&t, "urgent steer").await.unwrap();
+    // Wait for all 4 turns (interrupted initial + steer + second + first-edited) to finish.
+    for _ in 0..4 {
+        until(&mut rx, "turn end", turn_ended).await;
+    }
+    let detail = e.thread(&t).unwrap().unwrap();
+    let user_texts: Vec<&str> = detail
+        .items
+        .iter()
+        .filter(|i| i.kind == ItemKind::UserText)
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec!["initial", "urgent steer", "second", "first-edited"]
+    );
+
+    // Switch mode once idle; invalid mode is rejected.
+    assert!(e.set_thread_mode(&t, "nope").await.is_err());
+    e.set_thread_mode(&t, "acceptEdits").await.unwrap();
+    assert_eq!(
+        e.thread(&t).unwrap().unwrap().thread.permission_mode,
+        "acceptEdits"
+    );
+
+    // Workspace file search & read.
+    let found = e.search_files(&w.project, "main", Some(10)).await.unwrap();
+    assert_eq!(found.files, vec!["src/main.rs"]);
+    let read = e
+        .read_file(&w.project.join("src/main.rs"), Some(2), Some(3))
+        .unwrap();
+    assert!(!read.binary);
+    assert_eq!(read.total_lines, 3);
+    assert_eq!(read.start_line, 2);
+    assert_eq!(read.end_line, 3);
+    assert_eq!(read.content, "    println!(\"hi\");\n}");
+    let bin = e
+        .read_file(&w.project.join("blob.bin"), None, None)
+        .unwrap();
+    assert!(bin.binary);
+}

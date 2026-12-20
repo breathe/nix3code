@@ -351,6 +351,7 @@ impl Client {
     }
 
     /// Start a thread with its first message, in a directory on the server.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_thread(
         &self,
         path: &str,
@@ -359,14 +360,32 @@ impl Client {
         model: &str,
         text: &str,
         worktree: bool,
+        permission_mode: Option<&str>,
     ) -> Result<ops::Started> {
         decode(
             self.call(
                 "thread.start",
-                json!({ "path": path, "add_dirs": add_dirs, "account_id": account_id, "model": model, "text": text, "worktree": worktree }),
+                json!({
+                    "path": path,
+                    "add_dirs": add_dirs,
+                    "account_id": account_id,
+                    "model": model,
+                    "text": text,
+                    "worktree": worktree,
+                    "permission_mode": permission_mode,
+                }),
             )
             .await?,
         )
+    }
+
+    pub async fn set_thread_mode(&self, thread_id: &str, permission_mode: &str) -> Result<()> {
+        self.call(
+            "thread.mode",
+            json!({ "thread_id": thread_id, "permission_mode": permission_mode }),
+        )
+        .await
+        .map(drop)
     }
 
     /// What a turn changed, with each file's patch.
@@ -441,6 +460,38 @@ impl Client {
         decode(self.call("fs.list", json!({ "path": path })).await?)
     }
 
+    /// Search workspace files under `path` matching `query`.
+    pub async fn search_files(
+        &self,
+        path: &str,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<ops::FileSearchReply> {
+        decode(
+            self.call(
+                "fs.search",
+                json!({ "path": path, "query": query, "limit": limit }),
+            )
+            .await?,
+        )
+    }
+
+    /// Read a bounded line range of a file on the server.
+    pub async fn read_file(
+        &self,
+        path: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<ops::FileReadReply> {
+        decode(
+            self.call(
+                "fs.read",
+                json!({ "path": path, "start_line": start_line, "end_line": end_line }),
+            )
+            .await?,
+        )
+    }
+
     /// Start a turn. Returns its id.
     pub async fn send(&self, thread_id: &str, text: &str) -> Result<String> {
         self.created(
@@ -448,6 +499,35 @@ impl Client {
             json!({ "thread_id": thread_id, "text": text }),
         )
         .await
+    }
+
+    /// Interrupt a running turn (if any) and run `text` next.
+    pub async fn steer(&self, thread_id: &str, text: &str) -> Result<String> {
+        self.created(
+            "thread.steer",
+            json!({ "thread_id": thread_id, "text": text }),
+        )
+        .await
+    }
+
+    /// Edit a queued message's text.
+    pub async fn edit_queued(&self, thread_id: &str, message_id: &str, text: &str) -> Result<()> {
+        self.call(
+            "thread.queue.edit",
+            json!({ "thread_id": thread_id, "message_id": message_id, "text": text }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Move a queued message to 0-based `index`.
+    pub async fn move_queued(&self, thread_id: &str, message_id: &str, index: u32) -> Result<()> {
+        self.call(
+            "thread.queue.move",
+            json!({ "thread_id": thread_id, "message_id": message_id, "index": index }),
+        )
+        .await
+        .map(drop)
     }
 
     /// Withdraw a message queued behind the running turn.
@@ -467,9 +547,29 @@ impl Client {
     }
 
     pub async fn respond(&self, thread_id: &str, request_id: &str, allow: bool) -> Result<()> {
+        self.respond_with(thread_id, request_id, allow, None, None, false)
+            .await
+    }
+
+    pub async fn respond_with(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        allow: bool,
+        updated_input: Option<Value>,
+        message: Option<&str>,
+        interrupt: bool,
+    ) -> Result<()> {
         self.call(
             "request.respond",
-            json!({ "thread_id": thread_id, "request_id": request_id, "allow": allow }),
+            json!({
+                "thread_id": thread_id,
+                "request_id": request_id,
+                "allow": allow,
+                "updated_input": updated_input,
+                "message": message,
+                "interrupt": interrupt,
+            }),
         )
         .await
         .map(drop)

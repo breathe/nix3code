@@ -3,11 +3,17 @@ import SwiftUI
 /// Actions a pure thread view can invoke, decoupled from `AppModel` for offline `#Preview`s.
 struct ThreadActions {
     var send: (String) -> Void = { _ in }
+    var steer: (String) -> Void = { _ in }
     var interrupt: () -> Void = {}
+    var editQueued: (String, String) -> Void = { _, _ in }
+    var moveQueued: (String, UInt32) -> Void = { _, _ in }
     var unqueue: (String) -> Void = { _ in }
+    var setMode: (String) -> Void = { _ in }
     var respond: (String, Bool) -> Void = { _, _ in }
+    var answerQuestions: (String, [String: String]) -> Void = { _, _ in }
     var rollback: (String) -> Void = { _ in }
     var loadDiff: (String) async -> [FileDiffView]? = { _ in [] }
+    var searchFiles: (String) async -> [String] = { _ in [] }
 }
 
 /// Thin `AppModel` binding for a thread.
@@ -20,17 +26,26 @@ struct ThreadDetailView: View {
             thread: thread,
             actions: ThreadActions(
                 send: { model.send($0) },
+                steer: { model.steer($0) },
                 interrupt: { model.interrupt() },
+                editQueued: { model.editQueued($0, text: $1) },
+                moveQueued: { model.moveQueued($0, to: $1) },
                 unqueue: { model.unqueue($0) },
+                setMode: { model.setThreadMode($0) },
                 respond: { model.respond($0, allow: $1) },
+                answerQuestions: { model.respondQuestions($0, answers: $1) },
                 rollback: { model.rollbackTurn(thread: thread.id, turn: $0, toBefore: true) },
-                loadDiff: { await model.turnDiff(thread: thread.id, turn: $0) }
+                loadDiff: { await model.turnDiff(thread: thread.id, turn: $0) },
+                searchFiles: { query in
+                    guard !thread.info.projectPath.isEmpty else { return [] }
+                    return await model.searchFiles(host: thread.info.hostId, path: thread.info.projectPath, query: query)
+                }
             )
         )
     }
 }
 
-/// Pure, value-driven thread view: its turns and items, approval cards, diffs, and composer.
+/// Pure, value-driven thread view: its turns and items, approval/question cards, diffs, and composer.
 struct ThreadContentView: View {
     let thread: ThreadView
     var actions = ThreadActions()
@@ -51,12 +66,21 @@ struct ThreadContentView: View {
                                 items: thread.items.filter { $0.turnId == turn.id },
                                 requests: thread.requests,
                                 onRespond: actions.respond,
+                                onAnswerQuestions: actions.answerQuestions,
                                 onRollback: { actions.rollback(turn.id) },
                                 onLoadDiff: { await actions.loadDiff(turn.id) }
                             )
                         }
-                        ForEach(thread.queued, id: \.id) { message in
-                            QueuedRow(message: message, onUnqueue: { actions.unqueue(message.id) })
+                        ForEach(Array(thread.queued.enumerated()), id: \.element.id) { index, message in
+                            QueuedRow(
+                                message: message,
+                                canMoveUp: index > 0,
+                                canMoveDown: index + 1 < thread.queued.count,
+                                onEdit: { actions.editQueued(message.id, $0) },
+                                onMoveUp: { actions.moveQueued(message.id, UInt32(index - 1)) },
+                                onMoveDown: { actions.moveQueued(message.id, UInt32(index + 1)) },
+                                onUnqueue: { actions.unqueue(message.id) }
+                            )
                         }
                         Color.clear.frame(height: 1).id("end")
                     }
@@ -89,11 +113,51 @@ struct ThreadContentView: View {
                 running: thread.state != .idle,
                 info: thread.info,
                 onSend: actions.send,
-                onInterrupt: actions.interrupt
+                onSteer: actions.steer,
+                onInterrupt: actions.interrupt,
+                onSetMode: actions.setMode,
+                onSearchFiles: actions.searchFiles
             )
         }
         .navigationTitle(thread.title)
         .inlineTitle()
+    }
+}
+
+/// Permission/interaction mode picker shared by `DraftView` and `ThreadComposer`.
+struct PermissionModeMenu: View {
+    let mode: String
+    let disabled: Bool
+    let onSelect: (String) -> Void
+
+    private static let modes: [(id: String, label: String, icon: String)] = [
+        ("default", "Default", "shield"),
+        ("acceptEdits", "Accept edits", "pencil.and.outline"),
+        ("plan", "Plan", "map"),
+    ]
+
+    private var current: (id: String, label: String, icon: String) {
+        Self.modes.first { $0.id == mode } ?? Self.modes[0]
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(Self.modes, id: \.id) { m in
+                Button { onSelect(m.id) } label: {
+                    if m.id == mode {
+                        Label(m.label, systemImage: "checkmark")
+                    } else {
+                        Label(m.label, systemImage: m.icon)
+                    }
+                }
+            }
+        } label: {
+            Label(current.label, systemImage: current.icon)
+        }
+        .macMenu()
+        .disabled(disabled)
+        .help("Permission mode for this thread")
+        .accessibilityIdentifier("thread.mode")
     }
 }
 
@@ -114,6 +178,10 @@ struct ThreadHeader: View {
                 }
                 Label(info.accountName, systemImage: "person.crop.circle")
                 Label(info.modelName, systemImage: "cpu")
+                if info.permissionMode != "default" {
+                    Label(info.permissionMode == "acceptEdits" ? "Accept edits" : "Plan", systemImage: info.permissionMode == "plan" ? "map" : "pencil.and.outline")
+                        .foregroundStyle(.tint)
+                }
             }
             .fixedSize()
             .padding(.horizontal, 20)
@@ -132,6 +200,7 @@ struct TurnSection: View {
     let items: [ItemView]
     let requests: [RequestView]
     var onRespond: (String, Bool) -> Void = { _, _ in }
+    var onAnswerQuestions: (String, [String: String]) -> Void = { _, _ in }
     var onRollback: () -> Void = {}
     var onLoadDiff: () async -> [FileDiffView]? = { [] }
     @State private var confirmingRollback = false
@@ -146,16 +215,27 @@ struct TurnSection: View {
                 ItemRow(
                     item: item,
                     request: requests.first { $0.itemId == item.id && $0.state == .pending },
-                    onRespond: onRespond
+                    onRespond: onRespond,
+                    onAnswerQuestions: onAnswerQuestions
                 )
             }
             // Approvals not tied to a shown tool call.
             ForEach(requests.filter { r in r.state == .pending && !items.contains { $0.id == r.itemId } && r.itemId == nil }, id: \.id) { request in
-                ApprovalCard(request: request, onRespond: { onRespond(request.id, $0) })
+                RequestCard(
+                    request: request,
+                    onRespond: { onRespond(request.id, $0) },
+                    onAnswerQuestions: { onAnswerQuestions(request.id, $0) }
+                )
             }
             if let note = turn.note {
-                Label(note, systemImage: turn.state == .failed ? "exclamationmark.triangle" : "stop.circle")
-                    .font(.callout).foregroundStyle(turn.state == .failed ? .red : .secondary)
+                Label(note, systemImage: noteIcon)
+                    .font(.callout)
+                    .foregroundStyle(noteColor)
+                    .padding(turn.errorKind != .none ? 10 : 0)
+                    .background(
+                        turn.errorKind != .none ? AnyShapeStyle(noteColor.opacity(0.08)) : AnyShapeStyle(.clear),
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
             }
             if turn.changes != nil || turn.rolledBack || (turn.canRollback && threadIdle) {
                 HStack(spacing: 10) {
@@ -189,6 +269,24 @@ struct TurnSection: View {
         }
     }
 
+    private var noteIcon: String {
+        switch turn.errorKind {
+        case .authExpired: "key.slash"
+        case .rateLimited: "clock.badge.exclamationmark"
+        case .overloaded: "bolt.slash"
+        case .other: "exclamationmark.triangle"
+        case .none: turn.state == .failed ? "exclamationmark.triangle" : "stop.circle"
+        }
+    }
+
+    private var noteColor: Color {
+        switch turn.errorKind {
+        case .rateLimited, .overloaded: .orange
+        case .authExpired, .other: .red
+        case .none: turn.state == .failed ? .red : .secondary
+        }
+    }
+
     /// How long the turn has run or ran, and what it cost.
     @ViewBuilder private var footer: some View {
         if turn.state == .running {
@@ -213,10 +311,17 @@ func duration(from start: Int64, to end: Int64) -> String {
     return seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(String(format: "%02d", seconds % 60))s"
 }
 
-/// A message sent while an agent is working: it becomes the next turn. It can be withdrawn.
+/// A message sent while an agent is working: it becomes the next turn. It can be edited, reordered, or withdrawn.
 struct QueuedRow: View {
     let message: QueuedView
+    var canMoveUp = false
+    var canMoveDown = false
+    var onEdit: (String) -> Void = { _ in }
+    var onMoveUp: () -> Void = {}
+    var onMoveDown: () -> Void = {}
     var onUnqueue: () -> Void = {}
+    @State private var editing = false
+    @State private var draft = ""
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -225,16 +330,41 @@ struct QueuedRow: View {
                 .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 .foregroundStyle(.secondary)
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Label("Queued", systemImage: "clock").font(.caption).foregroundStyle(.secondary)
+                if canMoveUp {
+                    Button(action: onMoveUp) { Image(systemName: "arrow.up.circle") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .help("Move earlier in queue")
+                }
+                if canMoveDown {
+                    Button(action: onMoveDown) { Image(systemName: "arrow.down.circle") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .help("Move later in queue")
+                }
+                Button {
+                    draft = message.text
+                    editing = true
+                } label: { Image(systemName: "pencil") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help("Edit queued message")
                 Button(action: onUnqueue) { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
                     .help("Don't send this")
                     .accessibilityLabel("Remove queued message")
             }
+            .font(.caption)
         }
         .frame(maxWidth: 620, alignment: .trailing)
         .frame(maxWidth: .infinity, alignment: .trailing)
+        .alert("Edit queued message", isPresented: $editing) {
+            TextField("Message", text: $draft)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { onEdit(trimmed) }
+            }
+        }
     }
 }
 
@@ -242,6 +372,7 @@ struct ItemRow: View {
     let item: ItemView
     let request: RequestView?
     var onRespond: (String, Bool) -> Void = { _, _ in }
+    var onAnswerQuestions: (String, [String: String]) -> Void = { _, _ in }
 
     var body: some View {
         switch item.kind {
@@ -265,7 +396,13 @@ struct ItemRow: View {
         case .tool:
             VStack(alignment: .leading, spacing: 6) {
                 ToolRow(item: item)
-                if let request { ApprovalCard(request: request, onRespond: { onRespond(request.id, $0) }) }
+                if let request {
+                    RequestCard(
+                        request: request,
+                        onRespond: { onRespond(request.id, $0) },
+                        onAnswerQuestions: { onAnswerQuestions(request.id, $0) }
+                    )
+                }
             }
         }
     }
@@ -300,6 +437,105 @@ struct ToolRow: View {
         } else {
             Image(systemName: "wrench.and.screwdriver").foregroundStyle(.secondary)
         }
+    }
+}
+
+/// Renders either an interactive `QuestionCard` (for `AskUserQuestion`) or a tool `ApprovalCard`.
+struct RequestCard: View {
+    let request: RequestView
+    var onRespond: (Bool) -> Void = { _ in }
+    var onAnswerQuestions: ([String: String]) -> Void = { _ in }
+
+    var body: some View {
+        if !request.questions.isEmpty {
+            QuestionCard(request: request, onSubmit: onAnswerQuestions, onSkip: { onRespond(false) })
+        } else {
+            ApprovalCard(request: request, onRespond: onRespond)
+        }
+    }
+}
+
+struct QuestionCard: View {
+    let request: RequestView
+    var onSubmit: ([String: String]) -> Void = { _ in }
+    var onSkip: () -> Void = {}
+    @State private var chosen: [String: Set<String>] = [:]
+    @State private var custom: [String: String] = [:]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Question from agent", systemImage: "questionmark.circle.fill")
+                .font(.headline).foregroundStyle(.blue)
+            ForEach(request.questions, id: \.question) { q in
+                VStack(alignment: .leading, spacing: 6) {
+                    if !q.header.isEmpty {
+                        Text(q.header).font(.caption).fontWeight(.semibold).foregroundStyle(.secondary)
+                    }
+                    Text(q.question).font(.callout).fontWeight(.medium)
+                    ForEach(q.options, id: \.label) { opt in
+                        let selected = chosen[q.question]?.contains(opt.label) ?? false
+                        Button { toggle(q, opt.label) } label: {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: icon(multi: q.multiSelect, selected: selected))
+                                    .foregroundStyle(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(opt.label).font(.callout)
+                                    if !opt.description.isEmpty {
+                                        Text(opt.description).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            .padding(8)
+                            .background(selected ? Color.accentColor.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? Color.accentColor.opacity(0.4) : Color.secondary.opacity(0.25)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    TextField("Or type a custom answer…", text: Binding(
+                        get: { custom[q.question] ?? "" },
+                        set: { custom[q.question] = $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.callout)
+                }
+            }
+            HStack(spacing: 10) {
+                Button("Dismiss", action: onSkip).buttonStyle(.bordered)
+                Button("Submit") { onSubmit(buildAnswers()) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(buildAnswers().isEmpty)
+            }
+        }
+        .padding(12)
+        .background(.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.blue.opacity(0.35)))
+    }
+
+    private func icon(multi: Bool, selected: Bool) -> String {
+        if multi { return selected ? "checkmark.square.fill" : "square" }
+        return selected ? "largecircle.fill.circle" : "circle"
+    }
+
+    private func toggle(_ q: QuestionView, _ label: String) {
+        var set = chosen[q.question] ?? []
+        if q.multiSelect {
+            if set.contains(label) { set.remove(label) } else { set.insert(label) }
+        } else {
+            set = [label]
+        }
+        chosen[q.question] = set
+    }
+
+    private func buildAnswers() -> [String: String] {
+        var out: [String: String] = [:]
+        for q in request.questions {
+            var parts = q.options.map(\.label).filter { chosen[q.question]?.contains($0) == true }
+            let extra = (custom[q.question] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !extra.isEmpty { parts.append(extra) }
+            if !parts.isEmpty { out[q.question] = parts.joined(separator: ", ") }
+        }
+        return out
     }
 }
 
@@ -352,6 +588,7 @@ struct ComposerBox<Choices: View>: View {
     let canSend: Bool
     let send: () -> Void
     let stop: () -> Void
+    var steer: (() -> Void)? = nil
     @ViewBuilder let choices: Choices
     @FocusState private var focused: Bool
 
@@ -367,6 +604,12 @@ struct ComposerBox<Choices: View>: View {
                 choices
                 Spacer()
                 if running {
+                    if let steer, ready {
+                        Button("Steer", action: steer)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("Interrupt the current turn and run this next")
+                    }
                     Button(action: stop) { Image(systemName: "stop.fill").frame(width: 14, height: 14) }
                         .buttonStyle(.borderedProminent).tint(.red).clipShape(Circle())
                         .help("Stop (⌘.)")
@@ -404,22 +647,81 @@ struct ThreadComposer: View {
     let running: Bool
     let info: ThreadInfo
     var onSend: (String) -> Void = { _ in }
+    var onSteer: (String) -> Void = { _ in }
     var onInterrupt: () -> Void = {}
+    var onSetMode: (String) -> Void = { _ in }
+    var onSearchFiles: (String) async -> [String] = { _ in [] }
     @State private var text = ""
+    @State private var mentions: [String] = []
+
+    /// Active `@query` token at the end of the composer, if any.
+    private var mentionQuery: String? {
+        guard let at = text.lastIndex(of: "@") else { return nil }
+        if at > text.startIndex {
+            let prev = text[text.index(before: at)]
+            if !prev.isWhitespace { return nil }
+        }
+        let after = text[text.index(after: at)...]
+        if after.contains(where: \.isWhitespace) { return nil }
+        return String(after)
+    }
 
     var body: some View {
-        ComposerBox(text: $text, prompt: "Reply…", running: running, canSend: true, send: send, stop: onInterrupt) {
-            Text("\(info.accountName) · \(info.modelName)").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+        VStack(alignment: .leading, spacing: 6) {
+            if mentionQuery != nil, !mentions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(mentions, id: \.self) { file in
+                            Button { insertMention(file) } label: {
+                                Label(file, systemImage: "doc.text")
+                                    .font(.caption.monospaced())
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            ComposerBox(
+                text: $text,
+                prompt: "Reply… (type @ to mention a file)",
+                running: running,
+                canSend: true,
+                send: send,
+                stop: onInterrupt,
+                steer: steer
+            ) {
+                Text("\(info.accountName) · \(info.modelName)").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                PermissionModeMenu(mode: info.permissionMode, disabled: running, onSelect: onSetMode)
+            }
         }
         .frame(maxWidth: 860)
         .padding(.horizontal, 20)
         .padding(.bottom, 14)
         .padding(.top, 6)
         .frame(maxWidth: .infinity)
+        .task(id: mentionQuery) {
+            guard let q = mentionQuery else { mentions = []; return }
+            mentions = await onSearchFiles(q)
+        }
+    }
+
+    private func insertMention(_ file: String) {
+        guard let at = text.lastIndex(of: "@") else { return }
+        text = String(text[..<at]) + "@\(file) "
+        mentions = []
     }
 
     private func send() {
         onSend(text.trimmingCharacters(in: .whitespacesAndNewlines))
         text = ""
+        mentions = []
+    }
+
+    private func steer() {
+        onSteer(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        text = ""
+        mentions = []
     }
 }

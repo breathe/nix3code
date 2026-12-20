@@ -41,8 +41,22 @@ enum Action {
         thread_idx: usize,
         text: String,
     },
+    EditQueued {
+        thread_idx: usize,
+        msg_idx: usize,
+        text: String,
+    },
+    ReorderQueued {
+        thread_idx: usize,
+        msg_idx: usize,
+        target: u32,
+    },
     UnqueueOldest {
         thread_idx: usize,
+    },
+    SetMode {
+        thread_idx: usize,
+        mode: u8,
     },
     StartTurn {
         thread_idx: usize,
@@ -150,7 +164,22 @@ fn action_strategy() -> impl Strategy<Value = Action> {
         }),
         (0usize..4, short_text())
             .prop_map(|(thread_idx, text)| Action::QueueMessage { thread_idx, text }),
+        (0usize..4, 0usize..4, short_text()).prop_map(|(thread_idx, msg_idx, text)| {
+            Action::EditQueued {
+                thread_idx,
+                msg_idx,
+                text,
+            }
+        }),
+        (0usize..4, 0usize..4, 0u32..5).prop_map(|(thread_idx, msg_idx, target)| {
+            Action::ReorderQueued {
+                thread_idx,
+                msg_idx,
+                target,
+            }
+        }),
         (0usize..4).prop_map(|thread_idx| Action::UnqueueOldest { thread_idx }),
+        (0usize..4, 0u8..3).prop_map(|(thread_idx, mode)| Action::SetMode { thread_idx, mode }),
         (0usize..4, any::<bool>(), prop::option::of(short_text())).prop_map(
             |(thread_idx, continues_prev, origin)| Action::StartTurn {
                 thread_idx,
@@ -335,6 +364,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                     account_id: acct.into(),
                     title: format!("Thread {tid}"),
                     model: models[*model_idx % models.len()].into(),
+                    permission_mode: None,
                     provider_session_id: format!("init-{tid}"),
                     add_dirs: vec![],
                     worktree: worktree.then(|| Worktree {
@@ -374,6 +404,43 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                     });
                 }
             }
+            Action::EditQueued {
+                thread_idx,
+                msg_idx,
+                text,
+            } => {
+                if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
+                    && !t.queued.is_empty()
+                {
+                    let mid = t.queued[*msg_idx % t.queued.len()].clone();
+                    cur.push(Event::MessageEdited {
+                        thread_id: t.id.clone(),
+                        message_id: mid,
+                        text: text.clone(),
+                    });
+                }
+            }
+            Action::ReorderQueued {
+                thread_idx,
+                msg_idx,
+                target,
+            } => {
+                if let Some(t) = threads.get_mut(*thread_idx)
+                    && !t.deleted
+                    && !t.queued.is_empty()
+                {
+                    let pos = *msg_idx % t.queued.len();
+                    let mid = t.queued.remove(pos);
+                    let dst = (*target as usize).min(t.queued.len());
+                    t.queued.insert(dst, mid.clone());
+                    cur.push(Event::MessageReordered {
+                        thread_id: t.id.clone(),
+                        message_id: mid,
+                        index: *target,
+                    });
+                }
+            }
             Action::UnqueueOldest { thread_idx } => {
                 if let Some(t) = threads.get_mut(*thread_idx)
                     && !t.deleted
@@ -383,6 +450,21 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                     cur.push(Event::MessageUnqueued {
                         thread_id: t.id.clone(),
                         message_id: mid,
+                    });
+                }
+            }
+            Action::SetMode { thread_idx, mode } => {
+                if let Some(t) = threads.get(*thread_idx)
+                    && !t.deleted
+                {
+                    let m = match mode % 3 {
+                        0 => "default",
+                        1 => "acceptEdits",
+                        _ => "plan",
+                    };
+                    cur.push(Event::ThreadModeSet {
+                        thread_id: t.id.clone(),
+                        permission_mode: m.into(),
                     });
                 }
             }

@@ -2,6 +2,7 @@
 //! number of servers, merges their shells and catalogs into one set of [`crate::view`] records,
 //! routes thread and host commands to the right server, and emits coalesced [`HubChange`]s.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,9 +11,9 @@ use nc_protocol::wire::ops;
 use tokio::sync::mpsc;
 
 use crate::view::{
-    AuthorityView, ConnectionView, DirListingView, DomainCheckView, FileDiffView, HostView,
-    NewThread, ShellView, ThreadView, catalog_view, dir_listing_view, domain_check_view,
-    file_diff_view, shell_view, thread_view,
+    AuthorityView, ConnectionView, DirListingView, DomainCheckView, FileDiffView, FileReadView,
+    HostView, NewThread, ShellView, ThreadView, catalog_view, dir_listing_view, domain_check_view,
+    file_diff_view, file_read_view, shell_view, thread_view,
 };
 use crate::{Client, Connection, DeviceKey, Enrollment, Error, Result};
 
@@ -290,6 +291,30 @@ impl Hub {
         Ok(dir_listing_view(c.list_dir(path).await?))
     }
 
+    pub async fn search_files(
+        &self,
+        host_id: &str,
+        path: &str,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>> {
+        let c = self.host(host_id)?.client.clone();
+        Ok(c.search_files(path, query, limit).await?.files)
+    }
+
+    pub async fn read_file(
+        &self,
+        host_id: &str,
+        path: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<FileReadView> {
+        let c = self.host(host_id)?.client.clone();
+        Ok(file_read_view(
+            c.read_file(path, start_line, end_line).await?,
+        ))
+    }
+
     pub async fn add_account(
         &self,
         host_id: &str,
@@ -352,6 +377,7 @@ impl Hub {
 
     pub async fn start_thread(&self, new: &NewThread) -> Result<String> {
         let c = self.host(&new.host_id)?.client.clone();
+        let mode = (!new.permission_mode.is_empty()).then_some(new.permission_mode.as_str());
         Ok(c.start_thread(
             &new.path,
             &new.add_dirs,
@@ -359,9 +385,15 @@ impl Hub {
             &new.model,
             &new.text,
             new.worktree,
+            mode,
         )
         .await?
         .thread_id)
+    }
+
+    pub async fn set_thread_mode(&self, thread_id: &str, permission_mode: &str) -> Result<()> {
+        let c = self.host_of(thread_id)?.client.clone();
+        c.set_thread_mode(thread_id, permission_mode).await
     }
 
     pub async fn turn_diff(&self, thread_id: &str, turn_id: &str) -> Result<Vec<FileDiffView>> {
@@ -405,6 +437,21 @@ impl Hub {
         c.send(thread_id, text).await
     }
 
+    pub async fn steer(&self, thread_id: &str, text: &str) -> Result<String> {
+        let c = self.host_of(thread_id)?.client.clone();
+        c.steer(thread_id, text).await
+    }
+
+    pub async fn edit_queued(&self, thread_id: &str, message_id: &str, text: &str) -> Result<()> {
+        let c = self.host_of(thread_id)?.client.clone();
+        c.edit_queued(thread_id, message_id, text).await
+    }
+
+    pub async fn move_queued(&self, thread_id: &str, message_id: &str, index: u32) -> Result<()> {
+        let c = self.host_of(thread_id)?.client.clone();
+        c.move_queued(thread_id, message_id, index).await
+    }
+
     pub async fn unqueue(&self, thread_id: &str, message_id: &str) -> Result<()> {
         let c = self.host_of(thread_id)?.client.clone();
         c.unqueue(thread_id, message_id).await
@@ -418,6 +465,34 @@ impl Hub {
     pub async fn respond(&self, thread_id: &str, request_id: &str, allow: bool) -> Result<()> {
         let c = self.host_of(thread_id)?.client.clone();
         c.respond(thread_id, request_id, allow).await
+    }
+
+    /// Answer an `AskUserQuestion` permission request by merging `answers` into the original
+    /// tool input and allowing it.
+    pub async fn respond_questions(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        answers: HashMap<String, String>,
+    ) -> Result<()> {
+        let c = self.host_of(thread_id)?.client.clone();
+        let mut updated = c
+            .thread(thread_id)
+            .and_then(|d| {
+                d.requests
+                    .into_iter()
+                    .find(|r| r.id == request_id)
+                    .map(|r| r.input)
+            })
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert(
+                "answers".into(),
+                serde_json::to_value(answers).unwrap_or_default(),
+            );
+        }
+        c.respond_with(thread_id, request_id, true, Some(updated), None, false)
+            .await
     }
 }
 

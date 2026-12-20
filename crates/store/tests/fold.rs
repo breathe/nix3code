@@ -31,6 +31,7 @@ fn batches() -> Vec<Vec<Event>> {
             account_id: "a".into(),
             title: "one".into(),
             model: "haiku".into(),
+            permission_mode: None,
             provider_session_id: "s".into(),
             add_dirs: vec![],
             worktree: None,
@@ -41,6 +42,7 @@ fn batches() -> Vec<Vec<Event>> {
             account_id: "a".into(),
             title: "two".into(),
             model: "haiku".into(),
+            permission_mode: Some("plan".into()),
             provider_session_id: "s2".into(),
             add_dirs: vec![],
             worktree: Some(Worktree {

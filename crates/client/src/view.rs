@@ -148,6 +148,17 @@ pub struct DirListingView {
     pub dirs: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileReadView {
+    pub path: String,
+    pub content: String,
+    pub total_lines: u32,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub truncated: bool,
+    pub binary: bool,
+}
+
 /// A thread to start: where, who, which model, and its first message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewThread {
@@ -159,6 +170,8 @@ pub struct NewThread {
     pub text: String,
     /// In a git worktree of its own, on a new branch.
     pub worktree: bool,
+    /// `"default"`, `"acceptEdits"`, or `"plan"`.
+    pub permission_mode: String,
 }
 
 /// Where and with what a thread runs, in words.
@@ -175,6 +188,8 @@ pub struct ThreadInfo {
     pub model: String,
     /// "Haiku 5.5", or the model's id when the catalog doesn't know it.
     pub model_name: String,
+    /// `"default"`, `"acceptEdits"`, or `"plan"`.
+    pub permission_mode: String,
     /// The branch of the thread's own worktree, when it has one.
     pub branch: Option<String>,
 }
@@ -208,6 +223,15 @@ pub enum TurnState {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnErrorKind {
+    None,
+    AuthExpired,
+    RateLimited,
+    Overloaded,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnView {
     pub id: String,
@@ -218,6 +242,8 @@ pub struct TurnView {
     pub heading: Option<String>,
     /// What ended it, in words, when it didn't simply complete.
     pub note: Option<String>,
+    /// Classified error category for actionable UI notices.
+    pub error_kind: TurnErrorKind,
     /// Unix ms.
     pub started_at: i64,
     pub ended_at: Option<i64>,
@@ -323,12 +349,28 @@ pub enum RequestState {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct QuestionOptionView {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuestionView {
+    pub header: String,
+    pub question: String,
+    pub multi_select: bool,
+    pub options: Vec<QuestionOptionView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RequestView {
     pub id: String,
     pub item_id: Option<String>,
     pub tool_name: String,
     pub summary: String,
     pub input: String,
+    /// Populated when `tool_name == "AskUserQuestion"` and the input carries structured choices.
+    pub questions: Vec<QuestionView>,
     pub state: RequestState,
 }
 
@@ -426,6 +468,18 @@ pub fn dir_listing_view(l: ops::DirListing) -> DirListingView {
         parent: l.parent,
         home: l.home,
         dirs: l.dirs,
+    }
+}
+
+pub fn file_read_view(r: ops::FileReadReply) -> FileReadView {
+    FileReadView {
+        path: r.path,
+        content: r.content,
+        total_lines: r.total_lines,
+        start_line: r.start_line,
+        end_line: r.end_line,
+        truncated: r.truncated,
+        binary: r.binary,
     }
 }
 
@@ -580,6 +634,7 @@ pub fn thread_view(
                         .then(|| "Continued after the server restarted".to_owned())
                 }),
                 note: turn_note(t),
+                error_kind: classify_turn_error(t),
                 started_at: t.started_at,
                 ended_at: t.ended_at,
                 cost_usd: t.cost_usd,
@@ -634,6 +689,7 @@ pub fn thread_view(
                     .clone()
                     .unwrap_or_else(|| tool_summary(&r.tool_name, &r.input)),
                 input: pretty(&r.input),
+                questions: parse_questions(&r.tool_name, &r.input),
                 state: match r.status {
                     RequestStatus::Pending => RequestState::Pending,
                     RequestStatus::Allowed => RequestState::Allowed,
@@ -787,6 +843,7 @@ fn thread_info(
             .unwrap_or_default(),
         model: t.model.clone(),
         model_name,
+        permission_mode: t.permission_mode.clone(),
         branch: t.worktree.as_ref().map(|w| w.branch.clone()),
     }
 }
@@ -807,6 +864,86 @@ fn changes_view(c: &nc_protocol::Checkpoint) -> Option<ChangesView> {
     })
 }
 
+pub fn classify_turn_error(t: &nc_protocol::Turn) -> TurnErrorKind {
+    if t.status != TurnStatus::Failed {
+        return TurnErrorKind::None;
+    }
+    let msg = t.error.as_deref().unwrap_or_default().to_lowercase();
+    if msg.contains("401")
+        || msg.contains("unauthorized")
+        || msg.contains("authentication")
+        || msg.contains("not logged in")
+        || msg.contains("signed out")
+        || msg.contains("invalid api key")
+        || msg.contains("oauth")
+        || msg.contains("token expired")
+    {
+        TurnErrorKind::AuthExpired
+    } else if msg.contains("429")
+        || msg.contains("rate limit")
+        || msg.contains("rate_limit")
+        || msg.contains("too many requests")
+        || msg.contains("quota")
+    {
+        TurnErrorKind::RateLimited
+    } else if msg.contains("529")
+        || msg.contains("503")
+        || msg.contains("overloaded")
+        || msg.contains("temporarily unavailable")
+    {
+        TurnErrorKind::Overloaded
+    } else {
+        TurnErrorKind::Other
+    }
+}
+
+pub fn parse_questions(tool_name: &str, input: &Value) -> Vec<QuestionView> {
+    if tool_name != "AskUserQuestion" {
+        return vec![];
+    }
+    let Some(arr) = input.get("questions").and_then(Value::as_array) else {
+        return vec![];
+    };
+    arr.iter()
+        .filter_map(|q| {
+            let question = q.get("question").and_then(Value::as_str)?.to_owned();
+            let header = q
+                .get("header")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let multi_select = q
+                .get("multiSelect")
+                .or_else(|| q.get("multi_select"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let options = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|o| {
+                            let label = o.get("label").and_then(Value::as_str)?.to_owned();
+                            let description = o
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            Some(QuestionOptionView { label, description })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(QuestionView {
+                header,
+                question,
+                multi_select,
+                options,
+            })
+        })
+        .collect()
+}
+
 fn turn_note(t: &nc_protocol::Turn) -> Option<String> {
     let cause = match t.cause.as_deref() {
         Some("server_restart") => Some("Cut short when the server restarted."),
@@ -818,7 +955,18 @@ fn turn_note(t: &nc_protocol::Turn) -> Option<String> {
     match (t.status, cause, &t.error) {
         (TurnStatus::Completed | TurnStatus::Running, _, _) => None,
         (_, Some(c), _) => Some(c.to_owned()),
-        (TurnStatus::Failed, None, Some(e)) => Some(e.clone()),
+        (TurnStatus::Failed, None, Some(e)) => Some(match classify_turn_error(t) {
+            TurnErrorKind::AuthExpired => {
+                format!("Sign-in expired — re-authenticate in Settings. ({e})")
+            }
+            TurnErrorKind::RateLimited => {
+                format!("Rate limited by provider — wait a moment and retry. ({e})")
+            }
+            TurnErrorKind::Overloaded => {
+                format!("Provider is overloaded — retry shortly. ({e})")
+            }
+            TurnErrorKind::None | TurnErrorKind::Other => e.clone(),
+        }),
         (TurnStatus::Interrupted, None, _) => Some("Interrupted.".to_owned()),
         (TurnStatus::Failed, None, None) => Some("Failed.".to_owned()),
     }
@@ -870,5 +1018,58 @@ mod tests {
         assert_eq!(tilde("/Users/ncohen/src", "/Users/ncohen"), "~/src");
         assert_eq!(tilde("/Users/ncohen2", "/Users/ncohen"), "/Users/ncohen2");
         assert_eq!(tilde("/tmp", "/Users/ncohen"), "/tmp");
+    }
+
+    #[test]
+    fn parses_ask_user_question_and_classifies_errors() {
+        let qs = parse_questions(
+            "AskUserQuestion",
+            &json!({
+                "questions": [{
+                    "header": "Database",
+                    "question": "Which DB?",
+                    "multiSelect": false,
+                    "options": [
+                        { "label": "SQLite", "description": "Embedded" },
+                        { "label": "Postgres", "description": "Server" }
+                    ]
+                }]
+            }),
+        );
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].header, "Database");
+        assert_eq!(qs[0].options.len(), 2);
+        assert!(parse_questions("Bash", &json!({"command": "ls"})).is_empty());
+
+        let mk_turn = |err: &str| nc_protocol::Turn {
+            id: "u".into(),
+            ordinal: 1,
+            status: TurnStatus::Failed,
+            continues: None,
+            origin: None,
+            cause: None,
+            error: Some(err.into()),
+            cost_usd: None,
+            started_at: 0,
+            ended_at: Some(1),
+            checkpoint: None,
+            rolled_back: false,
+        };
+        assert_eq!(
+            classify_turn_error(&mk_turn("HTTP 401 unauthorized: token expired")),
+            TurnErrorKind::AuthExpired
+        );
+        assert_eq!(
+            classify_turn_error(&mk_turn("429 rate_limit exceeded")),
+            TurnErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_turn_error(&mk_turn("529 overloaded_error")),
+            TurnErrorKind::Overloaded
+        );
+        assert_eq!(
+            classify_turn_error(&mk_turn("unexpected exit")),
+            TurnErrorKind::Other
+        );
     }
 }

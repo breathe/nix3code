@@ -280,6 +280,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// What subscribers receive: logged events, and streamed text ahead of the log.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Push {
     Event(Stored),
     Delta(Delta),
@@ -555,6 +556,119 @@ impl Engine {
         })
     }
 
+    /// Search files inside `path` (gitignore-aware inside git checkouts) matching `query`.
+    pub async fn search_files(
+        &self,
+        path: &Path,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<ops::FileSearchReply> {
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(Error::NotFound(format!("directory {}", path.display())));
+        }
+        let inner = self.inner.clone();
+        let dir = path.to_path_buf();
+        let query = query.to_owned();
+        let limit = limit.unwrap_or(30).clamp(1, 100) as usize;
+        let files = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let mut candidates = match inner.git.list_files(&dir) {
+                Ok(Some(files)) => files,
+                _ => walk_files(&dir, 10_000),
+            };
+            let q = query.trim().to_lowercase();
+            if q.is_empty() {
+                candidates.sort();
+                candidates.truncate(limit);
+                return Ok(candidates);
+            }
+            let tokens: Vec<&str> = q.split_whitespace().collect();
+            let mut scored: Vec<(i32, String)> = candidates
+                .into_iter()
+                .filter_map(|p| score_path(&p, &tokens).map(|score| (score, p)))
+                .collect();
+            scored.sort_by(|(sa, pa), (sb, pb)| sb.cmp(sa).then_with(|| pa.cmp(pb)));
+            scored.truncate(limit);
+            Ok(scored.into_iter().map(|(_, p)| p).collect())
+        })
+        .await
+        .map_err(|e| Error::Invalid(e.to_string()))??;
+        Ok(ops::FileSearchReply { files })
+    }
+
+    /// Read a bounded line range of a file on the server.
+    pub fn read_file(
+        &self,
+        path: &Path,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<ops::FileReadReply> {
+        if !path.is_absolute() || !path.is_file() {
+            return Err(Error::NotFound(format!("file {}", path.display())));
+        }
+        const MAX_RAW_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_OUT_BYTES: usize = 256 * 1024;
+        const MAX_LINES: u32 = 500;
+        let meta = std::fs::metadata(path)?;
+        let raw_truncated = meta.len() as usize > MAX_RAW_BYTES;
+        let bytes = {
+            use std::io::Read as _;
+            let mut f = std::fs::File::open(path)?;
+            let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_RAW_BYTES));
+            f.by_ref()
+                .take(MAX_RAW_BYTES as u64)
+                .read_to_end(&mut buf)?;
+            buf
+        };
+        let probe = &bytes[..bytes.len().min(8192)];
+        if probe.contains(&0) {
+            return Ok(ops::FileReadReply {
+                path: path.to_string_lossy().into_owned(),
+                content: String::new(),
+                total_lines: 0,
+                start_line: 1,
+                end_line: 0,
+                truncated: false,
+                binary: true,
+            });
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let all_lines: Vec<&str> = text.lines().collect();
+        let total_lines = all_lines.len() as u32;
+        let start = start_line.unwrap_or(1).max(1);
+        let wanted_end = end_line
+            .unwrap_or_else(|| start.saturating_add(199))
+            .min(start.saturating_add(MAX_LINES - 1));
+        let end = wanted_end.min(total_lines);
+        let mut content = String::new();
+        let mut actual_end = start.saturating_sub(1);
+        let mut truncated = raw_truncated || end < total_lines;
+        if start <= total_lines && start <= end {
+            for (idx, line) in all_lines[(start - 1) as usize..end as usize]
+                .iter()
+                .enumerate()
+            {
+                if !content.is_empty() && content.len() + line.len() + 1 > MAX_OUT_BYTES {
+                    truncated = true;
+                    break;
+                }
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(line);
+                actual_end = start + idx as u32;
+            }
+        }
+        Ok(ops::FileReadReply {
+            path: path.to_string_lossy().into_owned(),
+            content,
+            total_lines,
+            start_line: start,
+            end_line: actual_end,
+            truncated,
+            binary: false,
+        })
+    }
+
     /// Start a thread with its first message. `path` becomes a project if it isn't one yet;
     /// the title is the message's first line. Returns the thread and turn ids.
     pub async fn start_thread(
@@ -566,8 +680,27 @@ impl Engine {
         text: &str,
         worktree: bool,
     ) -> Result<(String, String)> {
+        self.start_thread_with_mode(path, add_dirs, account_id, model, text, worktree, None)
+            .await
+    }
+
+    /// Like [`Engine::start_thread`], with an optional per-thread `permission_mode`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_thread_with_mode(
+        &self,
+        path: &Path,
+        add_dirs: &[String],
+        account_id: &str,
+        model: &str,
+        text: &str,
+        worktree: bool,
+        permission_mode: Option<&str>,
+    ) -> Result<(String, String)> {
         if text.trim().is_empty() {
             return Err(Error::Invalid("a thread starts with a message".into()));
+        }
+        if let Some(m) = permission_mode {
+            validate_permission_mode(m)?;
         }
         for dir in add_dirs {
             let dir = Path::new(dir);
@@ -597,8 +730,15 @@ impl Engine {
         } else {
             None
         };
-        let thread_id =
-            self.create_thread_in(&project_id, account_id, &title, model, add_dirs, worktree)?;
+        let thread_id = self.create_thread_with_mode(
+            &project_id,
+            account_id,
+            &title,
+            model,
+            add_dirs,
+            worktree,
+            permission_mode,
+        )?;
         let turn_id = self.send(&thread_id, text).await?;
         Ok((thread_id, turn_id))
     }
@@ -1144,6 +1284,25 @@ impl Engine {
         add_dirs: &[String],
         worktree: Option<Worktree>,
     ) -> Result<String> {
+        self.create_thread_with_mode(
+            project_id, account_id, title, model, add_dirs, worktree, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_with_mode(
+        &self,
+        project_id: &str,
+        account_id: &str,
+        title: &str,
+        model: &str,
+        add_dirs: &[String],
+        worktree: Option<Worktree>,
+        permission_mode: Option<&str>,
+    ) -> Result<String> {
+        if let Some(m) = permission_mode {
+            validate_permission_mode(m)?;
+        }
         let shell = self.shell()?;
         if !shell.projects.iter().any(|p| p.id == project_id) {
             return Err(Error::NotFound(format!("project {project_id}")));
@@ -1167,11 +1326,33 @@ impl Engine {
             account_id: account_id.to_owned(),
             title: title.to_owned(),
             model: model.to_owned(),
+            permission_mode: permission_mode.map(str::to_owned),
             provider_session_id: new_id(),
             add_dirs: add_dirs.to_vec(),
             worktree,
         }])?;
         Ok(id)
+    }
+
+    /// Change a thread's permission/interaction mode (`"default"`, `"acceptEdits"`, `"plan"`).
+    /// Closes any idle provider session so the next turn starts with the new mode.
+    pub async fn set_thread_mode(&self, thread_id: &str, permission_mode: &str) -> Result<()> {
+        validate_permission_mode(permission_mode)?;
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if detail.thread.active_turn_id.is_some() {
+            return Err(Error::Busy(thread_id.to_owned()));
+        }
+        let session = self.inner.runs.lock().unwrap().remove(thread_id);
+        if let Some(session) = session {
+            session.close().await;
+        }
+        self.inner.append(vec![Event::ThreadModeSet {
+            thread_id: thread_id.to_owned(),
+            permission_mode: permission_mode.to_owned(),
+        }])?;
+        Ok(())
     }
 
     /// Send a user message. An idle thread starts a turn with it (and the turn's id comes
@@ -1195,6 +1376,76 @@ impl Engine {
         }])?;
         // The turn may have ended while this was being queued.
         let _ = self.inner.idle.send(thread_id.to_owned());
+        Ok(message_id)
+    }
+
+    /// Edit a queued message's text before its turn starts.
+    pub fn edit_queued(&self, thread_id: &str, message_id: &str, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(Error::Invalid("queued message cannot be empty".into()));
+        }
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if !detail.queued.iter().any(|q| q.id == message_id) {
+            return Err(Error::NotFound(format!("queued message {message_id}")));
+        }
+        self.inner.append(vec![Event::MessageEdited {
+            thread_id: thread_id.to_owned(),
+            message_id: message_id.to_owned(),
+            text: text.to_owned(),
+        }])?;
+        Ok(())
+    }
+
+    /// Move a queued message to 0-based position `index` in the queue.
+    pub fn move_queued(&self, thread_id: &str, message_id: &str, index: u32) -> Result<()> {
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if !detail.queued.iter().any(|q| q.id == message_id) {
+            return Err(Error::NotFound(format!("queued message {message_id}")));
+        }
+        self.inner.append(vec![Event::MessageReordered {
+            thread_id: thread_id.to_owned(),
+            message_id: message_id.to_owned(),
+            index,
+        }])?;
+        Ok(())
+    }
+
+    /// Steer the thread: if idle, starts a turn immediately; if running, places `text` at the
+    /// front of the queue and interrupts the active turn so `text` runs next.
+    pub async fn steer(&self, thread_id: &str, text: &str) -> Result<String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(Error::Invalid("steering message cannot be empty".into()));
+        }
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if detail.thread.active_turn_id.is_none() && detail.queued.is_empty() {
+            return self.send(thread_id, text).await;
+        }
+        let message_id = new_id();
+        self.inner.append(vec![
+            Event::MessageQueued {
+                thread_id: thread_id.to_owned(),
+                message_id: message_id.clone(),
+                text: text.to_owned(),
+            },
+            Event::MessageReordered {
+                thread_id: thread_id.to_owned(),
+                message_id: message_id.clone(),
+                index: 0,
+            },
+        ])?;
+        if detail.thread.active_turn_id.is_some() {
+            let _ = self.interrupt(thread_id).await;
+        } else {
+            let _ = self.inner.idle.send(thread_id.to_owned());
+        }
         Ok(message_id)
     }
 
@@ -1279,15 +1530,28 @@ impl Engine {
 
     /// Answer an open approval.
     pub async fn respond(&self, thread_id: &str, request_id: &str, allow: bool) -> Result<()> {
+        self.respond_with(thread_id, request_id, allow, None, None, false)
+            .await
+    }
+
+    /// Answer an open approval or structured question (`AskUserQuestion`), optionally supplying
+    /// `updated_input` (when allowing) or a denial `message` / `interrupt` flag.
+    pub async fn respond_with(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        allow: bool,
+        updated_input: Option<serde_json::Value>,
+        message: Option<String>,
+        interrupt: bool,
+    ) -> Result<()> {
         let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
         let decision = if allow {
-            Decision::Allow {
-                updated_input: None,
-            }
+            Decision::Allow { updated_input }
         } else {
             Decision::Deny {
-                message: "The user denied this tool call.".into(),
-                interrupt: false,
+                message: message.unwrap_or_else(|| "The user denied this tool call.".into()),
+                interrupt,
             }
         };
         let (resolution, result) = match session {
@@ -1443,6 +1707,11 @@ impl Engine {
             // Names and chains only; a credential's content is never read here.
             tracing::info!(thread = %thread.id, domain = %domain.name, ?given, ?missing, "the agent's authorities");
         }
+        let permission_mode = if thread.permission_mode == "default" {
+            self.inner.cfg.permission_mode.clone()
+        } else {
+            thread.permission_mode.clone()
+        };
         let mut req = StartRequest {
             cwd: workdir(&shell, thread)?,
             add_dirs: thread.add_dirs.iter().map(PathBuf::from).collect(),
@@ -1451,7 +1720,7 @@ impl Engine {
             // `detail` was read before this turn started, so any turn in it reached the provider.
             resume: !detail.turns.is_empty(),
             model: thread.model.clone(),
-            permission_mode: self.inner.cfg.permission_mode.clone(),
+            permission_mode,
             env,
         };
         let started = match prov.start(req.clone()).await {
@@ -2072,6 +2341,76 @@ fn hostname() -> String {
     }
 }
 
+fn validate_permission_mode(mode: &str) -> Result<()> {
+    match mode {
+        "default" | "acceptEdits" | "plan" => Ok(()),
+        other => Err(Error::Invalid(format!(
+            "unsupported permission mode {other:?} (expected default, acceptEdits, or plan)"
+        ))),
+    }
+}
+
+/// Fallback bounded file walk for non-git directories, skipping hidden dirs and build caches.
+fn walk_files(root: &Path, cap: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().into_owned());
+                if out.len() >= cap {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Score a relative file path against lowercased query tokens. `None` if any token fails to match.
+fn score_path(path: &str, tokens: &[&str]) -> Option<i32> {
+    let lower = path.to_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let mut score = 0i32;
+    for tok in tokens {
+        if base == *tok {
+            score += 200;
+        } else if base.starts_with(tok) {
+            score += 120;
+        } else if base.contains(tok) {
+            score += 80;
+        } else if lower.contains(tok) {
+            score += 40;
+        } else if is_subsequence(tok, &lower) {
+            score += 15;
+        } else {
+            return None;
+        }
+    }
+    // Prefer shorter, shallower paths on ties.
+    score -= (path.len() as i32) / 4;
+    Some(score)
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut it = haystack.chars();
+    needle.chars().all(|c| it.any(|h| h == c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2102,6 +2441,7 @@ mod tests {
             account_id: "a".into(),
             title: String::new(),
             model: "haiku".into(),
+            permission_mode: "default".into(),
             provider_session_id: "s".into(),
             add_dirs: vec![],
             worktree: None,
@@ -2155,5 +2495,15 @@ mod tests {
             (Some("t2"), recent),
         ];
         assert!(continuation_allowed(&detail(&spread), now));
+    }
+
+    #[test]
+    fn path_scoring_prefers_exact_and_basename_matches() {
+        let exact = score_path("crates/server/src/engine.rs", &["engine.rs"]).unwrap();
+        let substr = score_path("crates/server/tests/engine.rs", &["engine"]).unwrap();
+        let fuzzy = score_path("crates/server/src/listener.rs", &["lsnr"]).unwrap();
+        assert!(exact > substr);
+        assert!(substr > fuzzy);
+        assert!(score_path("crates/server/src/git.rs", &["zzz"]).is_none());
     }
 }
