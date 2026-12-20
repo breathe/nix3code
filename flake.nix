@@ -423,14 +423,12 @@
         "{commit}"
       ];
       provable.targets.main = {
-        # The gate signs the channel's commit as this authority, and a follower pins the key:
-        # only what this gate admitted is followed. The gating Mac has it as a key its Secure
-        # Enclave holds (its routes file says so); the key never exists as a file.
-        # Kept as `nix-code-channel` until a renamed hardware key is endorsed in nixos-home.
-        channelAuthority = "nix-code-channel";
-        channelKeys = [
-          "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNDRDzlchwPhbrT5u12fAlJ9aqyqqJjmX1PbpBwvOJK+KlJK7AMYXIa1ijEZ0xuTcq1xSVD2FJAV0SmofBWwVWM="
-        ];
+        # The gate signs the channel's commit as this authority and co-signs it with the
+        # post-quantum ML-DSA-65 authority; followers pin both keys, so only what this gate
+        # admitted is followed. Both keys live in the gating Mac's Secure Enclave.
+        channelAuthority = "nix3code-channel";
+        channelCosigner = "nix3code-channel-pq";
+        channelKeys = import ./nix/channel-keys.nix;
         # The gate pushes the channel there, so another machine can follow it.
         channelRemote = "origin";
         checks.aarch64-darwin = [
