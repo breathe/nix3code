@@ -189,6 +189,7 @@ impl Provider for AntigravityProvider {
                 cwd: req.cwd,
                 add_dirs: req.add_dirs,
                 model: req.model,
+                permission_mode: req.permission_mode,
                 resume_session_id: req.resume.then_some(req.session_id),
                 auth_method_id: Some(AUTH_METHOD.into()),
                 client_name: "nix3code".into(),

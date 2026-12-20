@@ -29,6 +29,7 @@ pub struct SessionOptions {
     pub cwd: PathBuf,
     pub add_dirs: Vec<PathBuf>,
     pub model: String,
+    pub permission_mode: String,
     /// When `Some`, attempt `session/resume` with this id before falling back to `session/new`.
     pub resume_session_id: Option<String>,
     /// When `Some`, call `authenticate` with this method id before opening a session.
@@ -291,6 +292,26 @@ impl AcpSession {
                 tracing::warn!(model = %opts.model, %e, "ACP session/set_config_option(model) refused");
             }
         }
+
+        // Resume preserves the old mode. Explicitly reset even to default, and never
+        // expose a session to the engine if the provider refused the requested policy.
+        let mode = match opts.permission_mode.as_str() {
+            "default" => "default",
+            "plan" => "plan",
+            "acceptEdits" => "accept-edits",
+            other => {
+                return Err(Error::Refused(format!(
+                    "unsupported ACP permission mode {other:?}"
+                )));
+            }
+        };
+        session
+            .request(
+                "session/set_mode",
+                json!({ "sessionId": session_id, "modeId": mode }),
+                Some(STARTUP_TIMEOUT),
+            )
+            .await?;
 
         let version = init["agentInfo"]["version"].as_str().map(str::to_owned);
         let _ = session.inner.events.send(Event::Init {

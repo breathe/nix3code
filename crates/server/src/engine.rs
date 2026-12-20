@@ -1171,10 +1171,22 @@ impl Engine {
         let dir = self.workdir(&detail.thread)?;
         let inner = self.inner.clone();
         let restore_commit = commit.clone();
-        tokio::task::spawn_blocking(move || inner.git.restore(&dir, &restore_commit))
-            .await
-            .map_err(|e| Error::Invalid(e.to_string()))?
-            .map_err(|e| Error::Invalid(e.to_string()))?;
+        // Keep a separate recovery point for every attempt, including partial restores.
+        let recovery = checkpoint_ref(
+            thread_id,
+            turn_id,
+            &format!("pre-rollback/{}", uuid::Uuid::new_v4()),
+        );
+        tokio::task::spawn_blocking(move || {
+            inner.git.capture(&dir, &recovery)?.ok_or_else(|| {
+                crate::git::Error("could not snapshot checkout before rollback".into())
+            })?;
+            tracing::info!(%recovery, "saved checkout before rollback");
+            inner.git.restore(&dir, &restore_commit)
+        })
+        .await
+        .map_err(|e| Error::Invalid(e.to_string()))?
+        .map_err(|e| Error::Invalid(e.to_string()))?;
         self.inner.append(vec![Event::TurnRolledBack {
             thread_id: thread_id.to_owned(),
             target_turn_id: turn_id.to_owned(),

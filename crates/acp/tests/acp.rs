@@ -51,6 +51,7 @@ fn opts(resume: Option<&str>) -> SessionOptions {
         cwd: PathBuf::from("/tmp/project"),
         add_dirs: vec![],
         model: "default".into(),
+        permission_mode: "default".into(),
         resume_session_id: resume.map(str::to_owned),
         auth_method_id: Some("oauth-personal".into()),
         client_name: "nix3code".into(),
@@ -100,6 +101,14 @@ async fn handshake_streaming_tool_permission_and_turn_end() {
             json!({ "sessionId": "acp-sess-42" }),
         ))
         .await;
+        let mode = fake.read_msg().await;
+        assert_eq!(mode["method"], "session/set_mode");
+        assert_eq!(
+            mode["params"],
+            json!({"sessionId": "acp-sess-42", "modeId": "default"})
+        );
+        fake.send_msg(wire::response_ok(mode["id"].clone(), json!({})))
+            .await;
 
         // 4. session/prompt
         let prompt = fake.read_msg().await;
@@ -304,6 +313,14 @@ async fn resume_falls_back_to_new_session_and_interrupt_cancels_turn() {
             json!({ "sessionId": "fresh-sess" }),
         ))
         .await;
+        let mode = fake.read_msg().await;
+        assert_eq!(mode["method"], "session/set_mode");
+        assert_eq!(
+            mode["params"],
+            json!({"sessionId": "fresh-sess", "modeId": "default"})
+        );
+        fake.send_msg(wire::response_ok(mode["id"].clone(), json!({})))
+            .await;
 
         let prompt = fake.read_msg().await;
         assert_eq!(prompt["method"], "session/prompt");
@@ -336,4 +353,42 @@ async fn resume_falls_back_to_new_session_and_interrupt_cancels_turn() {
 
     session.close().await;
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_applies_requested_mode_and_fails_closed_on_refusal() {
+    for (requested, expected, refused) in [
+        ("plan", "plan", false),
+        ("acceptEdits", "accept-edits", false),
+        ("default", "default", false),
+        ("plan", "plan", true),
+    ] {
+        let (transport, mut fake) = FakeAcp::new();
+        let server = tokio::spawn(async move {
+            for method in ["initialize", "authenticate", "session/resume"] {
+                let req = fake.read_msg().await;
+                assert_eq!(req["method"], method);
+                fake.send_msg(wire::response_ok(req["id"].clone(), json!({})))
+                    .await;
+            }
+            let mode = fake.read_msg().await;
+            assert_eq!(mode["method"], "session/set_mode");
+            assert_eq!(
+                mode["params"],
+                json!({"sessionId":"saved", "modeId":expected})
+            );
+            let id = mode["id"].clone();
+            fake.send_msg(if refused {
+                wire::response_err(id, -32602, "mode refused")
+            } else {
+                wire::response_ok(id, json!({}))
+            })
+            .await;
+        });
+        let mut options = opts(Some("saved"));
+        options.permission_mode = requested.into();
+        let result = AcpSession::start(transport, options, None).await;
+        server.await.unwrap();
+        assert_eq!(result.is_err(), refused);
+    }
 }

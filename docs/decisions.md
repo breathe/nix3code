@@ -244,7 +244,12 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   directory is snapshotted, not its extra directories.
 - `git` is pinned (`gitMinimal`) and compiled into the server like `claude`, never found on
   `PATH`; `NIX3CODE_GIT` names another in the dev shell.
-- Not built: restoring a snapshot (rollback), and removing old snapshots.
+- Rollback restores the whole checkout. Before each attempt the server saves tracked and
+  non-ignored untracked work under `refs/nix3code/checkpoints/<thread>/<turn>/pre-rollback/<uuid>`.
+  If saving fails, rollback stops. Find recovery refs with
+  `git for-each-ref --sort=-committerdate refs/nix3code/checkpoints | grep /pre-rollback/`
+  and recover a file with `git restore --source=<ref> --worktree -- <path>`.
+  Old snapshots are retained.
 
 ## Looking at the app
 
@@ -354,7 +359,7 @@ for required behaviour (`apps/server/src/orchestration-v2/`, mainly `ClaudeAdapt
   `Event::SessionBound` so restarts and subsequent turns resume the provider's real session id.
 - **ACP adapter (`crates/acp`, `nc-acp`) and Antigravity (`agy acp`).** `AcpSession` implements
   ACP v1 JSON-RPC 2.0 over stdio (`initialize`, `authenticate`, `session/new`, `session/resume`,
-  `session/set_config_option`, `session/prompt`, `session/cancel`, `session/update`,
+  `session/set_mode`, `session/set_config_option`, `session/prompt`, `session/cancel`, `session/update`,
   `session/request_permission`). `AntigravityProvider` drives the pinned `agy` CLI (`1.6.1`)
   and isolates each login's credentials by setting `GEMINI_HOME=<account_dir>`,
   `AGY_ACP_FORCE_FILE_STORAGE=1`, `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TMPDIR=<account_dir>/tmp`,

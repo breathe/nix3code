@@ -203,7 +203,7 @@ impl Provider for FakeAcpProvider {
                             }))
                             .await;
                         }
-                        "session/set_config_option" => {
+                        "session/set_mode" | "session/set_config_option" => {
                             send(json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
                         }
                         "session/prompt" => {
@@ -280,6 +280,7 @@ impl Provider for FakeAcpProvider {
                 cwd: req.cwd,
                 add_dirs: req.add_dirs,
                 model: req.model,
+                permission_mode: req.permission_mode,
                 resume_session_id: req.resume.then_some(req.session_id),
                 auth_method_id: Some("oauth-personal".into()),
                 client_name: "nix3code".into(),

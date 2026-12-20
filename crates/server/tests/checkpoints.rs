@@ -320,6 +320,19 @@ async fn rolling_back_a_turn_restores_the_working_tree_and_keeps_ignored_files()
     e.interrupt(&t).await.unwrap();
     next_checkpoint(&mut rx).await;
 
+    // An unrelated edit after the turn must survive in a recovery snapshot.
+    w.write("notes.txt", "later work\n");
+    let prefix = format!("refs/nix3code/checkpoints/{t}/{turn}/pre-rollback");
+    // Block creation of the recovery ref. Nothing may be restored in this case.
+    w.git(&["update-ref", &prefix, "HEAD"]);
+    assert!(e.rollback_turn(&t, &turn, true).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(w.project.join("notes.txt")).unwrap(),
+        "later work\n"
+    );
+    assert!(!e.thread(&t).unwrap().unwrap().turns[0].rolled_back);
+    w.git(&["update-ref", "-d", &prefix]);
+
     // Roll back to before the turn.
     e.rollback_turn(&t, &turn, true).await.unwrap();
 
@@ -341,6 +354,27 @@ async fn rolling_back_a_turn_restores_the_working_tree_and_keeps_ignored_files()
 
     let d = e.thread(&t).unwrap().unwrap();
     assert!(d.turns[0].rolled_back);
+    let refs = w.git(&["for-each-ref", "--format=%(refname)", &prefix]);
+    let recovery = refs.trim();
+    assert_eq!(
+        w.git(&["show", &format!("{recovery}:notes.txt")]),
+        "later work\n"
+    );
+    assert_eq!(
+        w.git(&["show", &format!("{recovery}:a.txt")]),
+        "corrupted\n"
+    );
+    e.rollback_turn(&t, &turn, false).await.unwrap();
+    assert_eq!(
+        w.git(&["for-each-ref", "--format=%(refname)", &prefix])
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(
+        w.git(&["show", &format!("{recovery}:notes.txt")]),
+        "later work\n"
+    );
 }
 
 #[tokio::test]
