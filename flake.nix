@@ -503,7 +503,6 @@
               rust
               pkgs.rust-analyzer
               pkgs.cargo-nextest
-              pkgs.jq # Antigravity workspace hook
               pkgs.sqlite
               pkgs.nixfmt
             ]

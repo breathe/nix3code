@@ -11,6 +11,11 @@ Minimal, solid, opinionated. Do not add machinery the current phase doesn't need
 - **No Node, no TypeScript** at build or run time. If a JS runtime is truly unavoidable, it is Bun,
   and it needs an argument in the PR.
 - **Nix provides every dependency** (`nix develop`). Xcode is the only host install.
+- **Antigravity:** Run project tools from the repo root with `provable shell -- <command>`
+  on each invocation, e.g. `provable shell -- cargo test -p nc-acp`. For a pipeline use
+  `provable shell -- sh -c '…'`. Provable caches the environment and observes tracked
+  changes on the next invocation. Don't reuse exported variables across commands.
+  Keep Git and shell repair commands independent of the project shell.
 - **One trust model.** Every request is allowed by a chain of proofs (federated identity →
   Tailscale peer → device key → attenuable Biscuit token); each link only narrows. Do not add a
   second auth mechanism.

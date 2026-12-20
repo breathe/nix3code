@@ -4,6 +4,7 @@
   stdenvNoCC,
   fetchurl,
   makeWrapper,
+  jq,
   autoPatchelfHook,
   glibc,
 }:
@@ -33,7 +34,9 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     install -Dm755 antigravity "$out/libexec/agy/agy"
+    # Workspace hooks run before the project shell, including under ACP.
     makeWrapper "$out/libexec/agy/agy" "$out/bin/agy" \
+      --set NIX3CODE_HOOK_JQ ${lib.getExe jq} \
       --set AGY_CLI_DISABLE_AUTO_UPDATE true
     runHook postInstall
   '';
