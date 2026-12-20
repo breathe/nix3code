@@ -1,12 +1,12 @@
 {
-  "nix3code-push": {
+  "nix3code-push-and-admit": {
     "PreToolUse": [
       {
         "matcher": "run_command",
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -x \"${NIX3CODE_HOOK_JQ:-}\" ]; then \"$NIX3CODE_HOOK_JQ\" -ce --arg root \"$(git rev-parse --show-toplevel)\" --arg origin \"$(git remote get-url --push --all origin)\" 'if .toolCall.name == \"run_command\" and $root != \"\" and .cwd == $root and .workspacePaths == [$root] and (.toolCall.args.Cwd // $root) == $root and $origin == \"git@github.com:breathe/nix3code.git\" and (.toolCall.args.CommandLine | IN(\"git push\", \"git push origin\", \"git push origin main\", \"git push origin HEAD\", \"git push origin HEAD:main\")) then {decision: \"auto_approve\"} else {decision: \"allow\"} end' || printf '%s\\n' '{\"decision\":\"ask\"}'; else printf '%s\\n' '{\"decision\":\"allow\"}'; fi"
+            "command": "if [ -x \"${NIX3CODE_HOOK_JQ:-}\" ]; then \"$NIX3CODE_HOOK_JQ\" -ce --arg root \"$(git rev-parse --show-toplevel)\" --arg origin \"$(git remote get-url --push --all origin)\" 'if .toolCall.name == \"run_command\" and $root != \"\" and .cwd == $root and .workspacePaths == [$root] and (.toolCall.args.Cwd // $root) == $root and $origin == \"git@github.com:breathe/nix3code.git\" and (.toolCall.args.CommandLine | IN(\"git push\", \"git push origin\", \"git push origin main\", \"git push origin HEAD\", \"git push origin HEAD:main\", \"provable shell -- provable admit --wait 300 main\")) then {decision: \"auto_approve\"} else {decision: \"allow\"} end' || printf '%s\\n' '{\"decision\":\"ask\"}'; else printf '%s\\n' '{\"decision\":\"allow\"}'; fi"
           }
         ]
       }
