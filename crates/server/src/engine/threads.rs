@@ -264,8 +264,6 @@ impl Engine {
         if let Some(session) = session {
             session.close().await;
         }
-        // Close interactive PTYs before removing the worktree so no shell holds the directory busy.
-        self.close_thread_terminals(thread_id).await;
         self.inner.append(vec![Event::ThreadModeSet {
             thread_id: thread_id.to_owned(),
             permission_mode: permission_mode.to_owned(),
@@ -463,6 +461,41 @@ impl Engine {
         message: Option<String>,
         interrupt: bool,
     ) -> Result<()> {
+        // Settle in-memory `request_secret` prompts without persisting the secret value.
+        if let Some(waiter) = self.inner.secret_waiters.lock().unwrap().remove(request_id) {
+            let (resolution, result) = if allow {
+                let secret = updated_input
+                    .as_ref()
+                    .and_then(|v| v.get("secret"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                match secret {
+                    Some(secret) => {
+                        let _ = waiter.send(Ok(secret));
+                        (Resolution::Allowed, Ok(()))
+                    }
+                    None => {
+                        let _ = waiter.send(Err("missing secret value".into()));
+                        (
+                            Resolution::Denied,
+                            Err(Error::Invalid("missing updated_input.secret".into())),
+                        )
+                    }
+                }
+            } else {
+                let reason =
+                    message.unwrap_or_else(|| "The user denied the secret request.".into());
+                let _ = waiter.send(Err(reason));
+                (Resolution::Denied, Ok(()))
+            };
+            let _ = self.inner.append(vec![Event::RequestResolved {
+                thread_id: thread_id.to_owned(),
+                request_id: request_id.to_owned(),
+                resolution,
+            }]);
+            return result;
+        }
+
         let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
         let decision = if allow {
             Decision::Allow { updated_input }

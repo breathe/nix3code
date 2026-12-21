@@ -6,6 +6,7 @@
 //! provider session, at most three times in a row within five minutes.
 
 mod accounts;
+mod agent_tools;
 mod checkpoints;
 mod fs;
 mod pump;
@@ -27,7 +28,7 @@ use nc_claude::{Session, SpawnConfig, Start};
 use nc_protocol::{Delta, Event, Outcome, Shell, Stored, ThreadDetail, wire::ops};
 use nc_store::Store;
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use checkpoints::checkpoint_after;
 
@@ -316,6 +317,9 @@ pub(super) struct Inner {
     pub(super) runs: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
     /// Live interactive PTY terminals, by terminal id.
     terminals: Mutex<HashMap<String, Arc<terminals::TerminalSession>>>,
+    /// Pending in-memory secret prompts keyed by request_id; secrets never enter SQLite.
+    pub(super) secret_waiters:
+        Mutex<HashMap<String, oneshot::Sender<std::result::Result<String, String>>>>,
     /// Set by a graceful shutdown: provider exits are expected, not failures.
     pub(super) shutting_down: AtomicBool,
     /// Sign-ins in progress, by account.
@@ -370,6 +374,7 @@ impl Engine {
                 pushes: broadcast::channel(8192).0,
                 runs: Mutex::default(),
                 terminals: Mutex::default(),
+                secret_waiters: Mutex::default(),
                 shutting_down: AtomicBool::new(false),
                 logins: tokio::sync::Mutex::default(),
                 idle,
@@ -469,6 +474,7 @@ impl Engine {
         for s in runs {
             s.close().await;
         }
+        self.inner.secret_waiters.lock().unwrap().clear();
         self.close_all_terminals().await;
     }
 
@@ -587,6 +593,11 @@ impl Inner {
                 ..
             } = event
             {
+                let prefix = format!("{turn_id}/");
+                self.secret_waiters
+                    .lock()
+                    .unwrap()
+                    .retain(|id, _| !id.starts_with(&prefix));
                 let wake = !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown"));
                 let _ = self.ended.send((thread_id.clone(), turn_id.clone(), wake));
             }

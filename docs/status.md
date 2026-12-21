@@ -13,18 +13,18 @@ shrink to nothing.
 
 ## Trust, domains & agent isolation
 
-- **Attenuated per-run agent tokens & local MCP server are not built.** Device tokens work
-  end-to-end, and domain authorities isolate child environments via `provable-trust`, but
-  per-run attenuated Biscuit tokens for agent-to-server calls (`delegate_task`,
-  `request_secret`, thread reads) do not exist yet.
+- **Agent CLI auto-wiring for local MCP.** Per-run attenuated Biscuit tokens (`Server::mint_agent_run`)
+  and the local authenticated `POST /v1/mcp` JSON-RPC endpoint exist and are verified, while
+  automatically handing each spawned agent CLI its run bridge config (`--mcp-config`) is not
+  wired yet.
 
 ## Daily-driver capabilities
 
 - **Composer extras.** "Always allow" rule suggestions, composer file/image attachments, and
   `/` slash commands are not built yet.
-- **Agent-facing features.** Local MCP server, child threads (`delegate_task`),
-  `request_secret`, thread search, automatic titles, HTML/browser previews, scheduled tasks,
-  and usage meters are not built.
+- **Agent-facing features.** HTML/browser previews, scheduled tasks, and usage meters are not
+  built yet (the core MCP tools — `thread_search`, `thread_read`, `thread_set_title`,
+  `delegate_task`, and in-memory `request_secret` — are live on `POST /v1/mcp`).
 
 ## Packaging & delivery
 

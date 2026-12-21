@@ -76,6 +76,16 @@ pub struct Store {
     conn: Connection,
 }
 
+/// A search hit across threads (title and item text).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ThreadSearchHit {
+    pub thread_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub snippet: Option<String>,
+    pub updated_at: i64,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         Self::init(Connection::open(path)?)
@@ -320,6 +330,55 @@ impl Store {
     /// Threads with a turn still marked running: after a restart, the ones to recover.
     pub fn running_threads(&self) -> Result<Vec<Thread>> {
         self.threads("active_turn_id IS NOT NULL ORDER BY updated_at, id", [])
+    }
+
+    /// Search threads by case-insensitive substring across titles and item text, newest first.
+    pub fn search_threads(&self, query: &str, limit: usize) -> Result<Vec<ThreadSearchHit>> {
+        let needle = query.trim().to_lowercase();
+        let limit = limit.clamp(1, 100) as i64;
+        if needle.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, project_id, title, updated_at FROM threads ORDER BY updated_at DESC, id LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map([limit], |r| {
+                    Ok(ThreadSearchHit {
+                        thread_id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        title: r.get(2)?,
+                        snippet: None,
+                        updated_at: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            return Ok(rows);
+        }
+        let pattern = format!("%{}%", escape_like(&needle));
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.project_id, t.title, t.updated_at,
+                    (SELECT i.text FROM items i
+                     WHERE i.thread_id = t.id AND lower(i.text) LIKE ?1 ESCAPE '\\'
+                     ORDER BY i.ordinal DESC LIMIT 1) AS matched_text
+             FROM threads t
+             WHERE lower(t.title) LIKE ?1 ESCAPE '\\'
+                OR EXISTS (SELECT 1 FROM items i WHERE i.thread_id = t.id AND lower(i.text) LIKE ?1 ESCAPE '\\')
+             ORDER BY t.updated_at DESC, t.id
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![pattern, limit], |r| {
+                let matched: Option<String> = r.get(4)?;
+                let snippet = matched.map(|text| excerpt(&text, &needle, 180));
+                Ok(ThreadSearchHit {
+                    thread_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    title: r.get(2)?,
+                    snippet,
+                    updated_at: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     fn threads<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Thread>> {
@@ -827,4 +886,45 @@ fn json_col<T: DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Resul
         .map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(e))
         })
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Extract a bounded UTF-8-safe snippet around the first case-insensitive occurrence of `needle`.
+fn excerpt(text: &str, needle_lower: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.trim().to_owned();
+    }
+    let lower_chars: Vec<char> = text.to_lowercase().chars().collect();
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let match_pos = if !needle_chars.is_empty() && lower_chars.len() >= needle_chars.len() {
+        lower_chars
+            .windows(needle_chars.len())
+            .position(|w| w == needle_chars.as_slice())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let half = max_chars / 2;
+    let start = match_pos.saturating_sub(half).min(chars.len());
+    let end = (start + max_chars).min(chars.len());
+    let slice: String = chars[start..end].iter().collect();
+    let mut out = slice.trim().to_owned();
+    if start > 0 {
+        out.insert(0, '…');
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
 }

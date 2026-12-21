@@ -1,16 +1,17 @@
 //! The WebSocket listener. Every connection is checked at the upgrade and every command after
 //! it, by the one policy in `nc-trust`; a connection without a token may only enroll.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, StreamExt};
@@ -18,13 +19,23 @@ use nc_protocol::wire::{
     COMMAND_METHOD, Command, ErrorCode, ServerFrame, UPGRADE_METHOD, WS_PATH, header, ops,
 };
 use nc_protocol::{Event, Stored};
-use nc_trust::{Authority, ENROLL_OPERATIONS, Operation, Peer, Proof, Refusal, Verifier, unix_now};
+use nc_trust::{
+    Authority, ENROLL_OPERATIONS, FileKey, Operation, Peer, Proof, Refusal, Signer, Verifier,
+    revocation_ids, unix_now,
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::engine::{Engine, Error as EngineError, Push};
 use crate::tailnet::Identify;
+
+/// Short-lived, thread-scoped credentials minted for one agent run's local MCP calls.
+pub struct AgentRunGrant {
+    pub token: String,
+    pub key: FileKey,
+    pub revocation_id: Vec<u8>,
+}
 
 /// What every connection shares.
 pub struct Server {
@@ -34,6 +45,8 @@ pub struct Server {
     /// The Tailscale login that may enroll devices: the owner of the server's node.
     pub owner: String,
     pub identify: Arc<dyn Identify>,
+    /// Revoked ephemeral agent-run token ids (in memory; runs never survive restarts).
+    revoked_runs: Mutex<HashSet<Vec<u8>>>,
     /// Set when the server stops: every connection closes, so a graceful shutdown finishes.
     stop: tokio::sync::watch::Sender<bool>,
 }
@@ -52,14 +65,47 @@ impl Server {
             verifier,
             owner,
             identify,
+            revoked_runs: Mutex::default(),
             stop: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    /// Mint an ephemeral P-256 key and a short-lived Biscuit token attenuated to
+    /// `AGENT_OPERATIONS` and `thread_id`, for local MCP calls during one agent run.
+    pub fn mint_agent_run(&self, thread_id: &str, ttl: Duration) -> Result<AgentRunGrant, Refusal> {
+        let key = FileKey::generate();
+        let expires_at = SystemTime::now() + ttl;
+        let token = self.authority.issue_agent_run(
+            &self.owner,
+            &key.public_key(),
+            thread_id,
+            expires_at,
+        )?;
+        let ids = revocation_ids(&token, self.authority.public())?;
+        let revocation_id = ids
+            .into_iter()
+            .next()
+            .ok_or_else(|| Refusal::Token("no revocation id".into()))?;
+        Ok(AgentRunGrant {
+            token,
+            key,
+            revocation_id,
+        })
+    }
+
+    /// Immediately revoke an ephemeral agent-run token (for example when its turn ends).
+    pub fn revoke_agent_run(&self, revocation_id: &[u8]) {
+        self.revoked_runs
+            .lock()
+            .unwrap()
+            .insert(revocation_id.to_vec());
     }
 }
 
 pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route(WS_PATH, get(upgrade))
+        .route(crate::mcp::MCP_PATH, post(crate::mcp::handle))
         .with_state(server)
 }
 
@@ -160,6 +206,21 @@ async fn upgrade(
 
 impl Server {
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn authorize_request(
+        &self,
+        token: &str,
+        proof: &Proof,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        peer: &Peer,
+        op: &Operation,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        self.authorize(token, proof, method, path, body, peer, op, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn authorize(
         &self,
         token: &str,
@@ -172,6 +233,12 @@ impl Server {
         now: u64,
     ) -> Result<(), Refusal> {
         let revoked = |ids: &[Vec<u8>]| {
+            {
+                let runs = self.revoked_runs.lock().unwrap();
+                if ids.iter().any(|id| runs.contains(id)) {
+                    return true;
+                }
+            }
             self.engine
                 .with_store(|s| s.is_revoked(ids))
                 .unwrap_or(true)

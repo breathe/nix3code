@@ -1,0 +1,368 @@
+//! Local authenticated MCP (Model Context Protocol) JSON-RPC 2.0 endpoint (`POST /v1/mcp`).
+//!
+//! Uses nix3code's single trust model (`nc-trust`): every request carries a short-lived,
+//! thread-attenuated Biscuit token (`AGENT_OPERATIONS`) and a fresh ECDSA P-256 possession
+//! signature over `POST /v1/mcp` + the exact request body.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use nc_protocol::wire::header;
+use nc_trust::{Operation, Peer, Proof, unix_now};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::listener::Server;
+
+pub const MCP_PATH: &str = "/v1/mcp";
+pub const MCP_METHOD: &str = "POST";
+/// Header naming the caller's thread id; verified cryptographically against the Biscuit token's
+/// `Restriction::Thread(...)` on every request.
+pub const THREAD_HEADER: &str = "x-nc-thread";
+/// Default user wait timeout for `request_secret`.
+const SECRET_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcError {
+    code: i64,
+    message: String,
+}
+
+fn rpc_ok(id: Value, result: Value) -> Response {
+    let body = serde_json::to_string(&JsonRpcResponse {
+        jsonrpc: "2.0",
+        id,
+        result: Some(result),
+        error: None,
+    })
+    .expect("json-rpc response serializes");
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+fn rpc_err(id: Value, code: i64, message: impl Into<String>) -> Response {
+    let body = serde_json::to_string(&JsonRpcResponse {
+        jsonrpc: "2.0",
+        id,
+        result: None,
+        error: Some(JsonRpcError {
+            code,
+            message: message.into(),
+        }),
+    })
+    .expect("json-rpc error serializes");
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+fn tool_result(payload: Value, is_error: bool) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string(&payload).unwrap_or_default(),
+        }],
+        "structuredContent": payload,
+        "isError": is_error,
+    })
+}
+
+fn mcp_operation_for(method: &str, params: &Value) -> Result<&'static str, String> {
+    match method {
+        "initialize" | "notifications/initialized" | "tools/list" => Ok("mcp.initialize"),
+        "tools/call" => {
+            let name = params["name"]
+                .as_str()
+                .ok_or_else(|| "missing tool name".to_owned())?;
+            match name {
+                "thread_search" => Ok("mcp.thread.search"),
+                "thread_read" => Ok("mcp.thread.read"),
+                "thread_set_title" => Ok("mcp.thread.title"),
+                "delegate_task" => Ok("mcp.delegate"),
+                "request_secret" => Ok("mcp.secret.request"),
+                other => Err(format!("unknown MCP tool {other}")),
+            }
+        }
+        other => Err(format!("unknown MCP method {other}")),
+    }
+}
+
+pub(crate) async fn handle(
+    State(server): State<Arc<Server>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let h = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let Some(token) = h(header::TOKEN) else {
+        return (StatusCode::UNAUTHORIZED, "missing token").into_response();
+    };
+    let Some(proof) = (|| {
+        let key = hex::decode(h(header::KEY)?).ok()?;
+        let ts = h(header::TS)?.parse().ok()?;
+        let nonce: [u8; 16] = hex::decode(h(header::NONCE)?).ok()?.try_into().ok()?;
+        let sig = B64.decode(h(header::SIG)?).ok()?;
+        Some(Proof {
+            key,
+            ts,
+            nonce,
+            sig,
+        })
+    })() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "missing or malformed proof headers",
+        )
+            .into_response();
+    };
+
+    // Localhost agents run on the server host as the server owner; tailnet peers use whois.
+    let peer = if addr.ip().is_loopback() {
+        Peer {
+            node: "localhost".into(),
+            user: Some(server.owner.clone()),
+            tags: vec![],
+        }
+    } else {
+        match server.identify.whois(addr).await {
+            Ok(p) => p,
+            Err(e) => {
+                return (StatusCode::UNAUTHORIZED, format!("not a tailnet peer: {e}"))
+                    .into_response();
+            }
+        }
+    };
+
+    let req: JsonRpcRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return rpc_err(Value::Null, -32700, format!("parse error: {e}")),
+    };
+    let id = req.id.clone().unwrap_or(Value::Null);
+
+    let op_name = match mcp_operation_for(&req.method, &req.params) {
+        Ok(op) => op,
+        Err(msg) => return rpc_err(id, -32601, msg),
+    };
+    let caller_thread = h(THREAD_HEADER);
+    let op = Operation {
+        name: op_name.into(),
+        thread: caller_thread.clone(),
+    };
+    if let Err(e) = server.authorize_request(
+        &token,
+        &proof,
+        MCP_METHOD,
+        MCP_PATH,
+        &body,
+        &peer,
+        &op,
+        unix_now(),
+    ) {
+        return (StatusCode::UNAUTHORIZED, e.to_string()).into_response();
+    }
+
+    match req.method.as_str() {
+        "initialize" => rpc_ok(
+            id,
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "nix3code", "version": env!("CARGO_PKG_VERSION") },
+            }),
+        ),
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => rpc_ok(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let Some(caller_thread) = caller_thread else {
+                return (StatusCode::UNAUTHORIZED, "missing x-nc-thread").into_response();
+            };
+            let name = req.params["name"].as_str().unwrap_or_default();
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match dispatch_tool(&server, &caller_thread, name, args).await {
+                Ok(payload) => rpc_ok(id, tool_result(payload, false)),
+                Err(msg) => rpc_ok(id, tool_result(json!({ "error": msg }), true)),
+            }
+        }
+        other => rpc_err(id, -32601, format!("unknown method {other}")),
+    }
+}
+
+async fn dispatch_tool(
+    server: &Server,
+    caller_thread: &str,
+    name: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let e = &server.engine;
+    match name {
+        "thread_search" => {
+            let query = args["query"].as_str().unwrap_or("");
+            let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+            let hits = e
+                .search_threads_in_domain(caller_thread, query, limit)
+                .map_err(|err| err.to_string())?;
+            Ok(json!({ "threads": hits }))
+        }
+        "thread_read" => {
+            let target = args["thread_id"].as_str().unwrap_or(caller_thread);
+            let limit = args["limit"].as_u64().map(|n| n as usize);
+            let mut detail = e
+                .read_thread_for_agent(caller_thread, target)
+                .map_err(|err| err.to_string())?;
+            if let Some(lim) = limit
+                && detail.items.len() > lim
+            {
+                let start = detail.items.len() - lim;
+                detail.items.drain(..start);
+            }
+            serde_json::to_value(detail).map_err(|err| err.to_string())
+        }
+        "thread_set_title" => {
+            let title = args["title"]
+                .as_str()
+                .ok_or_else(|| "missing title".to_owned())?;
+            e.rename_thread(caller_thread, title)
+                .map_err(|err| err.to_string())?;
+            Ok(json!({ "thread_id": caller_thread, "title": title.trim() }))
+        }
+        "delegate_task" => {
+            let task = args["task"]
+                .as_str()
+                .ok_or_else(|| "missing task".to_owned())?;
+            let title = args["title"].as_str();
+            let worktree = args["worktree"].as_bool().unwrap_or(false);
+            let permission_mode = args["permission_mode"].as_str();
+            let (thread_id, turn_id) = e
+                .delegate_child_thread(caller_thread, task, title, worktree, permission_mode)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(json!({ "thread_id": thread_id, "turn_id": turn_id }))
+        }
+        "request_secret" => {
+            let secret_name = args["name"]
+                .as_str()
+                .ok_or_else(|| "missing name".to_owned())?;
+            let prompt = args["prompt"]
+                .as_str()
+                .ok_or_else(|| "missing prompt".to_owned())?;
+            let timeout = args["timeout_secs"]
+                .as_u64()
+                .map(|s| Duration::from_secs(s.clamp(1, 600)))
+                .unwrap_or(SECRET_TIMEOUT);
+            let secret = e
+                .request_secret(caller_thread, secret_name, prompt, timeout)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(json!({ "name": secret_name, "secret": secret }))
+        }
+        other => Err(format!("unknown tool {other}")),
+    }
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "thread_search",
+            "description": "Search threads within the current authorization domain by title or message text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                }
+            }
+        },
+        {
+            "name": "thread_read",
+            "description": "Read a thread's turns and recent items (restricted to the current authorization domain).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 }
+                }
+            }
+        },
+        {
+            "name": "thread_set_title",
+            "description": "Set the current thread's title.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" }
+                },
+                "required": ["title"]
+            }
+        },
+        {
+            "name": "delegate_task",
+            "description": "Start a child thread in the same project and authorization domain with a permission mode that does not exceed the current thread's.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string" },
+                    "title": { "type": "string" },
+                    "worktree": { "type": "boolean" },
+                    "permission_mode": { "type": "string", "enum": ["plan", "default", "acceptEdits"] }
+                },
+                "required": ["task"]
+            }
+        },
+        {
+            "name": "request_secret",
+            "description": "Prompt the user interactively for a secret; delivered in memory without persisting to the event log.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
+                },
+                "required": ["name", "prompt"]
+            }
+        }
+    ])
+}

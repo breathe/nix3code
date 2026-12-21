@@ -75,6 +75,23 @@ pub const OPERATIONS: &[&str] = &[
     "terminal.input",
     "terminal.resize",
     "terminal.close",
+    "mcp.initialize",
+    "mcp.thread.read",
+    "mcp.thread.search",
+    "mcp.thread.title",
+    "mcp.delegate",
+    "mcp.secret.request",
+];
+
+/// The operations granted to an attenuated per-run agent token for local MCP calls.
+/// Never includes destructive, admin, account, domain, or raw terminal operations.
+pub const AGENT_OPERATIONS: &[&str] = &[
+    "mcp.initialize",
+    "mcp.thread.read",
+    "mcp.thread.search",
+    "mcp.thread.title",
+    "mcp.delegate",
+    "mcp.secret.request",
 ];
 
 /// The rights of an owner's enrolled device: everything, so a server that gains an operation
@@ -185,6 +202,26 @@ impl Authority {
             .and_then(|b| b.build(&self.root))
             .map_err(token_err)?;
         encode(&token)
+    }
+
+    /// Mint a short-lived, thread-scoped Biscuit token for one agent run's ephemeral key,
+    /// granting only [`AGENT_OPERATIONS`] and expiring at `expires_at`.
+    pub fn issue_agent_run(
+        &self,
+        user: &str,
+        run_key: &[u8],
+        thread_id: &str,
+        expires_at: SystemTime,
+    ) -> Result<String, Refusal> {
+        let base = self.issue(user, run_key, AGENT_OPERATIONS)?;
+        attenuate(
+            &base,
+            self.public(),
+            &[
+                Restriction::Thread(thread_id.to_owned()),
+                Restriction::ExpiresAt(expires_at),
+            ],
+        )
     }
 }
 
