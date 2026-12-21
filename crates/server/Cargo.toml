@@ -19,6 +19,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 libc = { workspace = true }
+pty-process = { workspace = true }
 nc-trust = { path = "../trust" }
 provable-trust = { workspace = true }
 serde = { workspace = true }

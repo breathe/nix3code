@@ -9,6 +9,7 @@ mod accounts;
 mod checkpoints;
 mod fs;
 mod pump;
+mod terminals;
 mod threads;
 
 use std::collections::HashMap;
@@ -282,12 +283,22 @@ impl From<std::io::Error> for Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// What subscribers receive: logged events, and streamed text ahead of the log.
+/// What subscribers receive: logged events, streamed text ahead of the log, and PTY output.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum Push {
     Event(Stored),
     Delta(Delta),
+    TerminalOutput {
+        terminal_id: String,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    TerminalExit {
+        terminal_id: String,
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
 }
 
 #[derive(Clone)]
@@ -303,6 +314,8 @@ pub(super) struct Inner {
     pub(super) pushes: broadcast::Sender<Push>,
     /// Live provider sessions, by thread.
     pub(super) runs: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
+    /// Live interactive PTY terminals, by terminal id.
+    terminals: Mutex<HashMap<String, Arc<terminals::TerminalSession>>>,
     /// Set by a graceful shutdown: provider exits are expected, not failures.
     pub(super) shutting_down: AtomicBool,
     /// Sign-ins in progress, by account.
@@ -356,6 +369,7 @@ impl Engine {
                 store: Mutex::new(store),
                 pushes: broadcast::channel(8192).0,
                 runs: Mutex::default(),
+                terminals: Mutex::default(),
                 shutting_down: AtomicBool::new(false),
                 logins: tokio::sync::Mutex::default(),
                 idle,
@@ -455,6 +469,7 @@ impl Engine {
         for s in runs {
             s.close().await;
         }
+        self.close_all_terminals().await;
     }
 
     /// Direct access to the store, for the server's own tables (enrollments, devices).

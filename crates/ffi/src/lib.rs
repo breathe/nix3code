@@ -390,6 +390,79 @@ impl Core {
         })
         .await?)
     }
+
+    pub fn terminal(&self, terminal_id: String) -> Option<TerminalView> {
+        self.hub.terminal(&terminal_id).map(Into::into)
+    }
+
+    pub async fn open_terminal_for_thread(
+        &self,
+        thread_id: String,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalView> {
+        let hub = self.hub.clone();
+        let v =
+            on_runtime(async move { hub.open_terminal_for_thread(&thread_id, cols, rows).await })
+                .await?;
+        Ok(v.into())
+    }
+
+    pub async fn open_terminal_at(
+        &self,
+        host_id: String,
+        path: String,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalView> {
+        let hub = self.hub.clone();
+        let v = on_runtime(async move { hub.open_terminal_at(&host_id, &path, cols, rows).await })
+            .await?;
+        Ok(v.into())
+    }
+
+    pub async fn list_terminals(
+        &self,
+        host_id: String,
+        thread_id: Option<String>,
+    ) -> Result<Vec<TerminalInfoView>> {
+        let hub = self.hub.clone();
+        let list =
+            on_runtime(async move { hub.list_terminals(&host_id, thread_id.as_deref()).await })
+                .await?;
+        Ok(list.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn subscribe_terminal(
+        &self,
+        host_id: String,
+        terminal_id: String,
+    ) -> Result<TerminalView> {
+        let hub = self.hub.clone();
+        let v =
+            on_runtime(async move { hub.subscribe_terminal(&host_id, &terminal_id).await }).await?;
+        Ok(v.into())
+    }
+
+    pub async fn unsubscribe_terminal(&self, terminal_id: String) {
+        let hub = self.hub.clone();
+        on_runtime(async move { hub.unsubscribe_terminal(&terminal_id).await }).await;
+    }
+
+    pub async fn terminal_input(&self, terminal_id: String, data: Vec<u8>) -> Result<()> {
+        let hub = self.hub.clone();
+        Ok(on_runtime(async move { hub.terminal_input(&terminal_id, &data).await }).await?)
+    }
+
+    pub async fn terminal_resize(&self, terminal_id: String, cols: u16, rows: u16) -> Result<()> {
+        let hub = self.hub.clone();
+        Ok(on_runtime(async move { hub.terminal_resize(&terminal_id, cols, rows).await }).await?)
+    }
+
+    pub async fn close_terminal(&self, terminal_id: String) -> Result<()> {
+        let hub = self.hub.clone();
+        Ok(on_runtime(async move { hub.close_terminal(&terminal_id).await }).await?)
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -426,6 +499,7 @@ pub enum Change {
     Hosts,
     Shell,
     Thread { id: String },
+    Terminal { id: String },
 }
 
 impl From<HubChange> for Change {
@@ -434,6 +508,7 @@ impl From<HubChange> for Change {
             HubChange::Hosts => Change::Hosts,
             HubChange::Shell => Change::Shell,
             HubChange::Thread { id } => Change::Thread { id },
+            HubChange::Terminal { id } => Change::Terminal { id },
         }
     }
 }
@@ -1276,6 +1351,71 @@ impl From<view::MdSpan> for MdSpan {
             code: v.code,
             strike: v.strike,
             link: v.link,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TerminalStateView {
+    Running,
+    Exited,
+}
+
+impl From<view::TerminalStateView> for TerminalStateView {
+    fn from(s: view::TerminalStateView) -> Self {
+        match s {
+            view::TerminalStateView::Running => TerminalStateView::Running,
+            view::TerminalStateView::Exited => TerminalStateView::Exited,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct TerminalInfoView {
+    pub id: String,
+    pub host_id: String,
+    pub thread_id: Option<String>,
+    pub cwd: String,
+    pub shell: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub state: TerminalStateView,
+    pub exit_code: Option<i32>,
+    pub exit_signal: Option<i32>,
+    pub status_label: String,
+}
+
+impl From<view::TerminalInfoView> for TerminalInfoView {
+    fn from(v: view::TerminalInfoView) -> Self {
+        TerminalInfoView {
+            id: v.id,
+            host_id: v.host_id,
+            thread_id: v.thread_id,
+            cwd: v.cwd,
+            shell: v.shell,
+            cols: v.cols,
+            rows: v.rows,
+            state: v.state.into(),
+            exit_code: v.exit_code,
+            exit_signal: v.exit_signal,
+            status_label: v.status_label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct TerminalView {
+    pub info: TerminalInfoView,
+    pub text: String,
+    pub raw_b64: String,
+}
+
+impl From<view::TerminalView> for TerminalView {
+    fn from(v: view::TerminalView) -> Self {
+        TerminalView {
+            info: v.info.into(),
+            text: v.text,
+            raw_b64: v.raw_b64,
         }
     }
 }

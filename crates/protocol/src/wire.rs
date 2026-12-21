@@ -66,6 +66,21 @@ pub enum ServerFrame {
     Delta {
         delta: Delta,
     },
+    /// Raw PTY bytes (standard base64) from a subscribed terminal, starting at byte `offset`
+    /// in the terminal's output stream.
+    TerminalOutput {
+        terminal_id: String,
+        offset: u64,
+        data_b64: String,
+    },
+    /// A subscribed terminal's shell process exited.
+    TerminalExit {
+        terminal_id: String,
+        #[serde(default)]
+        code: Option<i32>,
+        #[serde(default)]
+        signal: Option<i32>,
+    },
     /// The server dropped events for this connection; subscribe again.
     Resync,
 }
@@ -468,5 +483,124 @@ pub mod ops {
         Pending,
         Approved { token: String },
         Expired,
+    }
+
+    pub const DEFAULT_TERMINAL_COLS: u16 = 80;
+    pub const DEFAULT_TERMINAL_ROWS: u16 = 24;
+
+    fn default_cols() -> u16 {
+        DEFAULT_TERMINAL_COLS
+    }
+
+    fn default_rows() -> u16 {
+        DEFAULT_TERMINAL_ROWS
+    }
+
+    /// Open an interactive PTY terminal in a thread's working directory or at `path`.
+    /// → [`TerminalOpened`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TerminalOpen {
+        #[serde(default)]
+        pub thread_id: Option<String>,
+        #[serde(default)]
+        pub path: Option<String>,
+        #[serde(default = "default_cols")]
+        pub cols: u16,
+        #[serde(default = "default_rows")]
+        pub rows: u16,
+    }
+
+    impl Default for TerminalOpen {
+        fn default() -> Self {
+            TerminalOpen {
+                thread_id: None,
+                path: None,
+                cols: DEFAULT_TERMINAL_COLS,
+                rows: DEFAULT_TERMINAL_ROWS,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum TerminalStatus {
+        #[default]
+        Running,
+        Exited {
+            #[serde(default)]
+            code: Option<i32>,
+            #[serde(default)]
+            signal: Option<i32>,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TerminalInfo {
+        pub terminal_id: String,
+        #[serde(default)]
+        pub thread_id: Option<String>,
+        pub cwd: String,
+        pub shell: String,
+        pub cols: u16,
+        pub rows: u16,
+        #[serde(default)]
+        pub status: TerminalStatus,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TerminalOpened {
+        #[serde(flatten)]
+        pub info: TerminalInfo,
+        /// Byte offset at the end of `data_b64` in the terminal's output stream.
+        #[serde(default)]
+        pub offset: u64,
+        /// Recent output bytes captured so far, standard base64.
+        #[serde(default)]
+        pub data_b64: String,
+    }
+
+    /// List live terminals, optionally filtered to one thread. → [`TerminalListReply`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+    pub struct TerminalList {
+        #[serde(default)]
+        pub thread_id: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TerminalListReply {
+        pub terminals: Vec<TerminalInfo>,
+    }
+
+    /// Attach to an existing terminal and get its recent scrollback. → [`TerminalOpened`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TerminalSubscribe {
+        pub terminal_id: String,
+    }
+
+    /// Detach from a terminal's output stream without closing it. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TerminalUnsubscribe {
+        pub terminal_id: String,
+    }
+
+    /// Write raw bytes (standard base64) to a terminal's PTY input. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TerminalInput {
+        pub terminal_id: String,
+        pub data_b64: String,
+    }
+
+    /// Resize a terminal's PTY window. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TerminalResize {
+        pub terminal_id: String,
+        pub cols: u16,
+        pub rows: u16,
+    }
+
+    /// Terminate a terminal's shell process and drop its session. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TerminalClose {
+        pub terminal_id: String,
     }
 }

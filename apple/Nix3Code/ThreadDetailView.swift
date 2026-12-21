@@ -14,12 +14,14 @@ struct ThreadActions {
     var rollback: (String) -> Void = { _ in }
     var loadDiff: (String) async -> [FileDiffView]? = { _ in [] }
     var searchFiles: (String) async -> [String] = { _ in [] }
+    var openTerminal: (() -> Void)? = nil
 }
 
 /// Thin `AppModel` binding for a thread.
 struct ThreadDetailView: View {
     @Environment(AppModel.self) private var model
     let thread: ThreadView
+    @State private var showTerminal = false
 
     var body: some View {
         ThreadContentView(
@@ -39,9 +41,13 @@ struct ThreadDetailView: View {
                 searchFiles: { query in
                     guard !thread.info.projectPath.isEmpty else { return [] }
                     return await model.searchFiles(host: thread.info.hostId, path: thread.info.projectPath, query: query)
-                }
+                },
+                openTerminal: { showTerminal = true }
             )
         )
+        .sheet(isPresented: $showTerminal) {
+            ThreadTerminalSheet(thread: thread)
+        }
     }
 }
 
@@ -121,6 +127,17 @@ struct ThreadContentView: View {
         }
         .navigationTitle(thread.title)
         .inlineTitle()
+        .toolbar {
+            if let openTerminal = actions.openTerminal {
+                ToolbarItem {
+                    Button { openTerminal() } label: {
+                        Label("Terminal", systemImage: "terminal")
+                    }
+                    .help("Open an interactive terminal in this thread's working directory")
+                    .accessibilityIdentifier("thread.terminal")
+                }
+            }
+        }
     }
 }
 

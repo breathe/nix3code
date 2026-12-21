@@ -145,4 +145,15 @@ proptest! {
             }
         }
     }
+
+    /// Arbitrary PTY bytes (including malformed escapes and binary noise) never panic
+    /// `term::render_plain` and never leak raw ESC / NUL / BEL / BS control bytes.
+    #[test]
+    fn terminal_renderer_handles_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let rendered = nc_client::term::render_plain(&bytes);
+        prop_assert!(!rendered.contains('\x1b'));
+        prop_assert!(!rendered.contains('\0'));
+        prop_assert!(!rendered.contains('\x07'));
+        prop_assert!(!rendered.contains('\x08'));
+    }
 }

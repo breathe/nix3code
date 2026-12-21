@@ -12,8 +12,9 @@ use tokio::sync::mpsc;
 
 use crate::view::{
     AuthorityView, ConnectionView, DirListingView, DomainCheckView, FileDiffView, FileReadView,
-    HostView, NewThread, ShellView, ThreadView, catalog_view, dir_listing_view, domain_check_view,
-    file_diff_view, file_read_view, shell_view, thread_view,
+    HostView, NewThread, ShellView, TerminalInfoView, TerminalView, ThreadView, catalog_view,
+    dir_listing_view, domain_check_view, file_diff_view, file_read_view, shell_view,
+    terminal_info_view, terminal_view, thread_view,
 };
 use crate::{Client, Connection, DeviceKey, Enrollment, Error, Result};
 
@@ -24,6 +25,9 @@ pub enum HubChange {
     Hosts,
     Shell,
     Thread {
+        id: String,
+    },
+    Terminal {
         id: String,
     },
 }
@@ -145,6 +149,7 @@ impl Hub {
                     let out = match change {
                         crate::Change::Shell => HubChange::Shell,
                         crate::Change::Thread(id) => HubChange::Thread { id },
+                        crate::Change::Terminal(id) => HubChange::Terminal { id },
                         crate::Change::Connection => {
                             if h.client.connection().0 == Connection::Online
                                 && let Ok(catalog) = h.client.catalog().await
@@ -493,6 +498,98 @@ impl Hub {
         }
         c.respond_with(thread_id, request_id, true, Some(updated), None, false)
             .await
+    }
+
+    fn host_of_terminal(&self, terminal_id: &str) -> Result<Arc<Host>> {
+        self.hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.client.terminal(terminal_id).is_some())
+            .cloned()
+            .ok_or_else(|| Error::Io("no such terminal".into()))
+    }
+
+    pub fn terminal(&self, terminal_id: &str) -> Option<TerminalView> {
+        let h = self.host_of_terminal(terminal_id).ok()?;
+        let (info, raw) = h.client.terminal(terminal_id)?;
+        Some(terminal_view(&h.id, info, &raw))
+    }
+
+    pub async fn open_terminal_for_thread(
+        &self,
+        thread_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalView> {
+        let h = self.host_of(thread_id)?;
+        let opened = h
+            .client
+            .open_terminal(Some(thread_id), None, cols, rows)
+            .await?;
+        let id = opened.info.terminal_id.clone();
+        self.terminal(&id)
+            .ok_or_else(|| Error::Io("terminal disappeared".into()))
+    }
+
+    pub async fn open_terminal_at(
+        &self,
+        host_id: &str,
+        path: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalView> {
+        let h = self.host(host_id)?;
+        let opened = h.client.open_terminal(None, Some(path), cols, rows).await?;
+        let id = opened.info.terminal_id.clone();
+        self.terminal(&id)
+            .ok_or_else(|| Error::Io("terminal disappeared".into()))
+    }
+
+    pub async fn list_terminals(
+        &self,
+        host_id: &str,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<TerminalInfoView>> {
+        let h = self.host(host_id)?;
+        let reply = h.client.list_terminals(thread_id).await?;
+        Ok(reply
+            .terminals
+            .into_iter()
+            .map(|t| terminal_info_view(&h.id, t))
+            .collect())
+    }
+
+    pub async fn subscribe_terminal(
+        &self,
+        host_id: &str,
+        terminal_id: &str,
+    ) -> Result<TerminalView> {
+        let h = self.host(host_id)?;
+        let _ = h.client.subscribe_terminal(terminal_id).await?;
+        self.terminal(terminal_id)
+            .ok_or_else(|| Error::Io("terminal disappeared".into()))
+    }
+
+    pub async fn unsubscribe_terminal(&self, terminal_id: &str) {
+        if let Ok(h) = self.host_of_terminal(terminal_id) {
+            h.client.unsubscribe_terminal(terminal_id).await;
+        }
+    }
+
+    pub async fn terminal_input(&self, terminal_id: &str, bytes: &[u8]) -> Result<()> {
+        let c = self.host_of_terminal(terminal_id)?.client.clone();
+        c.terminal_input(terminal_id, bytes).await
+    }
+
+    pub async fn terminal_resize(&self, terminal_id: &str, cols: u16, rows: u16) -> Result<()> {
+        let c = self.host_of_terminal(terminal_id)?.client.clone();
+        c.terminal_resize(terminal_id, cols, rows).await
+    }
+
+    pub async fn close_terminal(&self, terminal_id: &str) -> Result<()> {
+        let c = self.host_of_terminal(terminal_id)?.client.clone();
+        c.close_terminal(terminal_id).await
     }
 }
 

@@ -22,7 +22,6 @@ shrink to nothing.
 
 - **Composer extras.** "Always allow" rule suggestions, composer file/image attachments, and
   `/` slash commands are not built yet.
-- **Interactive PTY terminals.** Per-thread/project PTY terminals are not built yet.
 - **Agent-facing features.** Local MCP server, child threads (`delegate_task`),
   `request_secret`, thread search, automatic titles, HTML/browser previews, scheduled tasks,
   and usage meters are not built.

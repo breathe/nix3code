@@ -118,7 +118,7 @@ proptest! {
             }
         }
         for req_t in &required_threads {
-            if op.thread.as_deref() != Some(req_t.as_str()) {
+            if op_name != "connect" && op.thread.as_deref() != Some(req_t.as_str()) {
                 should_allow = false;
             }
         }

@@ -7,14 +7,18 @@ mod conn;
 pub mod diff;
 pub mod hub;
 pub mod markdown;
+pub mod term;
 pub mod view;
 
 pub use hub::{Hub, HubChange, PendingEnrollment};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 
 use nc_protocol::wire::{ErrorCode, ops};
 use nc_protocol::{Delta, Event, ItemStatus, Shell, Stored, ThreadDetail};
@@ -78,6 +82,7 @@ pub enum Change {
     Connection,
     Shell,
     Thread(String),
+    Terminal(String),
 }
 
 /// What the device remembers between launches (next to the key, in the app's data directory).
@@ -87,12 +92,16 @@ struct Saved {
     token: Option<String>,
 }
 
+/// Maximum raw PTY scrollback retained locally per open terminal.
+const MAX_TERMINAL_SCROLLBACK: usize = 64 * 1024;
+
 #[derive(Default)]
 struct State {
     connection: Option<Connection>,
     refusal: Option<String>,
     shell: Option<Shell>,
     threads: HashMap<String, Open>,
+    terminals: HashMap<String, OpenTerminal>,
 }
 
 /// An open thread: the last snapshot plus folded events, and text streamed ahead of the log.
@@ -101,11 +110,80 @@ struct Open {
     live: HashMap<String, String>,
 }
 
+/// A subscribed interactive terminal: its metadata, output offset, and bounded raw scrollback.
+struct OpenTerminal {
+    info: ops::TerminalInfo,
+    offset: u64,
+    bytes: VecDeque<u8>,
+}
+
+impl OpenTerminal {
+    fn from_opened(opened: ops::TerminalOpened) -> Self {
+        let mut bytes = VecDeque::new();
+        if let Ok(raw) = B64_STD.decode(&opened.data_b64) {
+            push_ring(&mut bytes, &raw);
+        }
+        OpenTerminal {
+            info: opened.info,
+            offset: opened.offset,
+            bytes,
+        }
+    }
+
+    fn apply_snapshot(&mut self, opened: ops::TerminalOpened) {
+        self.info = opened.info;
+        let raw = B64_STD.decode(&opened.data_b64).unwrap_or_default();
+        // Keep the server's snapshot authoritative if the stream jumped past what we had
+        // locally, or simply replace with the server's tail up to `opened.offset`.
+        if opened.offset >= self.offset {
+            let start_of_snap = opened.offset.saturating_sub(raw.len() as u64);
+            if start_of_snap <= self.offset {
+                let skip = (self.offset - start_of_snap) as usize;
+                push_ring(&mut self.bytes, &raw[skip.min(raw.len())..]);
+            } else {
+                self.bytes.clear();
+                push_ring(&mut self.bytes, &raw);
+            }
+            self.offset = opened.offset;
+        }
+    }
+
+    fn apply_output(&mut self, start_offset: u64, data: &[u8]) -> bool {
+        let end_offset = start_offset.saturating_add(data.len() as u64);
+        if end_offset <= self.offset {
+            return false;
+        }
+        let slice = if start_offset < self.offset {
+            let skip = (self.offset - start_offset) as usize;
+            &data[skip.min(data.len())..]
+        } else {
+            data
+        };
+        push_ring(&mut self.bytes, slice);
+        self.offset = end_offset;
+        true
+    }
+}
+
+fn push_ring(ring: &mut VecDeque<u8>, chunk: &[u8]) {
+    if chunk.len() >= MAX_TERMINAL_SCROLLBACK {
+        ring.clear();
+        ring.extend(&chunk[chunk.len() - MAX_TERMINAL_SCROLLBACK..]);
+    } else {
+        let overflow = (ring.len() + chunk.len()).saturating_sub(MAX_TERMINAL_SCROLLBACK);
+        if overflow > 0 {
+            ring.drain(..overflow);
+        }
+        ring.extend(chunk);
+    }
+}
+
 #[derive(Default)]
 struct Dirty {
     connection: bool,
     shell: bool,
     threads: HashSet<String>,
+    terminals: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -575,6 +653,150 @@ impl Client {
         .map(drop)
     }
 
+    /// Snapshot of a currently subscribed terminal (`info` + raw scrollback bytes).
+    pub fn terminal(&self, terminal_id: &str) -> Option<(ops::TerminalInfo, Vec<u8>)> {
+        let s = self.inner.state.lock().unwrap();
+        let t = s.terminals.get(terminal_id)?;
+        Some((t.info.clone(), t.bytes.iter().copied().collect()))
+    }
+
+    /// Open a new interactive PTY terminal in `thread_id`'s working directory or at `path`,
+    /// subscribing this client to its live output stream.
+    pub async fn open_terminal(
+        &self,
+        thread_id: Option<&str>,
+        path: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<ops::TerminalOpened> {
+        let opened: ops::TerminalOpened = decode(
+            self.call(
+                "terminal.open",
+                json!({
+                    "thread_id": thread_id,
+                    "path": path,
+                    "cols": cols,
+                    "rows": rows,
+                }),
+            )
+            .await?,
+        )?;
+        let id = opened.info.terminal_id.clone();
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .terminals
+            .insert(id.clone(), OpenTerminal::from_opened(opened.clone()));
+        self.inner.mark(|d| {
+            d.terminals.insert(id);
+        });
+        Ok(opened)
+    }
+
+    /// List live terminals on the server, optionally filtered to one thread.
+    pub async fn list_terminals(&self, thread_id: Option<&str>) -> Result<ops::TerminalListReply> {
+        decode(
+            self.call("terminal.list", json!({ "thread_id": thread_id }))
+                .await?,
+        )
+    }
+
+    /// Attach to an existing terminal and follow its output (including across reconnects).
+    pub async fn subscribe_terminal(&self, terminal_id: &str) -> Result<ops::TerminalOpened> {
+        let opened: ops::TerminalOpened = decode(
+            self.call("terminal.subscribe", json!({ "terminal_id": terminal_id }))
+                .await?,
+        )?;
+        let id = opened.info.terminal_id.clone();
+        {
+            let mut s = self.inner.state.lock().unwrap();
+            match s.terminals.get_mut(&id) {
+                Some(existing) => existing.apply_snapshot(opened.clone()),
+                None => {
+                    s.terminals
+                        .insert(id.clone(), OpenTerminal::from_opened(opened.clone()));
+                }
+            }
+        }
+        self.inner.mark(|d| {
+            d.terminals.insert(id);
+        });
+        Ok(opened)
+    }
+
+    /// Detach from a terminal's output stream without killing the shell on the server.
+    pub async fn unsubscribe_terminal(&self, terminal_id: &str) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .terminals
+            .remove(terminal_id);
+        let handle = self.inner.conn.lock().unwrap().clone();
+        if let Some(h) = handle {
+            let _ = h
+                .call(
+                    "terminal.unsubscribe",
+                    json!({ "terminal_id": terminal_id }),
+                )
+                .await;
+        }
+    }
+
+    /// Send raw bytes to a terminal's PTY input.
+    pub async fn terminal_input(&self, terminal_id: &str, bytes: &[u8]) -> Result<()> {
+        self.call(
+            "terminal.input",
+            json!({
+                "terminal_id": terminal_id,
+                "data_b64": B64_STD.encode(bytes),
+            }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Resize a terminal's PTY window.
+    pub async fn terminal_resize(&self, terminal_id: &str, cols: u16, rows: u16) -> Result<()> {
+        self.call(
+            "terminal.resize",
+            json!({
+                "terminal_id": terminal_id,
+                "cols": cols,
+                "rows": rows,
+            }),
+        )
+        .await?;
+        if let Some(t) = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .terminals
+            .get_mut(terminal_id)
+        {
+            t.info.cols = cols;
+            t.info.rows = rows;
+        }
+        Ok(())
+    }
+
+    /// Kill the terminal process on the server and remove it locally.
+    pub async fn close_terminal(&self, terminal_id: &str) -> Result<()> {
+        let res = self
+            .call("terminal.close", json!({ "terminal_id": terminal_id }))
+            .await
+            .map(drop);
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .terminals
+            .remove(terminal_id);
+        res
+    }
+
     async fn created(&self, op: &str, body: Value) -> Result<String> {
         let c: ops::Created = decode(self.call(op, body).await?)?;
         Ok(c.id)
@@ -727,6 +949,37 @@ impl Inner {
         });
     }
 
+    pub(crate) fn terminal_output(&self, terminal_id: String, start_offset: u64, data: &[u8]) {
+        let mut s = self.state.lock().unwrap();
+        let Some(open) = s.terminals.get_mut(&terminal_id) else {
+            return;
+        };
+        if !open.apply_output(start_offset, data) {
+            return;
+        }
+        drop(s);
+        self.mark(|d| {
+            d.terminals.insert(terminal_id);
+        });
+    }
+
+    pub(crate) fn terminal_exit(
+        &self,
+        terminal_id: String,
+        code: Option<i32>,
+        signal: Option<i32>,
+    ) {
+        let mut s = self.state.lock().unwrap();
+        let Some(open) = s.terminals.get_mut(&terminal_id) else {
+            return;
+        };
+        open.info.status = ops::TerminalStatus::Exited { code, signal };
+        drop(s);
+        self.mark(|d| {
+            d.terminals.insert(terminal_id);
+        });
+    }
+
     async fn subscribe_shell(&self, h: &conn::Handle) -> Result<()> {
         let shell: Shell = decode(h.call("shell.subscribe", json!({})).await?)?;
         self.state.lock().unwrap().shell = Some(shell);
@@ -757,6 +1010,47 @@ impl Inner {
         let open: Vec<String> = self.state.lock().unwrap().threads.keys().cloned().collect();
         for id in open {
             self.subscribe_thread(h, &id).await?;
+        }
+        let open_terms: Vec<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .terminals
+            .keys()
+            .cloned()
+            .collect();
+        for id in open_terms {
+            match h
+                .call("terminal.subscribe", json!({ "terminal_id": id }))
+                .await
+                .and_then(decode::<ops::TerminalOpened>)
+            {
+                Ok(snap) => {
+                    if let Some(existing) = self.state.lock().unwrap().terminals.get_mut(&id) {
+                        existing.apply_snapshot(snap);
+                    }
+                    self.mark(|d| {
+                        d.terminals.insert(id);
+                    });
+                }
+                Err(Error::Server {
+                    code: ErrorCode::NotFound,
+                    ..
+                }) => {
+                    // Server restarted or terminal was closed elsewhere; mark exited cleanly
+                    // without breaking the connection resubscribe.
+                    if let Some(existing) = self.state.lock().unwrap().terminals.get_mut(&id) {
+                        existing.info.status = ops::TerminalStatus::Exited {
+                            code: None,
+                            signal: None,
+                        };
+                    }
+                    self.mark(|d| {
+                        d.terminals.insert(id);
+                    });
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -790,6 +1084,9 @@ async fn notifier(inner: std::sync::Weak<Inner>, notify: Arc<Notify>) {
         }
         for t in d.threads {
             send(Change::Thread(t));
+        }
+        for tid in d.terminals {
+            send(Change::Terminal(tid));
         }
     }
 }

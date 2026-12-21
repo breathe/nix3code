@@ -312,3 +312,74 @@ fn newer_server_payloads_with_extra_fields_are_tolerated() {
     let fc: &FileChange = &cp.files[0];
     assert_eq!(fc.path, "src/lib.rs");
 }
+
+#[test]
+fn terminal_wire_defaults_statuses_and_forward_compat() {
+    // Default impl and serde defaults must agree on 80x24.
+    let by_default = ops::TerminalOpen::default();
+    let by_serde: ops::TerminalOpen = serde_json::from_str("{}").unwrap();
+    assert_eq!(by_default, by_serde);
+    assert_eq!((by_serde.cols, by_serde.rows), (80, 24));
+
+    // TerminalStatus clearly distinguishes Running, code exit, and signal exit.
+    let running: ops::TerminalInfo = serde_json::from_value(json!({
+        "terminal_id": "t1",
+        "cwd": "/src",
+        "shell": "/bin/sh",
+        "cols": 80,
+        "rows": 24,
+        "future_title": "bash"
+    }))
+    .unwrap();
+    assert_eq!(running.status, ops::TerminalStatus::Running);
+
+    let exited_code: ops::TerminalStatus =
+        serde_json::from_value(json!({"state": "exited", "code": 0})).unwrap();
+    assert_eq!(
+        exited_code,
+        ops::TerminalStatus::Exited {
+            code: Some(0),
+            signal: None
+        }
+    );
+
+    let exited_sig: ops::TerminalStatus =
+        serde_json::from_value(json!({"state": "exited", "signal": 9})).unwrap();
+    assert_eq!(
+        exited_sig,
+        ops::TerminalStatus::Exited {
+            code: None,
+            signal: Some(9)
+        }
+    );
+
+    // TerminalOutput and TerminalExit frames tolerate unknown fields.
+    let out_frame: ServerFrame = serde_json::from_value(json!({
+        "type": "terminal_output",
+        "terminal_id": "t1",
+        "offset": 12,
+        "data_b64": "aGk=",
+        "future_encoding": "utf8"
+    }))
+    .unwrap();
+    assert!(matches!(
+        out_frame,
+        ServerFrame::TerminalOutput { offset: 12, .. }
+    ));
+
+    let exit_frame: ServerFrame = serde_json::from_value(json!({
+        "type": "terminal_exit",
+        "terminal_id": "t1",
+        "signal": 15,
+        "future_note": "sigterm"
+    }))
+    .unwrap();
+    assert!(matches!(
+        exit_frame,
+        ServerFrame::TerminalExit {
+            code: None,
+            signal: Some(15),
+            ..
+        }
+    ));
+}

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, StreamExt};
 use nc_protocol::wire::{COMMAND_METHOD, Command, ServerFrame, UPGRADE_METHOD, WS_PATH, header};
 use nc_trust::unix_now;
@@ -179,6 +179,27 @@ async fn run(
                     ServerFrame::Delta { delta } => {
                         if let Some(inner) = sink.as_ref().and_then(Weak::upgrade) {
                             inner.delta(delta);
+                        }
+                    }
+                    ServerFrame::TerminalOutput {
+                        terminal_id,
+                        offset,
+                        data_b64,
+                    } => {
+                        if let (Some(inner), Ok(bytes)) = (
+                            sink.as_ref().and_then(Weak::upgrade),
+                            B64_STD.decode(&data_b64),
+                        ) {
+                            inner.terminal_output(terminal_id, offset, &bytes);
+                        }
+                    }
+                    ServerFrame::TerminalExit {
+                        terminal_id,
+                        code,
+                        signal,
+                    } => {
+                        if let Some(inner) = sink.as_ref().and_then(Weak::upgrade) {
+                            inner.terminal_exit(terminal_id, code, signal);
                         }
                     }
                     ServerFrame::Resync => {

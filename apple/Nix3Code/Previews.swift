@@ -369,3 +369,26 @@ enum PreviewFixtures {
         .padding(20)
         .frame(width: 560)
 }
+
+#Preview("Terminal Sheet") {
+    TerminalSheetContent(
+        terminal: TerminalView(
+            info: TerminalInfoView(
+                id: "term-1",
+                hostId: "mac",
+                threadId: "t-waiting",
+                cwd: "/Users/ncohen/software/oss/nix3code",
+                shell: "/bin/zsh",
+                cols: 80,
+                rows: 24,
+                state: .running,
+                exitCode: nil,
+                exitSignal: nil,
+                statusLabel: "Running"
+            ),
+            text: "$ git status -s\n M crates/server/src/engine/terminals.rs\n$ cargo test -p nc-server --test terminals\nrunning 4 tests\ntest result: ok. 4 passed; 0 failed",
+            rawB64: ""
+        ),
+        loading: false
+    )
+}

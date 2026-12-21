@@ -162,6 +162,8 @@ impl Engine {
         if let Some(session) = session {
             session.close().await;
         }
+        // Close interactive PTYs before removing the worktree so no shell holds the directory busy.
+        self.close_thread_terminals(thread_id).await;
         self.inner.append(vec![Event::ThreadDeleted {
             thread_id: thread_id.to_owned(),
         }])?;
@@ -262,6 +264,8 @@ impl Engine {
         if let Some(session) = session {
             session.close().await;
         }
+        // Close interactive PTYs before removing the worktree so no shell holds the directory busy.
+        self.close_thread_terminals(thread_id).await;
         self.inner.append(vec![Event::ThreadModeSet {
             thread_id: thread_id.to_owned(),
             permission_mode: permission_mode.to_owned(),

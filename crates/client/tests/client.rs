@@ -432,3 +432,100 @@ async fn hub_merges_multiple_hosts_and_routes_commands() {
     assert_eq!(shell.threads.len(), 1);
     assert_eq!(shell.threads[0].id, t2);
 }
+
+#[tokio::test]
+async fn terminal_survives_reconnect_with_gapless_scrollback() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64_STD;
+
+    let fake = Fake::default();
+    let w = World::new("term-reconnect", &fake).await;
+    let c = Client::new(w.dir.join("app"), Arc::new(Key(FileKey::generate())));
+    let e = c.enroll(&w.addr.to_string(), "test").await.unwrap();
+    let code = e.code().to_owned();
+    w.engine
+        .with_store(|s| s.approve_enrollment(&code, (unix_now() * 1000) as i64))
+        .unwrap()
+        .unwrap();
+    e.wait().await.unwrap();
+    c.start();
+    until("online", || {
+        (c.connection().0 == Connection::Online).then_some(())
+    })
+    .await;
+
+    let opened = c
+        .open_terminal(None, Some(&w.dir.join("project").to_string_lossy()), 80, 24)
+        .await
+        .unwrap();
+    let tid = opened.info.terminal_id.clone();
+    c.terminal_input(&tid, b"printf '%s_DROP\\n' BEFORE\n")
+        .await
+        .unwrap();
+
+    until("before drop output received", || {
+        c.terminal(&tid)
+            .filter(|(_, raw)| nc_client::term::render_plain(raw).contains("BEFORE_DROP"))
+    })
+    .await;
+
+    // Drop the listener while the terminal keeps running and producing output on the server.
+    w.stop().await;
+    until("offline", || {
+        (c.connection().0 != Connection::Online).then_some(())
+    })
+    .await;
+    w.engine
+        .terminal_input(&tid, &B64_STD.encode(b"printf '%s_DROP\\n' DURING\n"))
+        .await
+        .unwrap();
+    // Let the shell process the offline command before the client reconnects.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let w = w.serve().await;
+    until("online again", || {
+        (c.connection().0 == Connection::Online).then_some(())
+    })
+    .await;
+
+    // Client automatically resubscribes to the open terminal and picks up DURING_DROP.
+    until("during-drop scrollback received", || {
+        c.terminal(&tid)
+            .filter(|(_, raw)| nc_client::term::render_plain(raw).contains("DURING_DROP"))
+    })
+    .await;
+
+    // Live output after reconnect continues seamlessly with zero duplicates.
+    c.terminal_input(&tid, b"printf '%s_RECONNECT\\n' AFTER && exit 0\n")
+        .await
+        .unwrap();
+    let (info, raw) = until("exited cleanly", || {
+        c.terminal(&tid).filter(|(info, raw)| {
+            matches!(
+                info.status,
+                nc_protocol::wire::ops::TerminalStatus::Exited {
+                    code: Some(0),
+                    signal: None
+                }
+            ) && nc_client::term::render_plain(raw).contains("AFTER_RECONNECT")
+        })
+    })
+    .await;
+    assert_eq!(
+        info.status,
+        nc_protocol::wire::ops::TerminalStatus::Exited {
+            code: Some(0),
+            signal: None
+        }
+    );
+    let rendered = nc_client::term::render_plain(&raw);
+    for marker in ["BEFORE_DROP", "DURING_DROP", "AFTER_RECONNECT"] {
+        assert_eq!(
+            rendered.matches(marker).count(),
+            1,
+            "expected exactly one {marker} across reconnect in:\n{rendered}"
+        );
+    }
+
+    w.engine.shutdown().await;
+}

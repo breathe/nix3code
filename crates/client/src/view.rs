@@ -2,6 +2,8 @@
 //! directly). All presentation decisions — tool summaries, result text, markdown parsing, diff
 //! line parsing, path shortening, and catalog name lookup — live here so UI layers stay thin.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use nc_protocol::wire::ops;
 use nc_protocol::{ItemKind, ItemStatus, RequestStatus, ThreadStatus, TurnStatus};
 use serde_json::Value;
@@ -157,6 +159,37 @@ pub struct FileReadView {
     pub end_line: u32,
     pub truncated: bool,
     pub binary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalStateView {
+    Running,
+    Exited,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalInfoView {
+    pub id: String,
+    pub host_id: String,
+    pub thread_id: Option<String>,
+    pub cwd: String,
+    pub shell: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub state: TerminalStateView,
+    pub exit_code: Option<i32>,
+    pub exit_signal: Option<i32>,
+    /// Human-readable status, e.g. "Running", "Exited (0)", "Killed (SIG 9)".
+    pub status_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalView {
+    pub info: TerminalInfoView,
+    /// ANSI-stripped, line-normalized readable output.
+    pub text: String,
+    /// Raw scrollback bytes (standard base64) for full terminal emulators.
+    pub raw_b64: String,
 }
 
 /// A thread to start: where, who, which model, and its first message.
@@ -480,6 +513,41 @@ pub fn file_read_view(r: ops::FileReadReply) -> FileReadView {
         end_line: r.end_line,
         truncated: r.truncated,
         binary: r.binary,
+    }
+}
+
+pub fn terminal_info_view(host_id: &str, info: ops::TerminalInfo) -> TerminalInfoView {
+    let (state, exit_code, exit_signal, status_label) = match info.status {
+        ops::TerminalStatus::Running => (TerminalStateView::Running, None, None, "Running".into()),
+        ops::TerminalStatus::Exited { code, signal } => {
+            let label = match (code, signal) {
+                (Some(c), _) => format!("Exited ({c})"),
+                (None, Some(s)) => format!("Killed (signal {s})"),
+                (None, None) => "Exited".into(),
+            };
+            (TerminalStateView::Exited, code, signal, label)
+        }
+    };
+    TerminalInfoView {
+        id: info.terminal_id,
+        host_id: host_id.to_owned(),
+        thread_id: info.thread_id,
+        cwd: info.cwd,
+        shell: info.shell,
+        cols: info.cols,
+        rows: info.rows,
+        state,
+        exit_code,
+        exit_signal,
+        status_label,
+    }
+}
+
+pub fn terminal_view(host_id: &str, info: ops::TerminalInfo, raw: &[u8]) -> TerminalView {
+    TerminalView {
+        info: terminal_info_view(host_id, info),
+        text: crate::term::render_plain(raw),
+        raw_b64: B64_STD.encode(raw),
     }
 }
 

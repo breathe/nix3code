@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, StreamExt};
 use nc_protocol::wire::{
     COMMAND_METHOD, Command, ErrorCode, ServerFrame, UPGRADE_METHOD, WS_PATH, header, ops,
@@ -193,11 +193,13 @@ impl Server {
     }
 }
 
-/// What a connection is subscribed to: each with the seq its snapshot was taken at.
+/// What a connection is subscribed to: each with the seq/offset its snapshot was taken at.
 #[derive(Default)]
 struct Subs {
     shell: Option<u64>,
     threads: HashMap<String, u64>,
+    /// Subscribed terminals → byte offset already delivered to this connection.
+    terminals: HashMap<String, u64>,
 }
 
 /// Events the sidebar needs: everything but item contents.
@@ -232,6 +234,8 @@ async fn connection(server: Arc<Server>, caller: Caller, socket: WebSocket) {
             push = pushes.recv() => match push {
                 Ok(Push::Event(stored)) => forward(&subs, stored),
                 Ok(Push::Delta(delta)) => subs.threads.contains_key(&delta.thread_id).then_some(ServerFrame::Delta { delta }),
+                Ok(Push::TerminalOutput { terminal_id, offset, data }) => forward_terminal(&mut subs, terminal_id, offset, &data),
+                Ok(Push::TerminalExit { terminal_id, code, signal }) => subs.terminals.contains_key(&terminal_id).then_some(ServerFrame::TerminalExit { terminal_id, code, signal }),
                 Err(RecvError::Lagged(_)) => {
                     subs = Subs::default();
                     Some(ServerFrame::Resync)
@@ -256,6 +260,31 @@ fn forward(subs: &Subs, stored: Stored) -> Option<ServerFrame> {
         .is_some_and(|&at| stored.seq > at);
     let to_shell = subs.shell.is_some_and(|at| stored.seq > at) && shell_event(&stored.event);
     (to_thread || to_shell).then_some(ServerFrame::Event { event: stored })
+}
+
+fn forward_terminal(
+    subs: &mut Subs,
+    terminal_id: String,
+    start_offset: u64,
+    data: &[u8],
+) -> Option<ServerFrame> {
+    let since = subs.terminals.get_mut(&terminal_id)?;
+    let end_offset = start_offset.saturating_add(data.len() as u64);
+    if end_offset <= *since {
+        return None;
+    }
+    let (emit_offset, slice) = if start_offset < *since {
+        let skip = (*since - start_offset) as usize;
+        (*since, &data[skip..])
+    } else {
+        (start_offset, data)
+    };
+    *since = end_offset;
+    Some(ServerFrame::TerminalOutput {
+        terminal_id,
+        offset: emit_offset,
+        data_b64: B64_STD.encode(slice),
+    })
 }
 
 /// A command's failure, as sent back.
@@ -323,10 +352,15 @@ async fn run(
     let now = unix_now();
     match &caller.token {
         Some(token) => {
-            // The thread a command is about, for thread-narrowed tokens.
-            let thread = serde_json::from_str::<Value>(&cmd.body)
-                .ok()
-                .and_then(|v| v["thread_id"].as_str().map(str::to_owned));
+            // The thread a command is about, for thread-narrowed tokens. Terminal commands that
+            // reference a `terminal_id` inherit that terminal's owning thread.
+            let thread = serde_json::from_str::<Value>(&cmd.body).ok().and_then(|v| {
+                v["thread_id"].as_str().map(str::to_owned).or_else(|| {
+                    v["terminal_id"]
+                        .as_str()
+                        .and_then(|tid| server.engine.terminal_thread(tid))
+                })
+            });
             let op = Operation {
                 name: cmd.op.clone(),
                 thread,
@@ -547,6 +581,51 @@ async fn run(
                 a.interrupt.unwrap_or(false),
             )
             .await?;
+            ok(())
+        }
+        "terminal.open" => {
+            let a: ops::TerminalOpen = args(&cmd.body)?;
+            let opened = e
+                .open_terminal(
+                    a.thread_id.as_deref(),
+                    a.path.as_deref().map(std::path::Path::new),
+                    a.cols,
+                    a.rows,
+                )
+                .await?;
+            subs.terminals
+                .insert(opened.info.terminal_id.clone(), opened.offset);
+            ok(opened)
+        }
+        "terminal.list" => {
+            let a: ops::TerminalList = args(&cmd.body)?;
+            ok(e.list_terminals(a.thread_id.as_deref()))
+        }
+        "terminal.subscribe" => {
+            let a: ops::TerminalSubscribe = args(&cmd.body)?;
+            let snap = e.terminal_snapshot(&a.terminal_id)?;
+            subs.terminals.insert(a.terminal_id, snap.offset);
+            ok(snap)
+        }
+        "terminal.unsubscribe" => {
+            let a: ops::TerminalUnsubscribe = args(&cmd.body)?;
+            subs.terminals.remove(&a.terminal_id);
+            ok(())
+        }
+        "terminal.input" => {
+            let a: ops::TerminalInput = args(&cmd.body)?;
+            e.terminal_input(&a.terminal_id, &a.data_b64).await?;
+            ok(())
+        }
+        "terminal.resize" => {
+            let a: ops::TerminalResize = args(&cmd.body)?;
+            e.terminal_resize(&a.terminal_id, a.cols, a.rows).await?;
+            ok(())
+        }
+        "terminal.close" => {
+            let a: ops::TerminalClose = args(&cmd.body)?;
+            e.close_terminal(&a.terminal_id).await?;
+            subs.terminals.remove(&a.terminal_id);
             ok(())
         }
         other => Err(Fail(ErrorCode::BadRequest, format!("unknown op {other}"))),

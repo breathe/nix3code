@@ -18,6 +18,8 @@ final class AppModel {
     private(set) var hosts: [HostView] = []
     private(set) var shell: ShellView?
     private(set) var thread: ThreadView?
+    /// Active interactive PTY terminals keyed by terminal id.
+    private(set) var terminals: [String: TerminalView] = [:]
     /// Another host is being added while the app is in use.
     var addingHost = false
     var selection: String? {
@@ -83,6 +85,12 @@ final class AppModel {
                     self.openRequested()
                 case .thread(let id) where id == self.selection: self.thread = core.thread(id: id)
                 case .thread: break
+                case .terminal(let id):
+                    if let view = core.terminal(terminalId: id) {
+                        self.terminals[id] = view
+                    } else {
+                        self.terminals.removeValue(forKey: id)
+                    }
                 }
             }
         }
@@ -320,6 +328,56 @@ final class AppModel {
             shell = core.shell()
             return .success(signedIn)
         } catch { return .failure(Failure(message: "\(error)")) }
+    }
+
+    func listTerminals(host: String, threadId: String?) async -> [TerminalInfoView] {
+        guard let core else { return [] }
+        return (try? await core.listTerminals(hostId: host, threadId: threadId)) ?? []
+    }
+
+    func openTerminal(forThread threadId: String, cols: UInt16 = 80, rows: UInt16 = 24) async -> TerminalView? {
+        guard let core else { return nil }
+        var opened: TerminalView?
+        await run {
+            let view = try await core.openTerminalForThread(threadId: threadId, cols: cols, rows: rows)
+            self.terminals[view.info.id] = view
+            opened = view
+        }
+        return opened
+    }
+
+    func subscribeTerminal(host: String, terminalId: String) async -> TerminalView? {
+        guard let core else { return nil }
+        var view: TerminalView?
+        await run {
+            let v = try await core.subscribeTerminal(hostId: host, terminalId: terminalId)
+            self.terminals[v.info.id] = v
+            view = v
+        }
+        return view
+    }
+
+    func sendTerminalInput(_ terminalId: String, text: String) {
+        guard let core, let data = text.data(using: .utf8) else { return }
+        Task { await run { try await core.terminalInput(terminalId: terminalId, data: data) } }
+    }
+
+    func sendTerminalBytes(_ terminalId: String, bytes: [UInt8]) {
+        guard let core else { return }
+        Task { await run { try await core.terminalInput(terminalId: terminalId, data: Data(bytes)) } }
+    }
+
+    func resizeTerminal(_ terminalId: String, cols: UInt16, rows: UInt16) {
+        guard let core else { return }
+        Task { await run { try await core.terminalResize(terminalId: terminalId, cols: cols, rows: rows) } }
+    }
+
+    func closeTerminal(_ terminalId: String) {
+        guard let core else { return }
+        Task {
+            await run { try await core.closeTerminal(terminalId: terminalId) }
+            self.terminals.removeValue(forKey: terminalId)
+        }
     }
 
     private func run(_ action: () async throws -> Void) async {

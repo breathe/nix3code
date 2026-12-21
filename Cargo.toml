@@ -28,6 +28,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 libc = "0.2"
+pty-process = { version = "0.5", features = ["async"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

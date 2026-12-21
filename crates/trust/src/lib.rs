@@ -68,6 +68,13 @@ pub const OPERATIONS: &[&str] = &[
     "turn.diff",
     "turn.rollback",
     "request.respond",
+    "terminal.open",
+    "terminal.list",
+    "terminal.subscribe",
+    "terminal.unsubscribe",
+    "terminal.input",
+    "terminal.resize",
+    "terminal.close",
 ];
 
 /// The rights of an owner's enrolled device: everything, so a server that gains an operation
@@ -216,7 +223,7 @@ pub fn attenuate(
                 )],
             ),
             Restriction::Thread(id) => (
-                "check if thread({id});".into(),
+                "check if thread({id}) or operation(\"connect\");".into(),
                 vec![("id", Term::from(id.as_str()))],
             ),
             Restriction::Raw(src) => (src.clone(), vec![]),
