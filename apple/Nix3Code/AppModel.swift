@@ -196,6 +196,11 @@ final class AppModel {
         Task { await run { try await core.respondQuestions(threadId: id, requestId: requestId, answers: answers) } }
     }
 
+    func respondSecret(_ requestId: String, secret: String?) {
+        guard let core, let id = selection else { return }
+        Task { await run { try await core.respondSecret(threadId: id, requestId: requestId, secret: secret) } }
+    }
+
     func searchFiles(host: String, path: String, query: String) async -> [String] {
         guard let core else { return [] }
         return (try? await core.searchFiles(hostId: host, path: path, query: query, limit: 15)) ?? []

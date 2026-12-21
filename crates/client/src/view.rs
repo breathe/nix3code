@@ -396,6 +396,12 @@ pub struct QuestionView {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SecretPromptView {
+    pub name: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RequestView {
     pub id: String,
     pub item_id: Option<String>,
@@ -404,7 +410,26 @@ pub struct RequestView {
     pub input: String,
     /// Populated when `tool_name == "AskUserQuestion"` and the input carries structured choices.
     pub questions: Vec<QuestionView>,
+    /// Populated when `tool_name == "RequestSecret"` (in-memory interactive secret prompt).
+    pub secret_prompt: Option<SecretPromptView>,
     pub state: RequestState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashCommandView {
+    pub name: String,
+    pub usage: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashAction {
+    SetMode { mode: String },
+    Rename { title: String },
+    Pin { pinned: bool },
+    Archive,
+    OpenTerminal,
+    Interrupt,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -758,6 +783,7 @@ pub fn thread_view(
                     .unwrap_or_else(|| tool_summary(&r.tool_name, &r.input)),
                 input: pretty(&r.input),
                 questions: parse_questions(&r.tool_name, &r.input),
+                secret_prompt: parse_secret_prompt(&r.tool_name, &r.input),
                 state: match r.status {
                     RequestStatus::Pending => RequestState::Pending,
                     RequestStatus::Allowed => RequestState::Allowed,
@@ -1044,6 +1070,92 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
+fn parse_secret_prompt(tool_name: &str, input: &Value) -> Option<SecretPromptView> {
+    if tool_name != "RequestSecret" {
+        return None;
+    }
+    let name = input.get("name").and_then(Value::as_str)?.trim().to_owned();
+    let prompt = input
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    Some(SecretPromptView { name, prompt })
+}
+
+const SLASH_CATALOG: &[(&str, &str, &str)] = &[
+    ("/plan", "/plan", "Switch thread to read-only plan mode"),
+    (
+        "/default",
+        "/default",
+        "Switch thread to default approval mode",
+    ),
+    (
+        "/accept-edits",
+        "/accept-edits",
+        "Auto-accept file edits on this thread",
+    ),
+    ("/title", "/title <name>", "Rename this thread"),
+    ("/pin", "/pin", "Pin this thread to the top of the sidebar"),
+    ("/unpin", "/unpin", "Unpin this thread"),
+    ("/archive", "/archive", "Archive this thread"),
+    (
+        "/terminal",
+        "/terminal",
+        "Open an interactive terminal in this thread's directory",
+    ),
+    ("/stop", "/stop", "Interrupt the running turn"),
+];
+
+/// Built-in `/` slash commands whose name starts with `prefix` (case-insensitive).
+pub fn slash_commands(prefix: &str) -> Vec<SlashCommandView> {
+    let needle = prefix.trim().to_lowercase();
+    SLASH_CATALOG
+        .iter()
+        .filter(|(name, _, _)| needle.is_empty() || name.starts_with(&needle))
+        .map(|(name, usage, description)| SlashCommandView {
+            name: (*name).into(),
+            usage: (*usage).into(),
+            description: (*description).into(),
+        })
+        .collect()
+}
+
+/// Parse a composer input line if it is a recognized `/` slash command.
+pub fn parse_slash_command(input: &str) -> Option<SlashAction> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next()?.to_lowercase();
+    let arg = parts.next().map(str::trim).unwrap_or("");
+    match cmd.as_str() {
+        "/plan" if arg.is_empty() => Some(SlashAction::SetMode {
+            mode: "plan".into(),
+        }),
+        "/default" if arg.is_empty() => Some(SlashAction::SetMode {
+            mode: "default".into(),
+        }),
+        "/accept-edits" if arg.is_empty() => Some(SlashAction::SetMode {
+            mode: "acceptEdits".into(),
+        }),
+        "/title" if !arg.is_empty() => Some(SlashAction::Rename {
+            title: arg.to_owned(),
+        }),
+        "/pin" if arg.is_empty() => Some(SlashAction::Pin { pinned: true }),
+        "/unpin" if arg.is_empty() => Some(SlashAction::Pin { pinned: false }),
+        "/archive" if arg.is_empty() => Some(SlashAction::Archive),
+        "/terminal" if arg.is_empty() => Some(SlashAction::OpenTerminal),
+        "/stop" if arg.is_empty() => Some(SlashAction::Interrupt),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,6 +1250,43 @@ mod tests {
         assert_eq!(
             classify_turn_error(&mk_turn("unexpected exit")),
             TurnErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn parses_secret_prompt_and_slash_commands() {
+        let sp = parse_secret_prompt(
+            "RequestSecret",
+            &json!({ "name": "API_TOKEN", "prompt": "Enter API token" }),
+        )
+        .unwrap();
+        assert_eq!(sp.name, "API_TOKEN");
+        assert_eq!(sp.prompt, "Enter API token");
+        assert!(parse_secret_prompt("Bash", &json!({ "name": "x" })).is_none());
+
+        assert_eq!(
+            parse_slash_command("/plan"),
+            Some(SlashAction::SetMode {
+                mode: "plan".into()
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/title  Fix PTY scrollback "),
+            Some(SlashAction::Rename {
+                title: "Fix PTY scrollback".into()
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/terminal"),
+            Some(SlashAction::OpenTerminal)
+        );
+        assert_eq!(parse_slash_command("/title"), None);
+        assert_eq!(parse_slash_command("hello /plan"), None);
+        assert!(!slash_commands("/p").is_empty());
+        assert!(
+            slash_commands("/p")
+                .iter()
+                .all(|c| c.name.starts_with("/p"))
         );
     }
 }

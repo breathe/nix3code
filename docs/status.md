@@ -20,8 +20,8 @@ shrink to nothing.
 
 ## Daily-driver capabilities
 
-- **Composer extras.** "Always allow" rule suggestions, composer file/image attachments, and
-  `/` slash commands are not built yet.
+- **Composer extras.** "Always allow" rule suggestions and composer file/image attachments
+  are not built yet (`@`-mention file search and `/` slash commands are live).
 - **Agent-facing features.** HTML/browser previews, scheduled tasks, and usage meters are not
   built yet (the core MCP tools — `thread_search`, `thread_read`, `thread_set_title`,
   `delegate_task`, and in-memory `request_secret` — are live on `POST /v1/mcp`).

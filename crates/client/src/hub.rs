@@ -500,6 +500,41 @@ impl Hub {
             .await
     }
 
+    /// Answer an in-memory `RequestSecret` prompt (when `secret` is `Some`, delivers it directly
+    /// to the waiting MCP call without persisting it; when `None`, declines the request).
+    pub async fn respond_secret(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        secret: Option<&str>,
+    ) -> Result<()> {
+        let c = self.host_of(thread_id)?.client.clone();
+        match secret {
+            Some(value) => {
+                c.respond_with(
+                    thread_id,
+                    request_id,
+                    true,
+                    Some(serde_json::json!({ "secret": value })),
+                    None,
+                    false,
+                )
+                .await
+            }
+            None => {
+                c.respond_with(
+                    thread_id,
+                    request_id,
+                    false,
+                    None,
+                    Some("The user declined the secret request."),
+                    false,
+                )
+                .await
+            }
+        }
+    }
+
     fn host_of_terminal(&self, terminal_id: &str) -> Result<Arc<Host>> {
         self.hosts
             .lock()

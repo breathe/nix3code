@@ -11,6 +11,10 @@ struct ThreadActions {
     var setMode: (String) -> Void = { _ in }
     var respond: (String, Bool) -> Void = { _, _ in }
     var answerQuestions: (String, [String: String]) -> Void = { _, _ in }
+    var answerSecret: (String, String?) -> Void = { _, _ in }
+    var rename: (String) -> Void = { _ in }
+    var pin: (Bool) -> Void = { _ in }
+    var archive: () -> Void = {}
     var rollback: (String) -> Void = { _ in }
     var loadDiff: (String) async -> [FileDiffView]? = { _ in [] }
     var searchFiles: (String) async -> [String] = { _ in [] }
@@ -36,6 +40,10 @@ struct ThreadDetailView: View {
                 setMode: { model.setThreadMode($0) },
                 respond: { model.respond($0, allow: $1) },
                 answerQuestions: { model.respondQuestions($0, answers: $1) },
+                answerSecret: { model.respondSecret($0, secret: $1) },
+                rename: { model.renameThread(thread.id, title: $0) },
+                pin: { model.pinThread(thread.id, pinned: $0) },
+                archive: { model.archiveThread(thread.id, archived: true) },
                 rollback: { model.rollbackTurn(thread: thread.id, turn: $0, toBefore: true) },
                 loadDiff: { await model.turnDiff(thread: thread.id, turn: $0) },
                 searchFiles: { query in
@@ -73,6 +81,7 @@ struct ThreadContentView: View {
                                 requests: thread.requests,
                                 onRespond: actions.respond,
                                 onAnswerQuestions: actions.answerQuestions,
+                                onAnswerSecret: actions.answerSecret,
                                 onRollback: { actions.rollback(turn.id) },
                                 onLoadDiff: { await actions.loadDiff(turn.id) }
                             )
@@ -122,6 +131,10 @@ struct ThreadContentView: View {
                 onSteer: actions.steer,
                 onInterrupt: actions.interrupt,
                 onSetMode: actions.setMode,
+                onRename: actions.rename,
+                onPin: actions.pin,
+                onArchive: actions.archive,
+                onOpenTerminal: actions.openTerminal,
                 onSearchFiles: actions.searchFiles
             )
         }
@@ -218,6 +231,7 @@ struct TurnSection: View {
     let requests: [RequestView]
     var onRespond: (String, Bool) -> Void = { _, _ in }
     var onAnswerQuestions: (String, [String: String]) -> Void = { _, _ in }
+    var onAnswerSecret: (String, String?) -> Void = { _, _ in }
     var onRollback: () -> Void = {}
     var onLoadDiff: () async -> [FileDiffView]? = { [] }
     @State private var confirmingRollback = false
@@ -233,7 +247,8 @@ struct TurnSection: View {
                     item: item,
                     request: requests.first { $0.itemId == item.id && $0.state == .pending },
                     onRespond: onRespond,
-                    onAnswerQuestions: onAnswerQuestions
+                    onAnswerQuestions: onAnswerQuestions,
+                    onAnswerSecret: onAnswerSecret
                 )
             }
             // Approvals not tied to a shown tool call.
@@ -241,7 +256,8 @@ struct TurnSection: View {
                 RequestCard(
                     request: request,
                     onRespond: { onRespond(request.id, $0) },
-                    onAnswerQuestions: { onAnswerQuestions(request.id, $0) }
+                    onAnswerQuestions: { onAnswerQuestions(request.id, $0) },
+                    onAnswerSecret: { onAnswerSecret(request.id, $0) }
                 )
             }
             if let note = turn.note {
@@ -390,6 +406,7 @@ struct ItemRow: View {
     let request: RequestView?
     var onRespond: (String, Bool) -> Void = { _, _ in }
     var onAnswerQuestions: (String, [String: String]) -> Void = { _, _ in }
+    var onAnswerSecret: (String, String?) -> Void = { _, _ in }
 
     var body: some View {
         switch item.kind {
@@ -417,7 +434,8 @@ struct ItemRow: View {
                     RequestCard(
                         request: request,
                         onRespond: { onRespond(request.id, $0) },
-                        onAnswerQuestions: { onAnswerQuestions(request.id, $0) }
+                        onAnswerQuestions: { onAnswerQuestions(request.id, $0) },
+                        onAnswerSecret: { onAnswerSecret(request.id, $0) }
                     )
                 }
             }
@@ -457,18 +475,59 @@ struct ToolRow: View {
     }
 }
 
-/// Renders either an interactive `QuestionCard` (for `AskUserQuestion`) or a tool `ApprovalCard`.
+/// Renders a `SecretCard` (`RequestSecret`), `QuestionCard` (`AskUserQuestion`), or `ApprovalCard`.
 struct RequestCard: View {
     let request: RequestView
     var onRespond: (Bool) -> Void = { _ in }
     var onAnswerQuestions: ([String: String]) -> Void = { _ in }
+    var onAnswerSecret: (String?) -> Void = { _ in }
 
     var body: some View {
-        if !request.questions.isEmpty {
+        if let secret = request.secretPrompt {
+            SecretCard(secret: secret, onSubmit: { onAnswerSecret($0) }, onDecline: { onAnswerSecret(nil) })
+        } else if !request.questions.isEmpty {
             QuestionCard(request: request, onSubmit: onAnswerQuestions, onSkip: { onRespond(false) })
         } else {
             ApprovalCard(request: request, onRespond: onRespond)
         }
+    }
+}
+
+struct SecretCard: View {
+    let secret: SecretPromptView
+    var onSubmit: (String) -> Void = { _ in }
+    var onDecline: () -> Void = {}
+    @State private var value = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Secret requested: \(secret.name)", systemImage: "key.fill")
+                .font(.headline).foregroundStyle(.purple)
+            if !secret.prompt.isEmpty {
+                Text(secret.prompt).font(.callout)
+            }
+            Text("Delivered directly in memory; never written to the thread log.")
+                .font(.caption).foregroundStyle(.secondary)
+            SecureField("Enter \(secret.name)…", text: $value)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { submit() }
+            HStack(spacing: 10) {
+                Button("Decline", action: onDecline).buttonStyle(.bordered)
+                Button("Deliver Secret") { submit() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(value.isEmpty)
+            }
+        }
+        .padding(12)
+        .background(.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.purple.opacity(0.35)))
+    }
+
+    private func submit() {
+        guard !value.isEmpty else { return }
+        let out = value
+        value = ""
+        onSubmit(out)
     }
 }
 
@@ -667,6 +726,10 @@ struct ThreadComposer: View {
     var onSteer: (String) -> Void = { _ in }
     var onInterrupt: () -> Void = {}
     var onSetMode: (String) -> Void = { _ in }
+    var onRename: (String) -> Void = { _ in }
+    var onPin: (Bool) -> Void = { _ in }
+    var onArchive: () -> Void = {}
+    var onOpenTerminal: (() -> Void)? = nil
     var onSearchFiles: (String) async -> [String] = { _ in [] }
     @State private var text = ""
     @State private var mentions: [String] = []
@@ -683,9 +746,32 @@ struct ThreadComposer: View {
         return String(after)
     }
 
+    /// Matching `/` slash commands when the composer starts with `/`.
+    private var matchingSlashCommands: [SlashCommandView] {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("/"), !trimmed.contains(where: \.isWhitespace) else { return [] }
+        return slashCommands(prefix: trimmed)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if mentionQuery != nil, !mentions.isEmpty {
+            if !matchingSlashCommands.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(matchingSlashCommands, id: \.name) { cmd in
+                            Button { pickSlash(cmd) } label: {
+                                HStack(spacing: 4) {
+                                    Text(cmd.usage).font(.caption.monospaced()).fontWeight(.medium)
+                                    Text(cmd.description).font(.caption).foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else if mentionQuery != nil, !mentions.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(mentions, id: \.self) { file in
@@ -702,7 +788,7 @@ struct ThreadComposer: View {
             }
             ComposerBox(
                 text: $text,
-                prompt: "Reply… (type @ to mention a file)",
+                prompt: "Reply… (@ to mention a file, / for commands)",
                 running: running,
                 canSend: true,
                 send: send,
@@ -724,6 +810,15 @@ struct ThreadComposer: View {
         }
     }
 
+    private func pickSlash(_ cmd: SlashCommandView) {
+        if cmd.usage.contains("<") {
+            text = "\(cmd.name) "
+        } else {
+            text = cmd.name
+            send()
+        }
+    }
+
     private func insertMention(_ file: String) {
         guard let at = text.lastIndex(of: "@") else { return }
         text = String(text[..<at]) + "@\(file) "
@@ -731,7 +826,21 @@ struct ThreadComposer: View {
     }
 
     private func send() {
-        onSend(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let action = parseSlashCommand(input: trimmed) {
+            text = ""
+            mentions = []
+            switch action {
+            case .setMode(let mode): onSetMode(mode)
+            case .rename(let title): onRename(title)
+            case .pin(let pinned): onPin(pinned)
+            case .archive: onArchive()
+            case .openTerminal: onOpenTerminal?()
+            case .interrupt: onInterrupt()
+            }
+            return
+        }
+        onSend(trimmed)
         text = ""
         mentions = []
     }

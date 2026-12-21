@@ -391,6 +391,20 @@ impl Core {
         .await?)
     }
 
+    pub async fn respond_secret(
+        &self,
+        thread_id: String,
+        request_id: String,
+        secret: Option<String>,
+    ) -> Result<()> {
+        let hub = self.hub.clone();
+        Ok(on_runtime(async move {
+            hub.respond_secret(&thread_id, &request_id, secret.as_deref())
+                .await
+        })
+        .await?)
+    }
+
     pub fn terminal(&self, terminal_id: String) -> Option<TerminalView> {
         self.hub.terminal(&terminal_id).map(Into::into)
     }
@@ -1212,6 +1226,21 @@ impl From<view::QuestionView> for QuestionView {
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SecretPromptView {
+    pub name: String,
+    pub prompt: String,
+}
+
+impl From<view::SecretPromptView> for SecretPromptView {
+    fn from(v: view::SecretPromptView) -> Self {
+        SecretPromptView {
+            name: v.name,
+            prompt: v.prompt,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct RequestView {
     pub id: String,
     pub item_id: Option<String>,
@@ -1219,6 +1248,7 @@ pub struct RequestView {
     pub summary: String,
     pub input: String,
     pub questions: Vec<QuestionView>,
+    pub secret_prompt: Option<SecretPromptView>,
     pub state: RequestState,
 }
 
@@ -1231,9 +1261,63 @@ impl From<view::RequestView> for RequestView {
             summary: v.summary,
             input: v.input,
             questions: v.questions.into_iter().map(Into::into).collect(),
+            secret_prompt: v.secret_prompt.map(Into::into),
             state: v.state.into(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SlashCommandView {
+    pub name: String,
+    pub usage: String,
+    pub description: String,
+}
+
+impl From<view::SlashCommandView> for SlashCommandView {
+    fn from(v: view::SlashCommandView) -> Self {
+        SlashCommandView {
+            name: v.name,
+            usage: v.usage,
+            description: v.description,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum SlashAction {
+    SetMode { mode: String },
+    Rename { title: String },
+    Pin { pinned: bool },
+    Archive,
+    OpenTerminal,
+    Interrupt,
+}
+
+impl From<view::SlashAction> for SlashAction {
+    fn from(v: view::SlashAction) -> Self {
+        match v {
+            view::SlashAction::SetMode { mode } => SlashAction::SetMode { mode },
+            view::SlashAction::Rename { title } => SlashAction::Rename { title },
+            view::SlashAction::Pin { pinned } => SlashAction::Pin { pinned },
+            view::SlashAction::Archive => SlashAction::Archive,
+            view::SlashAction::OpenTerminal => SlashAction::OpenTerminal,
+            view::SlashAction::Interrupt => SlashAction::Interrupt,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn slash_commands(prefix: String) -> Vec<SlashCommandView> {
+    view::slash_commands(&prefix)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn parse_slash_command(input: String) -> Option<SlashAction> {
+    view::parse_slash_command(&input).map(Into::into)
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]

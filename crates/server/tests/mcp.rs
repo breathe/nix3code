@@ -746,3 +746,84 @@ async fn attenuated_agent_token_cannot_widen_escape_replay_or_survive_revocation
 
     w.server.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_bridge_binary_executes_signed_stdio_jsonrpc() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let w = world("bridge").await;
+    let proj = w.dir.join("repo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let pid = w.server.engine.add_project(&proj, "repo").unwrap();
+    let acc = w
+        .server
+        .engine
+        .add_account_for("claude", "personal", None, None)
+        .unwrap();
+    let tid = w
+        .server
+        .engine
+        .create_thread(&pid, &acc, "Initial title", "haiku")
+        .unwrap();
+
+    let grant = w
+        .server
+        .mint_agent_run(&tid, Duration::from_secs(60))
+        .unwrap();
+    let creds_path = w.dir.join("bridge-creds.json");
+    let creds = nc_server::mcp::BridgeCreds {
+        addr: w.addr.to_string(),
+        thread_id: tid.clone(),
+        token: grant.token.clone(),
+        key_hex: hex::encode(grant.key.to_bytes()),
+    };
+    std::fs::write(&creds_path, serde_json::to_vec(&creds).unwrap()).unwrap();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nix3code"))
+        .arg("mcp-bridge")
+        .env(nc_server::mcp::BRIDGE_CREDS_ENV, &creds_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+    stdin
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let line1 = stdout.next_line().await.unwrap().unwrap();
+    let v1: Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(v1["result"]["serverInfo"]["name"], "nix3code");
+
+    let rename = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "thread_set_title",
+            "arguments": { "title": "Renamed over stdio bridge" }
+        }
+    });
+    stdin
+        .write_all(format!("{rename}\n").as_bytes())
+        .await
+        .unwrap();
+    let line2 = stdout.next_line().await.unwrap().unwrap();
+    let v2: Value = serde_json::from_str(&line2).unwrap();
+    assert_eq!(v2["result"]["isError"], false);
+    assert_eq!(
+        w.server.engine.thread(&tid).unwrap().unwrap().thread.title,
+        "Renamed over stdio bridge"
+    );
+
+    drop(stdin);
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+    w.server.engine.shutdown().await;
+}

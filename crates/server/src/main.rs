@@ -56,9 +56,10 @@ async fn main() {
         }
         ["service", "install"] => service_install(),
         ["service", "uninstall"] => service::uninstall(),
+        ["mcp-bridge"] => nc_server::mcp::run_bridge().await,
         _ => {
             eprintln!(
-                "usage: nix3code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | turns | domains | domain run <name> -- <command> | service install | service uninstall"
+                "usage: nix3code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
             );
             std::process::exit(2);
         }

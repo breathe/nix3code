@@ -127,6 +127,7 @@ enum PreviewFixtures {
         summary: "cargo test --workspace",
         input: "{\n  \"command\": \"cargo test --workspace\"\n}",
         questions: [],
+        secretPrompt: nil,
         state: .pending
     )
 
@@ -147,7 +148,13 @@ enum PreviewFixtures {
                 ]
             )
         ],
+        secretPrompt: nil,
         state: .pending
+    )
+
+    static let secretPrompt = SecretPromptView(
+        name: "DEPLOY_TOKEN",
+        prompt: "Enter the staging deploy token for this release."
     )
 
     static let diffs: [FileDiffView] = [
@@ -366,6 +373,12 @@ enum PreviewFixtures {
 
 #Preview("Question Card") {
     QuestionCard(request: PreviewFixtures.questionRequest)
+        .padding(20)
+        .frame(width: 560)
+}
+
+#Preview("Secret Card") {
+    SecretCard(secret: PreviewFixtures.secretPrompt)
         .padding(20)
         .frame(width: 560)
 }
