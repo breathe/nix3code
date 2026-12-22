@@ -747,6 +747,25 @@ async fn attenuated_agent_token_cannot_widen_escape_replay_or_survive_revocation
     w.server.engine.shutdown().await;
 }
 
+/// Resolve the `nix3code` binary at runtime (never via compile-time `env!`, which bakes the
+/// compile slot path into the test binary and breaks relocated/sandboxed `nextest` runs).
+fn nix3code_bin() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_nix3code") {
+        return std::path::PathBuf::from(p);
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    for ancestor in exe.ancestors().skip(1) {
+        let candidate = ancestor.join(format!("nix3code{}", std::env::consts::EXE_SUFFIX));
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!(
+        "CARGO_BIN_EXE_nix3code not set and nix3code binary not found above {}",
+        exe.display()
+    );
+}
+
 #[tokio::test]
 async fn mcp_bridge_binary_executes_signed_stdio_jsonrpc() {
     use std::process::Stdio;
@@ -780,7 +799,7 @@ async fn mcp_bridge_binary_executes_signed_stdio_jsonrpc() {
     };
     std::fs::write(&creds_path, serde_json::to_vec(&creds).unwrap()).unwrap();
 
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nix3code"))
+    let mut child = tokio::process::Command::new(nix3code_bin())
         .arg("mcp-bridge")
         .env(nc_server::mcp::BRIDGE_CREDS_ENV, &creds_path)
         .stdin(Stdio::piped())
@@ -885,7 +904,7 @@ async fn engine_auto_wires_mcp_bridge_and_revokes_token_on_session_exit() {
 
     let mcp_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mcp_addr = mcp_socket.local_addr().unwrap();
-    server.attach_mcp_bridge(mcp_addr, PathBuf::from(env!("CARGO_BIN_EXE_nix3code")));
+    server.attach_mcp_bridge(mcp_addr, nix3code_bin());
     tokio::spawn(listener::serve_mcp(mcp_socket, server.clone()));
 
     let proj = dir.join("repo");
