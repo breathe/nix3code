@@ -19,9 +19,16 @@ shrink to nothing.
 
 - **Composer extras.** "Always allow" rule suggestions and composer file/image attachments
   are not built yet (`@`-mention file search and `/` slash commands are live).
-- **Agent-facing features.** HTML/browser previews, scheduled tasks, and usage meters are not
-  built yet (the core MCP tools — `thread_search`, `thread_read`, `thread_set_title`,
-  `delegate_task`, and in-memory `request_secret` — are live on `POST /v1/mcp`).
+- **Agent orchestration & MCP.** `thread_search`, raw `thread_read`, `thread_set_title`,
+  unlinked `delegate_task`, and in-memory `request_secret` are live on `POST /v1/mcp`. Still
+  missing: `thread_send` (with `auto`/`queue`/`steer` and `client_request_id`), `parent_thread_id`
+  + cross-provider delegation + reactive completion wakeup, `task_status` / `task_cancel`,
+  compact `thread_read` (`messages` vs. `activity`) / `thread_list`, explicit `User | Agent`
+  sender provenance in protocol/store/UI, and HTML/browser previews, scheduled tasks, and usage
+  meters.
+- **Declarative fleets & evidence panels.** Fleet reconciliation (`~/.nix3code/fleets/*.json`
+  with `nc-trust` peer-edge scoping), the `nc-client` Fleet Overview UI, and declarative
+  Evidence Panels (`PanelView` fed by `provable show --json`) are not built yet.
 
 ## Packaging & delivery
 
