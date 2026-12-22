@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nc_agent::{
-    AgentSession, Block, BlockKey, BoxFuture, Decision, DeltaKind, Dir, Error, Event, Outcome,
-    PermissionRequest, Result, Tap, Transport, TurnEnd,
+    AgentSession, Block, BlockKey, BoxFuture, Decision, DeltaKind, Dir, Error, Event,
+    McpServerConfig, Outcome, PermissionRequest, Result, Tap, Transport, TurnEnd,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -36,6 +36,28 @@ pub struct SessionOptions {
     pub auth_method_id: Option<String>,
     /// Client name reported in `initialize`.
     pub client_name: String,
+    /// Stdio MCP servers passed to `session/new` and `session/resume`.
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+fn acp_mcp_servers_json(servers: &[McpServerConfig]) -> Value {
+    let entries: Vec<Value> = servers
+        .iter()
+        .map(|s| {
+            let env: Vec<Value> = s
+                .env
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            json!({
+                "name": s.name,
+                "command": s.command.to_string_lossy(),
+                "args": s.args,
+                "env": env,
+            })
+        })
+        .collect();
+    Value::Array(entries)
 }
 
 #[derive(Debug, Clone)]
@@ -240,12 +262,13 @@ impl AcpSession {
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
 
+        let mcp_servers = acp_mcp_servers_json(&opts.mcp_servers);
         let opened = match &opts.resume_session_id {
             Some(existing) if !existing.is_empty() => {
                 let mut params = json!({
                     "sessionId": existing,
                     "cwd": cwd_str,
-                    "mcpServers": [],
+                    "mcpServers": mcp_servers.clone(),
                 });
                 if !add_dirs.is_empty() {
                     params["additionalDirectories"] = json!(add_dirs);
@@ -262,11 +285,17 @@ impl AcpSession {
                     }
                     Err(e) => {
                         tracing::info!(session_id = %existing, %e, "ACP session/resume failed; starting fresh session");
-                        session.open_new_session(&cwd_str, &add_dirs).await?
+                        session
+                            .open_new_session(&cwd_str, &add_dirs, mcp_servers.clone())
+                            .await?
                     }
                 }
             }
-            _ => session.open_new_session(&cwd_str, &add_dirs).await?,
+            _ => {
+                session
+                    .open_new_session(&cwd_str, &add_dirs, mcp_servers)
+                    .await?
+            }
         };
 
         let session_id = opened["sessionId"]
@@ -376,10 +405,15 @@ impl AcpSession {
         auth_res
     }
 
-    async fn open_new_session(&self, cwd: &str, add_dirs: &[String]) -> Result<Value> {
+    async fn open_new_session(
+        &self,
+        cwd: &str,
+        add_dirs: &[String],
+        mcp_servers: Value,
+    ) -> Result<Value> {
         let mut params = json!({
             "cwd": cwd,
-            "mcpServers": [],
+            "mcpServers": mcp_servers,
         });
         if !add_dirs.is_empty() {
             params["additionalDirectories"] = json!(add_dirs);

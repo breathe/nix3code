@@ -3,7 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
@@ -27,7 +28,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::engine::{Engine, Error as EngineError, Push};
+use crate::engine::{Engine, Error as EngineError, McpBridgeFactory, McpSessionGuard, Push};
 use crate::tailnet::Identify;
 
 /// Short-lived, thread-scoped credentials minted for one agent run's local MCP calls.
@@ -100,6 +101,94 @@ impl Server {
             .unwrap()
             .insert(revocation_id.to_vec());
     }
+
+    /// Wire automatic per-session MCP bridge provisioning into [`Engine`]: every spawned agent
+    /// session receives a short-lived thread-attenuated Biscuit token written to a `0600` file
+    /// under `<home>/mcp-runs/`, pointed at `mcp_addr`, and revoked + deleted when the session exits.
+    pub fn attach_mcp_bridge(self: &Arc<Self>, mcp_addr: SocketAddr, bridge_exe: PathBuf) {
+        // Sweep any stale credential files left behind by an unclean previous shutdown.
+        let dir = self.engine.home().join("mcp-runs");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let factory = Arc::new(ServerMcpFactory {
+            server: Arc::downgrade(self),
+            mcp_addr,
+            bridge_exe,
+        });
+        self.engine.set_mcp_factory(factory);
+    }
+}
+
+struct ServerMcpFactory {
+    server: Weak<Server>,
+    mcp_addr: SocketAddr,
+    bridge_exe: PathBuf,
+}
+
+impl McpBridgeFactory for ServerMcpFactory {
+    fn mint_for_thread(&self, thread_id: &str) -> Result<McpSessionGuard, String> {
+        let server = self
+            .server
+            .upgrade()
+            .ok_or_else(|| "server shut down".to_owned())?;
+        let grant = server
+            .mint_agent_run(thread_id, Duration::from_secs(24 * 60 * 60))
+            .map_err(|e| e.to_string())?;
+        let dir = server.engine.home().join("mcp-runs");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let creds_path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
+        let creds = crate::mcp::BridgeCreds {
+            addr: self.mcp_addr.to_string(),
+            thread_id: thread_id.to_owned(),
+            token: grant.token,
+            key_hex: hex::encode(grant.key.to_bytes()),
+        };
+        let bytes = serde_json::to_vec(&creds).map_err(|e| e.to_string())?;
+        let tmp = creds_path.with_extension("json.tmp");
+        write_private_file(&tmp, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &creds_path).map_err(|e| e.to_string())?;
+
+        let server_cfg = nc_agent::McpServerConfig {
+            name: "nix3code".into(),
+            command: self.bridge_exe.clone(),
+            args: vec!["mcp-bridge".into()],
+            env: vec![(
+                crate::mcp::BRIDGE_CREDS_ENV.into(),
+                creds_path.to_string_lossy().into_owned(),
+            )],
+        };
+        let weak = self.server.clone();
+        let rev_id = grant.revocation_id;
+        Ok(McpSessionGuard::new(server_cfg, move || {
+            if let Some(s) = weak.upgrade() {
+                s.revoke_agent_run(&rev_id);
+            }
+            let _ = std::fs::remove_file(&creds_path);
+        }))
+    }
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 pub fn router(server: Arc<Server>) -> Router {
@@ -107,6 +196,30 @@ pub fn router(server: Arc<Server>) -> Router {
         .route(WS_PATH, get(upgrade))
         .route(crate::mcp::MCP_PATH, post(crate::mcp::handle))
         .with_state(server)
+}
+
+/// Loopback-only MCP router (served on `127.0.0.1:0` so child agent CLIs on tagged servers
+/// always authenticate locally via attenuated Biscuit tokens without Tailscale whois confusion).
+pub fn mcp_router(server: Arc<Server>) -> Router {
+    Router::new()
+        .route(crate::mcp::MCP_PATH, post(crate::mcp::handle))
+        .with_state(server)
+}
+
+/// Serve the loopback MCP listener until `server`'s shutdown signal fires.
+pub async fn serve_mcp(
+    listener: tokio::net::TcpListener,
+    server: Arc<Server>,
+) -> std::io::Result<()> {
+    let mut stopped = server.stop.subscribe();
+    axum::serve(
+        listener,
+        mcp_router(server).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = stopped.wait_for(|s| *s).await;
+    })
+    .await
 }
 
 /// Serve until the listener fails or `shutdown` resolves.

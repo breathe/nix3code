@@ -226,6 +226,16 @@ pub struct LoginHandle {
     pub _stdout: Lines<BufReader<ChildStdout>>,
 }
 
+/// A stdio MCP server handed to an agent session at spawn time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerConfig {
+    pub name: String,
+    /// Absolute path to the executable (for example the pinned `nix3code` binary).
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
 /// Parameters for starting or resuming a provider session.
 #[derive(Debug, Clone)]
 pub struct StartRequest {
@@ -237,6 +247,8 @@ pub struct StartRequest {
     pub model: String,
     pub permission_mode: String,
     pub env: Vec<(String, String)>,
+    /// Stdio MCP servers to wire into the agent session.
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 /// One live provider session.

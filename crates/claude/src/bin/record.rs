@@ -67,6 +67,7 @@ async fn main() {
                 permission_mode: "default".into(),
                 start,
                 env: std::env::vars().collect(),
+                mcp_servers: vec![],
             };
             let t = cfg.spawn().expect("spawn claude");
             let (session, events, _init) = match Session::start(t, Some(tap)).await {

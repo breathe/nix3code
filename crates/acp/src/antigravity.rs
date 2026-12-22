@@ -193,6 +193,7 @@ impl Provider for AntigravityProvider {
                 resume_session_id: req.resume.then_some(req.session_id),
                 auth_method_id: Some(AUTH_METHOD.into()),
                 client_name: "nix3code".into(),
+                mcp_servers: req.mcp_servers,
             };
             let (session, rx) = AcpSession::start(transport, opts, None).await?;
             Ok((Arc::new(session) as Arc<dyn AgentSession>, rx))

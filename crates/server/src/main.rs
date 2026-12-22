@@ -188,9 +188,21 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
         identify,
     ));
 
+    let mcp_listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let mcp_addr = mcp_listener.local_addr()?;
+    if let Ok(exe) = std::env::current_exe() {
+        server.attach_mcp_bridge(mcp_addr, exe);
+    }
+    let mcp_server = server.clone();
+    tokio::spawn(async move {
+        if let Err(e) = listener::serve_mcp(mcp_listener, mcp_server).await {
+            tracing::warn!(error = %e, "local MCP listener exited");
+        }
+    });
+
     let addr = SocketAddr::new(ip, port);
     let socket = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, %owner, home = %home.display(), "serving");
+    tracing::info!(%addr, %mcp_addr, %owner, home = %home.display(), "serving");
     listener::serve(socket, server, shutdown_signal()).await?;
     tracing::info!("shutting down: leaving running turns for the next start");
     engine.shutdown().await;

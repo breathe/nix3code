@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use nc_acp::{AcpSession, SessionOptions, wire};
-use nc_agent::{AgentSession, Block, Decision, DeltaKind, Event, Outcome, Transport};
+use nc_agent::{
+    AgentSession, Block, Decision, DeltaKind, Event, McpServerConfig, Outcome, Transport,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -55,6 +57,12 @@ fn opts(resume: Option<&str>) -> SessionOptions {
         resume_session_id: resume.map(str::to_owned),
         auth_method_id: Some("oauth-personal".into()),
         client_name: "nix3code".into(),
+        mcp_servers: vec![McpServerConfig {
+            name: "nix3code".into(),
+            command: PathBuf::from("/nix/store/x-nix3code/bin/nix3code"),
+            args: vec!["mcp-bridge".into()],
+            env: vec![("NIX3CODE_MCP_CREDS".into(), "/tmp/run.json".into())],
+        }],
     }
 }
 
@@ -96,6 +104,15 @@ async fn handshake_streaming_tool_permission_and_turn_end() {
         // 3. session/new
         let new_sess = fake.read_msg().await;
         assert_eq!(new_sess["method"], "session/new");
+        assert_eq!(
+            new_sess["params"]["mcpServers"],
+            json!([{
+                "name": "nix3code",
+                "command": "/nix/store/x-nix3code/bin/nix3code",
+                "args": ["mcp-bridge"],
+                "env": [{ "name": "NIX3CODE_MCP_CREDS", "value": "/tmp/run.json" }]
+            }])
+        );
         fake.send_msg(wire::response_ok(
             new_sess["id"].clone(),
             json!({ "sessionId": "acp-sess-42" }),

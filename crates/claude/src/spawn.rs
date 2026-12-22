@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 
+use nc_agent::McpServerConfig;
+use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
 use crate::session::Transport;
@@ -30,6 +32,28 @@ pub struct SpawnConfig {
     pub start: Start,
     /// The environment to start from (the server's captured login-shell environment).
     pub env: Vec<(String, String)>,
+    /// Stdio MCP servers passed via `--strict-mcp-config --mcp-config`.
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+fn mcp_config_json(servers: &[McpServerConfig]) -> String {
+    let mut map = Map::new();
+    for s in servers {
+        let env: Map<String, Value> = s
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        map.insert(
+            s.name.clone(),
+            json!({
+                "command": s.command.to_string_lossy(),
+                "args": s.args,
+                "env": env,
+            }),
+        );
+    }
+    json!({ "mcpServers": map }).to_string()
 }
 
 impl SpawnConfig {
@@ -39,6 +63,7 @@ impl SpawnConfig {
             self.config_dir.is_absolute(),
             "config_dir must be an absolute path"
         );
+        let mcp_json = mcp_config_json(&self.mcp_servers);
         let mut cmd = Command::new(&self.claude);
         cmd.args([
             "--output-format",
@@ -54,10 +79,10 @@ impl SpawnConfig {
             &self.permission_mode,
             "--model",
             &self.model,
-            // Only the MCP servers nix3code passes (none yet), never a project's .mcp.json.
+            // Only the MCP servers nix3code passes, never a project's .mcp.json.
             "--strict-mcp-config",
             "--mcp-config",
-            r#"{"mcpServers":{}}"#,
+            &mcp_json,
         ]);
         for dir in &self.add_dirs {
             cmd.arg("--add-dir").arg(dir);
@@ -139,6 +164,12 @@ mod tests {
                 session_id: "s1".into(),
             },
             env: vec![("CLAUDE_CONFIG_DIR".into(), "/Users/me/.claude".into())],
+            mcp_servers: vec![McpServerConfig {
+                name: "nix3code".into(),
+                command: "/nix/store/x-nix3code/bin/nix3code".into(),
+                args: vec!["mcp-bridge".into()],
+                env: vec![("NIX3CODE_MCP_CREDS".into(), "/tmp/creds.json".into())],
+            }],
         };
         let cmd = cfg.command();
         let std = cmd.as_std();
@@ -147,6 +178,24 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(args.windows(2).any(|w| w == ["--resume", "s1"]));
+        let mcp_arg = args
+            .windows(2)
+            .find(|w| w[0] == "--mcp-config")
+            .map(|w| w[1].clone())
+            .expect("--mcp-config present");
+        let parsed: Value = serde_json::from_str(&mcp_arg).expect("valid mcp json");
+        assert_eq!(
+            parsed["mcpServers"]["nix3code"]["command"],
+            "/nix/store/x-nix3code/bin/nix3code"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["nix3code"]["args"],
+            json!(["mcp-bridge"])
+        );
+        assert_eq!(
+            parsed["mcpServers"]["nix3code"]["env"]["NIX3CODE_MCP_CREDS"],
+            "/tmp/creds.json"
+        );
         let dir: Vec<_> = std
             .get_envs()
             .filter(|(k, _)| *k == "CLAUDE_CONFIG_DIR")

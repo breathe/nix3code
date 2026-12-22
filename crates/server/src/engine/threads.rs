@@ -663,6 +663,20 @@ impl Engine {
         } else {
             thread.permission_mode.clone()
         };
+        let mcp_guard =
+            {
+                let factory = self.inner.mcp_factory.lock().unwrap().clone();
+                match factory {
+                    Some(f) => Some(f.mint_for_thread(&thread.id).map_err(|e| {
+                        Error::Provider(format!("mint MCP bridge credentials: {e}"))
+                    })?),
+                    None => None,
+                }
+            };
+        let mcp_servers = mcp_guard
+            .as_ref()
+            .map(|g| vec![g.server.clone()])
+            .unwrap_or_default();
         let mut req = StartRequest {
             cwd: workdir(&shell, thread)?,
             add_dirs: thread.add_dirs.iter().map(PathBuf::from).collect(),
@@ -673,6 +687,7 @@ impl Engine {
             model: thread.model.clone(),
             permission_mode,
             env,
+            mcp_servers,
         };
         let started = match prov.start(req.clone()).await {
             Err(e) if req.resume => {
@@ -695,6 +710,7 @@ impl Engine {
             session.clone(),
             events,
             held,
+            mcp_guard,
         ));
         Ok(session)
     }

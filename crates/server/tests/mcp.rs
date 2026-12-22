@@ -827,3 +827,182 @@ async fn mcp_bridge_binary_executes_signed_stdio_jsonrpc() {
     assert!(status.success());
     w.server.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn engine_auto_wires_mcp_bridge_and_revokes_token_on_session_exit() {
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("nc-mcp-autowire-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let fake = Fake::default();
+    let captured_mcp: Arc<Mutex<Vec<nc_agent::McpServerConfig>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct RecordingLauncher {
+        fake: Fake,
+        captured: Arc<Mutex<Vec<nc_agent::McpServerConfig>>>,
+    }
+    impl Launcher for RecordingLauncher {
+        fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
+            *self.captured.lock().unwrap() = cfg.mcp_servers.clone();
+            Ok(self.fake.launch(&cfg.start))
+        }
+    }
+
+    let cfg = Config {
+        home: dir.join("home"),
+        claude: "/nix/store/fake/bin/claude".into(),
+        git: nc_server::testkit::git(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let engine = Engine::open(
+        cfg,
+        Arc::new(RecordingLauncher {
+            fake: fake.clone(),
+            captured: captured_mcp.clone(),
+        }),
+    )
+    .unwrap();
+    let authority = Authority::generate();
+    let verifier = Verifier::new(authority.public(), unix_now() - 5);
+    let identify: Arc<dyn Identify> = Arc::new(StaticPeer(Mutex::new(Peer {
+        node: "linux.example.ts.net.".into(),
+        user: None,
+        tags: vec!["tag:server".into()],
+    })));
+    let server = Arc::new(Server::new(
+        engine,
+        authority,
+        verifier,
+        OWNER.into(),
+        identify,
+    ));
+
+    let mcp_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr = mcp_socket.local_addr().unwrap();
+    server.attach_mcp_bridge(mcp_addr, PathBuf::from(env!("CARGO_BIN_EXE_nix3code")));
+    tokio::spawn(listener::serve_mcp(mcp_socket, server.clone()));
+
+    let proj = dir.join("repo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let pid = server.engine.add_project(&proj, "repo").unwrap();
+    let acc = server
+        .engine
+        .add_account_for("claude", "personal", None, None)
+        .unwrap();
+    let tid = server
+        .engine
+        .create_thread(&pid, &acc, "Auto-wire title", "haiku")
+        .unwrap();
+
+    // Script one clean turn so the session stays alive after completing it.
+    fake.script(vec![Step::Text("hello".into())]);
+    server.engine.send(&tid, "run").await.unwrap();
+
+    let mcp_cfgs = captured_mcp.lock().unwrap().clone();
+    assert_eq!(mcp_cfgs.len(), 1, "expected auto-wired nix3code MCP server");
+    let srv = &mcp_cfgs[0];
+    assert_eq!(srv.name, "nix3code");
+    assert_eq!(srv.args, vec!["mcp-bridge"]);
+    let creds_path = PathBuf::from(
+        srv.env
+            .iter()
+            .find(|(k, _)| k == nc_server::mcp::BRIDGE_CREDS_ENV)
+            .map(|(_, v)| v.clone())
+            .expect("NIX3CODE_MCP_CREDS env var set"),
+    );
+    assert!(creds_path.exists(), "0600 credentials file must exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "credentials file must be mode 0600");
+    }
+
+    // Read credentials before exit so we can verify post-exit revocation.
+    let saved_creds: nc_server::mcp::BridgeCreds =
+        serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
+    assert_eq!(saved_creds.thread_id, tid);
+
+    // Spawn the exact McpServerConfig handed to the provider and call thread_set_title over stdio.
+    let mut cmd = tokio::process::Command::new(&srv.command);
+    cmd.args(&srv.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    for (k, v) in &srv.env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let rename = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "thread_set_title",
+            "arguments": { "title": "Updated via auto-wired MCP" }
+        }
+    });
+    stdin
+        .write_all(format!("{rename}\n").as_bytes())
+        .await
+        .unwrap();
+    let reply = stdout.next_line().await.unwrap().unwrap();
+    let parsed: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["result"]["isError"], false);
+    assert_eq!(
+        server.engine.thread(&tid).unwrap().unwrap().thread.title,
+        "Updated via auto-wired MCP"
+    );
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+
+    // Wait for the turn to settle, then archive the thread so its provider session exits.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server
+        .engine
+        .thread(&tid)
+        .unwrap()
+        .unwrap()
+        .thread
+        .active_turn_id
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "turn did not finish in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.engine.archive_thread(&tid, true).await.unwrap();
+
+    // Give the pump task a moment to observe Exited and drop McpSessionGuard.
+    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+    while creds_path.exists() {
+        assert!(
+            Instant::now() < cleanup_deadline,
+            "credentials file was not removed when session exited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Replaying the saved token/key after session exit must be rejected with 401 UNAUTHORIZED.
+    let key = FileKey::from_bytes(&hex::decode(&saved_creds.key_hex).unwrap()).unwrap();
+    let (st, _) = post_mcp(
+        mcp_addr,
+        &key,
+        &saved_creds.token,
+        &tid,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    server.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

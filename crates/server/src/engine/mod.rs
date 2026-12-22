@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nc_agent::{
-    AgentSession, AuthStatus, BoxFuture, LoginHandle, ModelInfo, Provider, StartRequest,
-    StartedSession, Transport,
+    AgentSession, AuthStatus, BoxFuture, LoginHandle, McpServerConfig, ModelInfo, Provider,
+    StartRequest, StartedSession, Transport,
 };
 use nc_claude::{Session, SpawnConfig, Start};
 use nc_protocol::{Delta, Event, Outcome, Shell, Stored, ThreadDetail, wire::ops};
@@ -144,6 +144,7 @@ impl Provider for LauncherClaudeProvider {
                 }
             },
             env: req.env,
+            mcp_servers: req.mcp_servers,
         };
         let launcher = self.launcher.clone();
         Box::pin(async move {
@@ -302,6 +303,36 @@ pub enum Push {
     },
 }
 
+/// RAII guard for one agent session's auto-wired local MCP bridge credentials (`0600` file
+/// and short-lived thread-attenuated Biscuit token). Dropping it revokes the token and removes
+/// the temporary credentials file.
+pub struct McpSessionGuard {
+    pub server: McpServerConfig,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl McpSessionGuard {
+    pub fn new(server: McpServerConfig, on_drop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            server,
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+}
+
+impl Drop for McpSessionGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
+
+/// Mints per-session local MCP bridge credentials for spawned agent processes.
+pub trait McpBridgeFactory: Send + Sync + 'static {
+    fn mint_for_thread(&self, thread_id: &str) -> std::result::Result<McpSessionGuard, String>;
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub(super) inner: Arc<Inner>,
@@ -315,6 +346,8 @@ pub(super) struct Inner {
     pub(super) pushes: broadcast::Sender<Push>,
     /// Live provider sessions, by thread.
     pub(super) runs: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
+    /// Optional factory that mints per-session attenuated MCP bridge configs.
+    pub(super) mcp_factory: Mutex<Option<Arc<dyn McpBridgeFactory>>>,
     /// Live interactive PTY terminals, by terminal id.
     terminals: Mutex<HashMap<String, Arc<terminals::TerminalSession>>>,
     /// Pending in-memory secret prompts keyed by request_id; secrets never enter SQLite.
@@ -373,6 +406,7 @@ impl Engine {
                 store: Mutex::new(store),
                 pushes: broadcast::channel(8192).0,
                 runs: Mutex::default(),
+                mcp_factory: Mutex::default(),
                 terminals: Mutex::default(),
                 secret_waiters: Mutex::default(),
                 shutting_down: AtomicBool::new(false),
@@ -410,6 +444,16 @@ impl Engine {
             }
         });
         Ok(engine)
+    }
+
+    /// Directory holding this server's state (`state.sqlite`, `mcp-runs/`, `worktrees/`, ...).
+    pub fn home(&self) -> &Path {
+        &self.inner.cfg.home
+    }
+
+    /// Register the per-session local MCP bridge factory (wired by [`crate::listener::Server`]).
+    pub fn set_mcp_factory(&self, factory: Arc<dyn McpBridgeFactory>) {
+        *self.inner.mcp_factory.lock().unwrap() = Some(factory);
     }
 
     /// End the turns a previous process left running, and continue them where allowed.

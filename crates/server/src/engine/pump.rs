@@ -36,6 +36,8 @@ pub(super) async fn pump(
     // The agent's authorities, kept for as long as it runs: a sealed one is a file that goes
     // when this does.
     _held: Vec<provable_trust::Acquired>,
+    // Per-session MCP bridge credentials; dropping revokes the Biscuit token and removes the file.
+    _mcp_guard: Option<super::McpSessionGuard>,
 ) {
     // Only a weak handle on the session, so dropping the engine still kills the process.
     let session = Arc::downgrade(&session);

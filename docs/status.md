@@ -15,10 +15,6 @@ shrink to nothing.
 - **Linux TPM device key.** `nc-linux` persists a `0600` software P-256 device key under
   `~/.nix3code/linux-client/device.key` today; TPM-backed hardware signing on Linux is not
   wired yet.
-- **Agent CLI auto-wiring for local MCP.** Per-run attenuated Biscuit tokens (`Server::mint_agent_run`)
-  and the local authenticated `POST /v1/mcp` JSON-RPC endpoint exist and are verified, while
-  automatically handing each spawned agent CLI its run bridge config (`--mcp-config`) is not
-  wired yet.
 
 ## Daily-driver capabilities
 
