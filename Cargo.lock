@@ -2600,6 +2600,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nc-codex"
+version = "0.1.0"
+dependencies = [
+ "nc-agent",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "nc-ffi"
 version = "0.1.0"
 dependencies = [
