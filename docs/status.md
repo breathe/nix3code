@@ -21,14 +21,17 @@ shrink to nothing.
   are not built yet (`@`-mention file search and `/` slash commands are live).
 - **Agent orchestration & MCP.** `thread_search`, raw `thread_read`, `thread_set_title`,
   unlinked `delegate_task`, and in-memory `request_secret` are live on `POST /v1/mcp`. Still
-  missing: `thread_send` (with `auto`/`queue`/`steer` and `client_request_id`), `parent_thread_id`
-  + cross-provider delegation + reactive completion wakeup, `task_status` / `task_cancel`,
-  compact `thread_read` (`messages` vs. `activity`) / `thread_list`, explicit `User | Agent`
-  sender provenance in protocol/store/UI, and HTML/browser previews, scheduled tasks, and usage
-  meters.
-- **Declarative fleets & evidence panels.** Fleet reconciliation (`~/.nix3code/fleets/*.json`
-  with `nc-trust` peer-edge scoping), the `nc-client` Fleet Overview UI, and declarative
-  Evidence Panels (`PanelView` fed by `provable show --json`) are not built yet.
+  missing: server-stamped `User | Agent` sender provenance in protocol/store/UI, `thread_send`
+  (with `auto`/`queue`/`steer`, `client_request_id`, domain/reach + fail-closed cross-provider
+  mode bounds), `parent_thread_id` + cross-provider delegation + hop/budget-limited reactive
+  completion wakeup, `task_status` / `task_cancel`, compact `thread_read` (`messages` vs.
+  `activity`) / `thread_list`, and HTML/browser previews, scheduled tasks, and usage meters.
+- **Evidence panels & declarative fleets.** Ordered after MCP orchestration: (1) read-only
+  single-host overview watching `provable` `status.json` (`provable.status.v4`), (2) on-demand
+  row expansion via `show change` (`provable.change.v2`) and `show evidence`
+  (`provable.evidence.v1`) respecting machine holds and displaying judgements/timestamps, and
+  (3) declarative fleet specs (inventory from `nixos-home`, topology in `nix3code`, peer edges
+  only from agent-unwritable or user-signed config) with a non-bulk fleet approval bar.
 
 ## Packaging & delivery
 
