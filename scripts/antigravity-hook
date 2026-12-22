@@ -16,6 +16,5 @@ if [ -x /bin/zsh ]; then interpreter=/bin/zsh; fi
 exec "$NIX3CODE_HOOK_JQ" -ce \
   --arg interpreter "$interpreter" \
   --arg root "$(git rev-parse --show-toplevel)" \
-  --arg origin "$(git remote get-url --push --all origin)" \
   --arg system "$system" --arg provable "$(command -v provable || :)" \
   -f .agents/pre-tool.jq
