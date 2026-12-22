@@ -8,11 +8,12 @@
 //! authorities, each in the form its tools read. This is a guard against accidents, not a
 //! wall: every agent runs as the same user and can read that user's files.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nc_protocol::wire::ops;
 use nc_protocol::{Domain, DomainAuthority};
 use provable_trust::{Acquired, Delivery, Given, Routes};
+use serde::Deserialize;
 
 /// The variable an agent can read to know its domain.
 pub const NAME: &str = "NIX3CODE_DOMAIN";
@@ -39,19 +40,70 @@ pub fn delivery(family: &str) -> Option<Delivery> {
         .map(|(_, d)| *d)
 }
 
-/// The machine's routes, from the file the environment names. None named: no routes, so no
-/// authority is had.
+/// Subset of `provable/machine.json` (`provable.machine.v1`) needed to find the machine's
+/// routes file when `PROVABLE_AUTHORITIES` is not set in the environment.
+#[derive(Deserialize)]
+struct MachineConfig {
+    schema: String,
+    #[serde(default)]
+    authorities: Option<String>,
+}
+
+fn env_nonempty<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+}
+
+fn machine_file(env: &[(String, String)]) -> Option<PathBuf> {
+    let dir = env_nonempty(env, "XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env_nonempty(env, "HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(dir.join("provable/machine.json"))
+}
+
+fn read_machine_authorities(file: &Path) -> Result<Option<String>, String> {
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+    };
+    let parsed: MachineConfig =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+    if parsed.schema != "provable.machine.v1" {
+        return Err(format!(
+            "{}: is {:?}, not provable.machine.v1",
+            file.display(),
+            parsed.schema
+        ));
+    }
+    Ok(parsed.authorities.filter(|s| !s.is_empty()))
+}
+
+/// The machine's routes, from `PROVABLE_AUTHORITIES` when set and non-empty, else from
+/// `authorities` in `$XDG_CONFIG_HOME/provable/machine.json` (or `~/.config/provable/machine.json`).
+/// None named: no routes, so no authority is had. A named file that cannot be read is an error,
+/// never silently treated as empty routes.
 pub fn routes(env: &[(String, String)]) -> Result<Routes, String> {
-    match env.iter().find(|(k, _)| k == ROUTES) {
-        Some((_, file)) if !file.is_empty() => {
+    let named = if let Some(file) = env_nonempty(env, ROUTES) {
+        Some((ROUTES, file.to_owned()))
+    } else if let Some(mfile) = machine_file(env) {
+        read_machine_authorities(&mfile)?.map(|file| ("machine.json authorities", file))
+    } else {
+        None
+    };
+
+    match named {
+        Some((source, file)) => {
             if file.contains('=') {
                 return Err(format!(
-                    "{ROUTES} must name the machine's routes file, not routes themselves"
+                    "{source} must name the machine's routes file, not routes themselves"
                 ));
             }
             Routes::read(&PathBuf::from(file))
         }
-        _ => Ok(Routes::default()),
+        None => Ok(Routes::default()),
     }
 }
 
@@ -95,6 +147,9 @@ pub fn acquire(
 /// Whether the machine has each of a domain's authorities, and which it has for the domain.
 pub fn check(domain: &Domain, env: &[(String, String)]) -> ops::DomainChecked {
     let routes = routes(env);
+    if let Err(why) = &routes {
+        tracing::warn!(domain = %domain.name, error = %why, "cannot read provable routes");
+    }
     let authorities = domain
         .authorities
         .iter()
@@ -154,8 +209,16 @@ pub fn environment(domain: Option<&Domain>, shell: &[(String, String)]) -> Envir
         };
     };
     let routes = routes(shell);
+    if let Err(why) = &routes {
+        tracing::warn!(domain = %domain.name, error = %why, "cannot read provable routes");
+    }
     let mut acquired = Vec::new();
     let mut missing = Vec::new();
+    if let Err(why) = &routes
+        && domain.authorities.is_empty()
+    {
+        missing.push(why.clone());
+    }
     for authority in &domain.authorities {
         let had = routes
             .as_ref()
@@ -318,5 +381,126 @@ mod tests {
         assert!(e.given.is_empty());
         assert_eq!(e.missing.len(), 1);
         assert_eq!(get(&e.env, NAME), Some("job"));
+    }
+
+    #[test]
+    fn routes_falls_back_to_machine_json_when_env_var_is_unset() {
+        let (dir, _) = machine("machine-json");
+        let routes_file = dir.join("routes.json");
+        let home = dir.join("home");
+        let cfg_dir = home.join(".config/provable");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("machine.json"),
+            serde_json::json!({
+                "schema": "provable.machine.v1",
+                "authorities": routes_file,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. HOME/.config/provable/machine.json fallback without PROVABLE_AUTHORITIES.
+        let env_home = vec![
+            ("PATH".into(), "/bin".into()),
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+        ];
+        let job = domain("job", &[("job-git-ssh", "ssh")]);
+        let checked = check(&job, &env_home);
+        assert!(checked.authorities[0].had, "{:?}", checked.authorities);
+        assert_eq!(checked.available, ["job-git-ssh"]);
+        let env_out = environment(Some(&job), &env_home);
+        assert_eq!(env_out.given.len(), 1);
+        assert!(env_out.missing.is_empty());
+
+        // 2. XDG_CONFIG_HOME/provable/machine.json takes precedence over HOME/.config.
+        let xdg = dir.join("xdg");
+        std::fs::create_dir_all(xdg.join("provable")).unwrap();
+        std::fs::write(
+            xdg.join("provable/machine.json"),
+            serde_json::json!({
+                "schema": "provable.machine.v1",
+                "authorities": routes_file,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env_xdg = vec![
+            ("XDG_CONFIG_HOME".into(), xdg.to_string_lossy().into_owned()),
+            (
+                "HOME".into(),
+                dir.join("empty-home").to_string_lossy().into_owned(),
+            ),
+        ];
+        assert!(routes(&env_xdg).is_ok());
+        assert!(check(&job, &env_xdg).authorities[0].had);
+
+        // 3. Explicit PROVABLE_AUTHORITIES overrides machine.json.
+        let env_override = vec![
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            (
+                ROUTES.into(),
+                dir.join("does-not-exist.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ];
+        let err = routes(&env_override).unwrap_err();
+        assert!(err.contains("does-not-exist.json"), "{err}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_named_routes_file_is_an_error_not_an_empty_list() {
+        let dir = std::env::temp_dir().join(format!("nc-domain-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing_routes = dir.join("missing-routes.json");
+        let home = dir.join("home");
+        let cfg_dir = home.join(".config/provable");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("machine.json"),
+            serde_json::json!({
+                "schema": "provable.machine.v1",
+                "authorities": missing_routes,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let env_from_machine = vec![("HOME".into(), home.to_string_lossy().into_owned())];
+        let err = routes(&env_from_machine).unwrap_err();
+        assert!(err.contains("missing-routes.json"), "{err}");
+
+        let job = domain("job", &[("job-git-ssh", "ssh")]);
+        let checked = check(&job, &env_from_machine);
+        assert!(!checked.authorities[0].had);
+        assert!(
+            checked.authorities[0]
+                .detail
+                .contains("missing-routes.json"),
+            "expected routes read error, got: {}",
+            checked.authorities[0].detail
+        );
+        assert!(
+            !checked.authorities[0].detail.contains("it has []"),
+            "must not silently fall back to empty routes: {}",
+            checked.authorities[0].detail
+        );
+
+        let run_env = environment(Some(&job), &env_from_machine);
+        assert!(run_env.given.is_empty());
+        assert_eq!(run_env.missing.len(), 1);
+        assert!(run_env.missing[0].contains("missing-routes.json"));
+
+        // Also surface malformed machine.json as an explicit error.
+        std::fs::write(cfg_dir.join("machine.json"), "{not json").unwrap();
+        let bad_err = routes(&env_from_machine).unwrap_err();
+        assert!(bad_err.contains("machine.json"), "{bad_err}");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
