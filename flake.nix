@@ -154,6 +154,7 @@
               name=''${crate##*/}
               from=$(readlink "$crate" || echo "$crate")
               if [ "$(cat "$stable/.from/$name" 2>/dev/null || true)" != "$from" ]; then
+                [ -e "$stable/$name" ] && chmod -R u+w "$stable/$name"
                 rm -rf "$stable/$name"
                 cp -RL "$from/." "$stable/$name"
                 chmod -R u+w "$stable/$name"
@@ -161,7 +162,11 @@
               fi
             done
             for kept in "$stable"/*; do
-              [ -e "${vendor}/''${kept##*/}" ] || rm -rf "$kept" "$stable/.from/''${kept##*/}"
+              [ -e "$kept" ] || continue
+              if [ ! -e "${vendor}/''${kept##*/}" ]; then
+                chmod -R u+w "$kept"
+                rm -rf "$kept" "$stable/.from/''${kept##*/}"
+              fi
             done
             # What build scripts copied out of a crate kept its read-only mode; one that runs
             # again must be able to write over it.
