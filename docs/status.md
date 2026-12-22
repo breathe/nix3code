@@ -14,6 +14,11 @@ shrink to nothing.
 - **Linux TPM device key.** `nc-linux` persists a `0600` software P-256 device key under
   `~/.nix3code/linux-client/device.key` today; TPM-backed hardware signing on Linux is not
   wired yet.
+- **Server-managed Nix devShell, typed boundary MCP tools & Biscuit capability grants.**
+  Not built yet: server-side `provable shell-env` realization, Nix-aware confined `dev_run`,
+  typed `provable_prove` / `provable_admit` / scoped git MCP tools (avoiding nested
+  sandboxes), and persistent user-granted, time- and scope-bounded Biscuit capability grants
+  that skip prompts across providers while staying inside declared scope.
 
 ## Daily-driver capabilities
 
