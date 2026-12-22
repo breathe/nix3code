@@ -518,6 +518,13 @@
           "core-ios"
           "ios"
         ];
+        checks.x86_64-linux = [
+          "pin"
+          "fmt"
+          "clippy"
+          "compile"
+          "tests"
+        ];
         # What an admitted commit offers this Mac to install: the Mac app as Xcode built it, the
         # iPhone app for it to put on the phones, the server, and the pinned agent CLIs.
         channel.aarch64-darwin = {
