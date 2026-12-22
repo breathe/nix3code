@@ -154,12 +154,48 @@ fn account_provider<'a>(shell: &'a Shell, account_id: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::NotFound(format!("account {account_id}")))
 }
 
-fn last_assistant_summary(detail: &ThreadDetail, max_chars: usize) -> Option<String> {
+type SendKey = (String, String, String);
+type SendWatchRx = tokio::sync::watch::Receiver<Option<std::result::Result<SendReceipt, String>>>;
+type SendWatchTx = tokio::sync::watch::Sender<Option<std::result::Result<SendReceipt, String>>>;
+
+struct InFlightSendGuard {
+    map: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<SendKey, SendWatchRx>>>,
+    key: SendKey,
+    tx: Option<SendWatchTx>,
+}
+
+impl InFlightSendGuard {
+    fn finish(mut self, result: std::result::Result<SendReceipt, String>) {
+        self.map.lock().unwrap().remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for InFlightSendGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.map.lock().unwrap().remove(&self.key);
+            let _ = tx.send(Some(Err("thread_send cancelled before completion".into())));
+        }
+    }
+}
+
+fn last_assistant_summary_for_turn(
+    detail: &ThreadDetail,
+    turn_id: Option<&str>,
+    max_chars: usize,
+) -> Option<String> {
     let text = detail
         .items
         .iter()
         .rev()
-        .find(|i| i.kind == ItemKind::AssistantText && !i.text.trim().is_empty())
+        .find(|i| {
+            i.kind == ItemKind::AssistantText
+                && turn_id.is_none_or(|tid| i.turn_id == tid)
+                && !i.text.trim().is_empty()
+        })
         .map(|i| i.text.trim())?;
     let mut out: String = text.chars().take(max_chars).collect();
     if text.chars().count() > max_chars {
@@ -354,15 +390,99 @@ impl Engine {
                     id.to_owned(),
                 )
             });
-        if let Some(ref key) = req_key
-            && let Some(prev) = self.inner.sent_requests.lock().unwrap().get(key).cloned()
-        {
-            return Ok(SendReceipt {
-                deduplicated: true,
-                ..prev
-            });
+
+        // Coordinate concurrent retries and check SQLite-persisted receipts atomically so
+        // simultaneous calls with the same `client_request_id` cannot duplicate delivery, and
+        // retries after a server restart still return the original receipt.
+        let mut inflight_guard: Option<InFlightSendGuard> = None;
+        if let Some(ref key) = req_key {
+            let existing_rx = {
+                let mut inflight = self.inner.in_flight_sends.lock().unwrap();
+                if let Some(rx) = inflight.get(key) {
+                    Some(rx.clone())
+                } else {
+                    if let Some((id, delivery)) = self
+                        .inner
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_send_receipt(&key.0, &key.1, &key.2)?
+                    {
+                        return Ok(SendReceipt {
+                            thread_id: target_thread_id.to_owned(),
+                            id,
+                            delivery,
+                            deduplicated: true,
+                        });
+                    }
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    inflight.insert(key.clone(), rx);
+                    inflight_guard = Some(InFlightSendGuard {
+                        map: self.inner.in_flight_sends.clone(),
+                        key: key.clone(),
+                        tx: Some(tx),
+                    });
+                    None
+                }
+            };
+            if let Some(mut rx) = existing_rx {
+                let outcome = loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        break res;
+                    }
+                    if rx.changed().await.is_err() {
+                        break Err("in-flight thread_send leader dropped".into());
+                    }
+                };
+                return match outcome {
+                    Ok(prev) => Ok(SendReceipt {
+                        deduplicated: true,
+                        ..prev
+                    }),
+                    Err(err) => Err(Error::Invalid(err)),
+                };
+            }
         }
 
+        let result = self
+            .execute_thread_send(caller_thread_id, target_thread_id, message, mode)
+            .await;
+
+        match result {
+            Ok(receipt) => {
+                if let Some(ref key) = req_key
+                    && let Err(e) = self.inner.store.lock().unwrap().put_send_receipt(
+                        &key.0,
+                        &key.1,
+                        &key.2,
+                        &receipt.id,
+                        &receipt.delivery,
+                        now_ms(),
+                    )
+                {
+                    tracing::warn!(error = %e, "failed to persist mcp_send_receipt");
+                }
+                if let Some(guard) = inflight_guard {
+                    guard.finish(Ok(receipt.clone()));
+                }
+                Ok(receipt)
+            }
+            Err(err) => {
+                if let Some(guard) = inflight_guard {
+                    guard.finish(Err(err.to_string()));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn execute_thread_send(
+        &self,
+        caller_thread_id: &str,
+        target_thread_id: &str,
+        message: &str,
+        mode: &str,
+    ) -> Result<SendReceipt> {
         let shell = self.shell()?;
         let caller = shell
             .threads
@@ -434,20 +554,12 @@ impl Engine {
             }
         };
 
-        let receipt = SendReceipt {
+        Ok(SendReceipt {
             thread_id: target_thread_id.to_owned(),
             id,
             delivery,
             deduplicated: false,
-        };
-        if let Some(key) = req_key {
-            self.inner
-                .sent_requests
-                .lock()
-                .unwrap()
-                .insert(key, receipt.clone());
-        }
-        Ok(receipt)
+        })
     }
 
     /// Launch a linked child thread delegated from `parent_thread_id` in the same project and
@@ -641,7 +753,8 @@ impl Engine {
             turns: detail.turns.len(),
             last_turn_status: last_turn.map(|t| t.status),
             last_turn_error: last_turn.and_then(|t| t.error.clone()),
-            summary: last_assistant_summary(&detail, 1500),
+            summary: last_turn
+                .and_then(|t| last_assistant_summary_for_turn(&detail, Some(&t.id), 1500)),
         })
     }
 
@@ -737,7 +850,9 @@ impl Engine {
         if let Some(err) = &turn.error {
             msg.push_str(&format!("\nError: {err}"));
         }
-        if let Some(summary) = last_assistant_summary(&detail, 1500) {
+        if let Some(summary) =
+            last_assistant_summary_for_turn(&detail, Some(finished_turn_id), 1500)
+        {
             msg.push_str(&format!("\n\nSummary:\n{summary}"));
         }
         let sender = Some(Sender::Agent {

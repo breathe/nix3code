@@ -339,6 +339,11 @@ pub struct Engine {
     pub(super) inner: Arc<Inner>,
 }
 
+type InFlightSendMap = HashMap<
+    (String, String, String),
+    tokio::sync::watch::Receiver<Option<std::result::Result<agent_tools::SendReceipt, String>>>,
+>;
+
 pub(super) struct Inner {
     pub(super) cfg: Config,
     pub(super) providers: Vec<Arc<dyn Provider>>,
@@ -366,14 +371,18 @@ pub(super) struct Inner {
     /// Turns that ended: (thread, turn, whether the queue should then run). Each is
     /// snapshotted before the thread's next queued message starts.
     pub(super) ended: mpsc::UnboundedSender<(String, String, bool)>,
-    /// Idempotency cache for `thread_send` keyed by `(caller_thread_id, target_thread_id, client_request_id)`.
-    pub(super) sent_requests: Mutex<HashMap<(String, String, String), agent_tools::SendReceipt>>,
+    /// In-flight `thread_send` deduplication keyed by `(caller_thread_id, target_thread_id, client_request_id)`.
+    pub(super) in_flight_sends: Arc<Mutex<InFlightSendMap>>,
     /// Consecutive agent-to-agent wakeup hop depth per thread (resets to 0 on a human user turn).
     pub(super) turn_hops: Mutex<HashMap<String, u8>>,
     /// Rolling-window timestamps (unix ms) of agent-initiated wakeups delivered to each thread.
     pub(super) wakeup_budget: Mutex<HashMap<String, Vec<i64>>>,
     /// Child threads explicitly cancelled by their parent (suppresses redundant wakeup).
     pub(super) suppressed_wakeups: Mutex<HashSet<String>>,
+    /// Host-side Nix devShell resolver and cache (`provable shell-env`).
+    pub(super) devshell: crate::devshell::DevShellResolver,
+    /// DevShell declaration fingerprint active on each thread's live provider session.
+    pub(super) session_devshell_fp: Mutex<HashMap<String, Option<String>>>,
 }
 
 pub(super) fn now_ms() -> i64 {
@@ -424,10 +433,12 @@ impl Engine {
                 git,
                 before: Mutex::default(),
                 ended,
-                sent_requests: Mutex::default(),
+                in_flight_sends: Arc::new(Mutex::default()),
                 turn_hops: Mutex::default(),
                 wakeup_budget: Mutex::default(),
                 suppressed_wakeups: Mutex::default(),
+                devshell: crate::devshell::DevShellResolver::default(),
+                session_devshell_fp: Mutex::default(),
             }),
         };
         // The queue runner: when a thread goes idle, its oldest queued message starts a turn.
@@ -470,6 +481,12 @@ impl Engine {
     /// Register the per-session local MCP bridge factory (wired by [`crate::listener::Server`]).
     pub fn set_mcp_factory(&self, factory: Arc<dyn McpBridgeFactory>) {
         *self.inner.mcp_factory.lock().unwrap() = Some(factory);
+    }
+
+    /// Configure the pinned `provable` binary used on the host to resolve project Nix devShells
+    /// via `provable shell-env --flake <dir> --format posix`.
+    pub fn set_provable(&self, path: PathBuf) {
+        self.inner.devshell.set_provable(path);
     }
 
     /// End the turns a previous process left running, and continue them where allowed.
@@ -531,6 +548,7 @@ impl Engine {
             .drain()
             .map(|(_, s)| s)
             .collect();
+        self.inner.session_devshell_fp.lock().unwrap().clear();
         for s in runs {
             s.close().await;
         }

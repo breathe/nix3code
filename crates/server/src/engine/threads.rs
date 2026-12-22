@@ -133,6 +133,11 @@ impl Engine {
         }
         if archived {
             let session = self.inner.runs.lock().unwrap().remove(thread_id);
+            self.inner
+                .session_devshell_fp
+                .lock()
+                .unwrap()
+                .remove(thread_id);
             if let Some(session) = session {
                 session.close().await;
             }
@@ -159,6 +164,11 @@ impl Engine {
             .map(|p| PathBuf::from(p.path));
         let worktree = detail.thread.worktree.clone();
         let session = self.inner.runs.lock().unwrap().remove(thread_id);
+        self.inner
+            .session_devshell_fp
+            .lock()
+            .unwrap()
+            .remove(thread_id);
         if let Some(session) = session {
             session.close().await;
         }
@@ -287,6 +297,11 @@ impl Engine {
             return Err(Error::Busy(thread_id.to_owned()));
         }
         let session = self.inner.runs.lock().unwrap().remove(thread_id);
+        self.inner
+            .session_devshell_fp
+            .lock()
+            .unwrap()
+            .remove(thread_id);
         if let Some(session) = session {
             session.close().await;
         }
@@ -737,15 +752,44 @@ impl Engine {
             std::iter::once(project.path.as_str())
                 .chain(thread.add_dirs.iter().map(String::as_str)),
         )?;
-        if let Some(s) = self.inner.runs.lock().unwrap().get(&thread.id) {
-            return Ok(s.clone());
+        let cwd = workdir(&shell, thread)?;
+        let devshell = self.inner.devshell.resolve(&cwd, &self.inner.cfg.env).await;
+        let existing = self.inner.runs.lock().unwrap().get(&thread.id).cloned();
+        if let Some(s) = existing {
+            let active_fp = self
+                .inner
+                .session_devshell_fp
+                .lock()
+                .unwrap()
+                .get(&thread.id)
+                .cloned()
+                .flatten();
+            if active_fp == devshell.fingerprint {
+                return Ok(s);
+            }
+            tracing::info!(
+                thread = %thread.id,
+                old_fp = ?active_fp,
+                new_fp = ?devshell.fingerprint,
+                "project Nix devShell changed; restarting provider session with updated environment"
+            );
+            let old = self.inner.runs.lock().unwrap().remove(&thread.id);
+            self.inner
+                .session_devshell_fp
+                .lock()
+                .unwrap()
+                .remove(&thread.id);
+            if let Some(old) = old {
+                old.close().await;
+            }
         }
+        let base_with_devshell = crate::devshell::merge_env(&self.inner.cfg.env, &devshell);
         let crate::domain::Environment {
             env,
             given,
             missing,
             held,
-        } = crate::domain::environment(domain, &self.inner.cfg.env);
+        } = crate::domain::environment(domain, &base_with_devshell);
         if let Some(domain) = domain {
             // Names and chains only; a credential's content is never read here.
             tracing::info!(thread = %thread.id, domain = %domain.name, ?given, ?missing, "the agent's authorities");
@@ -770,7 +814,7 @@ impl Engine {
             .map(|g| vec![g.server.clone()])
             .unwrap_or_default();
         let mut req = StartRequest {
-            cwd: workdir(&shell, thread)?,
+            cwd,
             add_dirs: thread.add_dirs.iter().map(PathBuf::from).collect(),
             config_dir: PathBuf::from(&account.config_dir),
             session_id: thread.provider_session_id.clone(),
@@ -796,6 +840,11 @@ impl Engine {
             .lock()
             .unwrap()
             .insert(thread.id.clone(), session.clone());
+        self.inner
+            .session_devshell_fp
+            .lock()
+            .unwrap()
+            .insert(thread.id.clone(), devshell.fingerprint);
         tokio::spawn(pump(
             Arc::downgrade(&self.inner),
             thread.id.clone(),

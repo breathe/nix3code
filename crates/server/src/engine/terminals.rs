@@ -187,7 +187,9 @@ impl Engine {
             return Err(Error::NotFound(format!("directory {}", cwd.display())));
         }
 
-        let dom_env = crate::domain::environment(domain.as_ref(), &self.inner.cfg.env);
+        let devshell = self.inner.devshell.resolve(&cwd, &self.inner.cfg.env).await;
+        let base_with_devshell = crate::devshell::merge_env(&self.inner.cfg.env, &devshell);
+        let dom_env = crate::domain::environment(domain.as_ref(), &base_with_devshell);
         let shell_bin = default_shell(&dom_env.env);
 
         let (pty, pts) = pty_process::open()

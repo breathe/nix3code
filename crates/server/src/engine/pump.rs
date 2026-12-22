@@ -49,15 +49,26 @@ pub(super) async fn pump(
                 let Some(ev) = ev else { break };
                 let Some(inner) = inner.upgrade() else { break };
                 let exited = matches!(ev, nc_agent::Event::Exited { .. });
-                handle(&inner, &thread_id, &mut st, ev);
-                if exited {
+                let is_current = if exited {
                     let mut runs = inner.runs.lock().unwrap();
-                    // Only forget the session if it is still this one.
                     if let Some(me) = session.upgrade()
                         && runs.get(&thread_id).is_some_and(|s| Arc::ptr_eq(s, &me))
                     {
                         runs.remove(&thread_id);
+                        inner
+                            .session_devshell_fp
+                            .lock()
+                            .unwrap()
+                            .remove(&thread_id);
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    true
+                };
+                handle(&inner, &thread_id, &mut st, ev, is_current);
+                if exited {
                     break;
                 }
             }
@@ -101,7 +112,13 @@ fn flush(inner: &Inner, thread_id: &str, st: &mut TurnState) {
     record(inner, events);
 }
 
-fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Event) {
+fn handle(
+    inner: &Inner,
+    thread_id: &str,
+    st: &mut TurnState,
+    ev: nc_agent::Event,
+    is_current: bool,
+) {
     use nc_agent::Event as A;
     let tid = || thread_id.to_owned();
     if st.turn_id.is_none() && !matches!(ev, A::Exited { .. }) {
@@ -338,7 +355,11 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Even
             if inner.shutting_down.load(Ordering::SeqCst) {
                 return; // leave the turn running, for the next start to continue
             }
-            if let Some(turn_id) = st.turn_id.take().or_else(|| inner.active_turn(thread_id)) {
+            let turn_id = st
+                .turn_id
+                .take()
+                .or_else(|| is_current.then(|| inner.active_turn(thread_id)).flatten());
+            if let Some(turn_id) = turn_id {
                 record(
                     inner,
                     vec![Event::TurnEnded {

@@ -1882,3 +1882,147 @@ async fn mcp_stage1_cross_provider_delegation_reactive_wakeup_status_and_cancel(
     server.engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn mcp_stage1_idempotency_persists_across_restart_and_races_and_summaries_stay_turn_scoped() {
+    let dir = std::env::temp_dir().join(format!("nc-mcp-hardening-{}", uuid::Uuid::new_v4()));
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let home = dir.join("home");
+
+    let mk_engine = |fake: Fake, prompts: Arc<Mutex<Vec<String>>>| {
+        let cfg = Config {
+            home: home.clone(),
+            claude: "/nix/store/fake/bin/claude".into(),
+            git: nc_server::testkit::git(),
+            env: vec![],
+            permission_mode: "default".into(),
+            interrupt_grace: Duration::from_millis(200),
+        };
+        let providers: Vec<Arc<dyn nc_agent::Provider>> = vec![Arc::new(FakeNamedProvider {
+            kind: "claude",
+            name: "Claude",
+            default_model: "haiku",
+            fake,
+            prompts,
+        })];
+        Engine::open_with_providers(cfg, providers).unwrap()
+    };
+
+    // --- Part A: Concurrent `thread_send` race + SQLite persistence across restart ---
+    let fake1 = Fake::default();
+    let prompts1 = Arc::new(Mutex::new(Vec::new()));
+    let engine1 = mk_engine(fake1.clone(), prompts1.clone());
+    let pid = engine1.add_project(&repo, "repo").unwrap();
+    let acc = engine1
+        .add_account_for("claude", "personal", None, None)
+        .unwrap();
+    let t_caller = engine1
+        .create_thread(&pid, &acc, "Caller", "haiku")
+        .unwrap();
+    let t_target = engine1
+        .create_thread(&pid, &acc, "Target", "haiku")
+        .unwrap();
+
+    // Two simultaneous thread_send calls with identical client_request_id must coalesce into
+    // exactly one queued message with matching receipt id.
+    let (r1, r2) = tokio::join!(
+        engine1.send_to_thread(
+            &t_caller,
+            &t_target,
+            "once only",
+            "queue",
+            Some("race-id-1")
+        ),
+        engine1.send_to_thread(
+            &t_caller,
+            &t_target,
+            "once only",
+            "queue",
+            Some("race-id-1")
+        ),
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1.id, r2.id);
+    assert_ne!(r1.deduplicated, r2.deduplicated);
+    assert_eq!(engine1.thread(&t_target).unwrap().unwrap().queued.len(), 1);
+    engine1.shutdown().await;
+
+    // Reopen a brand new Engine on the same SQLite home: retrying `race-id-1` must still
+    // deduplicate from `mcp_send_receipts` instead of delivering a duplicate message.
+    let fake2 = Fake::default();
+    let prompts2 = Arc::new(Mutex::new(Vec::new()));
+    let engine2 = mk_engine(fake2.clone(), prompts2.clone());
+    let r3 = engine2
+        .send_to_thread(
+            &t_caller,
+            &t_target,
+            "once only",
+            "queue",
+            Some("race-id-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.id, r1.id);
+    assert!(r3.deduplicated);
+    assert_eq!(engine2.thread(&t_target).unwrap().unwrap().queued.len(), 1);
+
+    // --- Part B: Delegation summary scoped strictly to `finished_turn_id` ---
+    // Turn 1 of child succeeds with "Turn 1 answer"; parent wakes once.
+    fake2.script(vec![Step::Text("Turn 1 answer".into())]);
+    fake2.script(vec![Step::Text("Parent ack 1".into())]);
+    let (child_id, _) = engine2
+        .delegate_child_thread(&t_caller, "Step 1", Some("Scoped Child"), false, None)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let pd = engine2.thread(&t_caller).unwrap().unwrap();
+        if pd.turns.len() == 1 && pd.thread.active_turn_id.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "parent wakeup 1 did not settle");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Turn 2 of child fails with NO assistant text; parent wakeup 2 and task_status
+    // MUST NOT leak "Turn 1 answer" alongside the failure.
+    fake2.script(vec![Step::Fail("child boom".into())]);
+    fake2.script(vec![Step::Text("Parent ack 2".into())]);
+    engine2.send(&child_id, "Step 2 fails").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let pd = engine2.thread(&t_caller).unwrap().unwrap();
+        if pd.turns.len() == 2 && pd.thread.active_turn_id.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "parent wakeup 2 did not settle");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let status = engine2.task_status(&t_caller, &child_id).unwrap();
+    assert_eq!(status.turns, 2);
+    assert_eq!(
+        status.last_turn_status,
+        Some(nc_protocol::TurnStatus::Failed)
+    );
+    assert_eq!(
+        status.summary, None,
+        "failed turn 2 must not reuse turn 1's assistant summary"
+    );
+    let sent_prompts = prompts2.lock().unwrap().clone();
+    let last_parent_prompt = sent_prompts
+        .iter()
+        .rev()
+        .find(|p| p.contains("Scoped Child"))
+        .expect("parent wakeup prompt recorded");
+    assert!(last_parent_prompt.contains("failed"));
+    assert!(
+        !last_parent_prompt.contains("Turn 1 answer"),
+        "stale summary from earlier turn leaked into failure wakeup: {last_parent_prompt}"
+    );
+
+    engine2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

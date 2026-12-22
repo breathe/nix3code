@@ -435,32 +435,46 @@ async fn read_stderr(
 }
 
 /// Returns a human-readable fallback reason when the caller requested native `"auto"` mode
-/// but Claude's `initialize` response indicates Auto is not active or unsupported by the model.
+/// but Claude's `initialize` response does not positively confirm Auto is active and supported
+/// by the requested model. Missing metadata fails closed to conservative `"default"` mode.
 fn claude_auto_unavailable(init: &Value, requested_model: &str) -> Option<String> {
-    if let Some(actual) = init.get("current_permission_mode").and_then(Value::as_str)
-        && actual != "auto"
-    {
-        return Some(format!(
-            "Claude Code started in {actual:?} instead of native auto mode; fell back to conservative default mode"
-        ));
-    }
-    if let Some(models) = init.get("models").and_then(Value::as_array)
-        && models.iter().any(|m| m.get("supportsAutoMode").is_some())
-    {
-        let target = if requested_model.is_empty() {
-            "default"
-        } else {
-            requested_model
-        };
-        if let Some(model) = models.iter().find(|m| {
-            m.get("value").and_then(Value::as_str) == Some(target)
-                || m.get("resolvedModel").and_then(Value::as_str) == Some(target)
-        }) && model.get("supportsAutoMode").and_then(Value::as_bool) != Some(true)
-        {
+    match init.get("current_permission_mode").and_then(Value::as_str) {
+        Some("auto") => {}
+        Some(actual) => {
             return Some(format!(
-                "Claude model {target:?} does not support native auto mode; fell back to conservative default mode"
+                "Claude Code started in {actual:?} instead of native auto mode; fell back to conservative default mode"
             ));
         }
+        None => {
+            return Some(
+                "Claude Code initialize response omitted current_permission_mode; fell back to conservative default mode"
+                    .into(),
+            );
+        }
+    }
+    let Some(models) = init.get("models").and_then(Value::as_array) else {
+        return Some(
+            "Claude Code initialize response omitted model capability metadata; fell back to conservative default mode"
+                .into(),
+        );
+    };
+    let target = if requested_model.is_empty() {
+        "default"
+    } else {
+        requested_model
+    };
+    let Some(model) = models.iter().find(|m| {
+        m.get("value").and_then(Value::as_str) == Some(target)
+            || m.get("resolvedModel").and_then(Value::as_str) == Some(target)
+    }) else {
+        return Some(format!(
+            "Claude model {target:?} was not present in initialize capabilities; fell back to conservative default mode"
+        ));
+    };
+    if model.get("supportsAutoMode").and_then(Value::as_bool) != Some(true) {
+        return Some(format!(
+            "Claude model {target:?} does not confirm supportsAutoMode; fell back to conservative default mode"
+        ));
     }
     None
 }
@@ -645,5 +659,71 @@ mod auto_mode_tests {
             }
         }
         assert!(saw_fallback);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_fails_closed_when_capability_metadata_is_omitted() {
+        for (name, response) in [
+            (
+                "missing current_permission_mode",
+                json!({ "models": [{ "value": "default", "supportsAutoMode": true }] }),
+            ),
+            (
+                "missing models",
+                json!({ "current_permission_mode": "auto" }),
+            ),
+        ] {
+            let (transport, mut peer_r, mut peer_w) = fake_transport();
+            let peer = tokio::spawn(async move {
+                let req = read_json(&mut peer_r).await;
+                send_json(
+                    &mut peer_w,
+                    json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": req["request_id"],
+                            "response": response,
+                        }
+                    }),
+                )
+                .await;
+                let set = read_json(&mut peer_r).await;
+                assert_eq!(set["request"]["subtype"], "set_permission_mode");
+                assert_eq!(set["request"]["mode"], "default");
+                send_json(
+                    &mut peer_w,
+                    json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": set["request_id"],
+                            "response": {}
+                        }
+                    }),
+                )
+                .await;
+                drop(peer_w);
+            });
+            let (session, mut rx, _) = Session::start_for_mode(transport, "auto", "default", None)
+                .await
+                .unwrap();
+            session.close().await;
+            peer.await.unwrap();
+            let mut saw_fallback = false;
+            while let Some(ev) = rx.recv().await {
+                if let Event::ModeFallback {
+                    requested,
+                    effective,
+                    ..
+                } = ev
+                {
+                    assert_eq!(requested, "auto");
+                    assert_eq!(effective, "default");
+                    saw_fallback = true;
+                }
+            }
+            assert!(saw_fallback, "expected fail-closed fallback for {name}");
+        }
     }
 }

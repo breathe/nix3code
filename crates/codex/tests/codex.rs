@@ -968,4 +968,57 @@ async fn auto_mode_falls_back_conservatively_when_codex_downgrades_or_refuses_au
         session.close().await;
         server.await.unwrap();
     }
+
+    // Case 3: Codex omits approvalsReviewer entirely -> fail closed to conservative default.
+    {
+        let (transport, mut peer) = FakePeer::pair();
+        let server = tokio::spawn(async move {
+            let init = peer.recv().await;
+            peer.send(json!({ "id": init["id"], "result": { "userAgent": "codex/0.179.0" } }))
+                .await;
+            let _ = peer.recv().await; // initialized
+            let start = peer.recv().await;
+            assert_eq!(start["params"]["approvalsReviewer"], "auto_review");
+            peer.send(json!({
+                "id": start["id"],
+                "result": {
+                    "approvalPolicy": "on-request",
+                    "cwd": "/tmp/repo",
+                    "model": "gpt-5.4",
+                    "sandbox": "workspace-write",
+                    "thread": { "id": "omitted-reviewer-3" }
+                }
+            }))
+            .await;
+
+            // Next turn must downgrade to conservative "untrusted" + "user".
+            let turn = peer.recv().await;
+            assert_eq!(turn["method"], "turn/start");
+            assert_eq!(turn["params"]["approvalPolicy"], "untrusted");
+            assert_eq!(turn["params"]["approvalsReviewer"], "user");
+            peer.send(json!({
+                "id": turn["id"],
+                "result": { "turn": { "id": "t3", "status": "inProgress", "items": [], "error": null } }
+            }))
+            .await;
+            peer.send(json!({
+                "method": "turn/completed",
+                "params": { "threadId": "omitted-reviewer-3", "turn": { "id": "t3", "status": "completed", "items": [], "error": null } }
+            }))
+            .await;
+        });
+
+        let mut opts = default_opts();
+        opts.permission_mode = "auto".into();
+        let (session, mut rx) = CodexSession::start(transport, opts, None).await.unwrap();
+        session.send("hi").await.unwrap();
+        let events = collect_until_turn_end(&mut rx).await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ModeFallback { requested, effective, reason }
+            if requested == "auto" && effective == "default" && reason.contains("omitted")
+        )));
+        session.close().await;
+        server.await.unwrap();
+    }
 }

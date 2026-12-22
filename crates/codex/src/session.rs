@@ -636,15 +636,23 @@ impl CodexSession {
             }
         };
 
-        if self.opts.permission_mode == "auto"
-            && fallback_reason.is_none()
-            && let Some(actual) = thread_res.get("approvalsReviewer").and_then(Value::as_str)
-            && !matches!(actual, "auto_review" | "guardian_subagent")
-        {
-            *self.shared.effective_mode.lock().unwrap() = "default".into();
-            fallback_reason = Some(format!(
-                "Codex session used approvalsReviewer={actual:?} instead of auto_review; fell back to conservative default mode"
-            ));
+        if self.opts.permission_mode == "auto" && fallback_reason.is_none() {
+            match thread_res.get("approvalsReviewer").and_then(Value::as_str) {
+                Some("auto_review" | "guardian_subagent") => {}
+                Some(actual) => {
+                    *self.shared.effective_mode.lock().unwrap() = "default".into();
+                    fallback_reason = Some(format!(
+                        "Codex session used approvalsReviewer={actual:?} instead of auto_review; fell back to conservative default mode"
+                    ));
+                }
+                None => {
+                    *self.shared.effective_mode.lock().unwrap() = "default".into();
+                    fallback_reason = Some(
+                        "Codex session omitted approvalsReviewer confirmation; fell back to conservative default mode"
+                            .into(),
+                    );
+                }
+            }
         }
 
         let thread_id = thread_res["thread"]["id"]

@@ -78,11 +78,12 @@ fn home() -> PathBuf {
     }
 }
 
-/// The store paths of the pinned `claude`, `agy`, `codex` and `git`, compiled in by the Nix package.
+/// The store paths of the pinned `claude`, `agy`, `codex`, `git` and `provable`, compiled in by the Nix package.
 const PINNED_CLAUDE: Option<&str> = option_env!("NIX3CODE_PINNED_CLAUDE");
 const PINNED_AGY: Option<&str> = option_env!("NIX3CODE_PINNED_AGY");
 const PINNED_CODEX: Option<&str> = option_env!("NIX3CODE_PINNED_CODEX");
 const PINNED_GIT: Option<&str> = option_env!("NIX3CODE_PINNED_GIT");
+const PINNED_PROVABLE: Option<&str> = option_env!("NIX3CODE_PINNED_PROVABLE");
 
 /// A tool the server runs: the path in `variable`, or the one this build pins; always an
 /// absolute path, never a PATH lookup.
@@ -118,6 +119,19 @@ fn git() -> Result<PathBuf, Error> {
     tool("git", "NIX3CODE_GIT", PINNED_GIT)
 }
 
+fn provable() -> Result<Option<PathBuf>, Error> {
+    match std::env::var("NIX3CODE_PROVABLE") {
+        Ok(p) => {
+            let path = PathBuf::from(p);
+            if !path.is_absolute() {
+                return Err("NIX3CODE_PROVABLE must be an absolute path".into());
+            }
+            Ok(Some(path))
+        }
+        Err(_) => Ok(PINNED_PROVABLE.map(PathBuf::from)),
+    }
+}
+
 fn service_install() -> Result<(), Error> {
     // Only a tool this build does not pin needs its path written into the service.
     let mut tools = vec![];
@@ -130,6 +144,14 @@ fn service_install() -> Result<(), Error> {
         if pinned.map(Path::new) != Some(path.as_path()) {
             tools.push((variable.to_owned(), path.to_string_lossy().into_owned()));
         }
+    }
+    if let Some(p) = provable()?
+        && PINNED_PROVABLE.map(Path::new) != Some(p.as_path())
+    {
+        tools.push((
+            "NIX3CODE_PROVABLE".to_owned(),
+            p.to_string_lossy().into_owned(),
+        ));
     }
     service::install(&home(), tools, std::env::var_os("NIX3CODE_HOME").is_some())
 }
@@ -183,6 +205,9 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
         interrupt_grace: Duration::from_secs(10),
     };
     let engine = Engine::open_with_providers(cfg, providers)?;
+    if let Some(provable_bin) = provable()? {
+        engine.set_provable(provable_bin);
+    }
     engine.recover().await?;
     engine.check_accounts();
 

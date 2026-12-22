@@ -103,7 +103,6 @@
       testData = nixpkgs.lib.fileset.toSource {
         root = ./.;
         fileset = nixpkgs.lib.fileset.unions [
-          ./Cargo.toml
           ./crates/claude/fixtures
         ];
       };
@@ -344,8 +343,11 @@
           NIX3CODE_PINNED_CLAUDE = "${(agents pkgs).claude}/bin/claude";
           NIX3CODE_PINNED_AGY = "${(agents pkgs).antigravity}/bin/agy";
           NIX3CODE_PINNED_CODEX = "${(agents pkgs).codex}/bin/codex";
-          # And the git it makes worktrees and turn snapshots with.
+          # And the git it makes worktrees and turn snapshots with, plus provable for devShells.
           NIX3CODE_PINNED_GIT = "${pkgs.gitMinimal}/bin/git";
+          NIX3CODE_PINNED_PROVABLE = "${
+            provable.packages.${pkgs.stdenv.hostPlatform.system}.provable
+          }/bin/provable";
           # `nix flake check` runs the tests.
           doCheck = false;
           meta.mainProgram = "nix3code";
@@ -609,6 +611,7 @@
               NIX3CODE_AGY = "${(agents pkgs).antigravity}/bin/agy";
               NIX3CODE_CODEX = "${(agents pkgs).codex}/bin/codex";
               NIX3CODE_GIT = "${pkgs.gitMinimal}/bin/git";
+              NIX3CODE_PROVABLE = "${provable.packages.${pkgs.stdenv.hostPlatform.system}.provable}/bin/provable";
             }
             // pkgs.lib.optionalAttrs isLinux {
               LD_LIBRARY_PATH = "${

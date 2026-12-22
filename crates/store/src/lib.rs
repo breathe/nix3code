@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/011_lifecycle_rollback.sql"),
     include_str!("migrations/012_modes_queue_order.sql"),
     include_str!("migrations/013_orchestration.sql"),
+    include_str!("migrations/014_send_receipts.sql"),
 ];
 
 #[derive(Debug)]
@@ -165,6 +166,51 @@ impl Store {
             apply(&tx, seq, at, &serde_json::from_str(&data)?)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Look up a persisted `thread_send` idempotency receipt by `(caller, target, client_request_id)`.
+    pub fn get_send_receipt(
+        &self,
+        caller_thread_id: &str,
+        target_thread_id: &str,
+        client_request_id: &str,
+    ) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT delivery_id, delivery FROM mcp_send_receipts \
+                 WHERE caller_thread_id = ?1 AND target_thread_id = ?2 AND client_request_id = ?3",
+                params![caller_thread_id, target_thread_id, client_request_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Persist a `thread_send` idempotency receipt so retries across restarts return the
+    /// original receipt without delivering duplicate messages.
+    pub fn put_send_receipt(
+        &self,
+        caller_thread_id: &str,
+        target_thread_id: &str,
+        client_request_id: &str,
+        delivery_id: &str,
+        delivery: &str,
+        created_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO mcp_send_receipts \
+             (caller_thread_id, target_thread_id, client_request_id, delivery_id, delivery, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                caller_thread_id,
+                target_thread_id,
+                client_request_id,
+                delivery_id,
+                delivery,
+                created_at
+            ],
+        )?;
         Ok(())
     }
 

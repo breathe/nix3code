@@ -20,12 +20,14 @@ shrink to nothing.
   and Codex `item/autoApprovalReview/completed` + denial surfacing). Still missing: a UI
   action to explicitly invoke Codex's `thread/approveGuardianDeniedAction` when the human
   chooses to override a guardian denial.
-- **Server-managed Nix devShell, confinement & high-authority MCP grants.** Not built yet
-  (ordered after native `auto` mode): host-side `provable shell-env` injection into a
-  Nix-aware general-purpose shell sandbox (with `.provable/` isolation and host-side git
-  hook/config hardening), flake `host`/`network`/`borrows` declaration-diff checks, commit-
-  pinned `provable_admit`, and revocable, time- and resource-scoped Biscuit capability
-  grants.
+- **Server-managed Nix devShell, confinement & high-authority MCP grants.** Part 1 is live:
+  host-side `provable shell-env --flake <dir> --format posix` resolution (pinned binary),
+  cached by flake declaration fingerprint with automatic session restart/resume when
+  `flake.nix`/`flake.lock`/`*.nix` changes, injected into agent sessions and PTY terminals
+  before domain credential isolation (with protected server/account vars blocked). Still
+  missing (Part 2): OS confinement around the Nix-aware shell (`.provable/` and `.git/config`
+  isolation), flake `host`/`network`/`borrows` declaration-diff checks, commit-pinned
+  `provable_admit`, and revocable, time- and resource-scoped Biscuit capability grants.
 
 ## Daily-driver capabilities
 
