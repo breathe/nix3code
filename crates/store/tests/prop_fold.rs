@@ -358,6 +358,11 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 } else {
                     "a1"
                 };
+                let parent_thread_id = threads
+                    .iter()
+                    .find(|t| !t.deleted)
+                    .filter(|_| threads.len() % 2 == 1)
+                    .map(|t| t.id.clone());
                 cur.push(Event::ThreadCreated {
                     thread_id: tid.clone(),
                     project_id: "p0".into(),
@@ -372,6 +377,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                         branch: format!("nix3code/{tid}"),
                         base: "deadbeef".into(),
                     }),
+                    parent_thread_id,
                 });
                 threads.push(ThreadModel {
                     id: tid,
@@ -397,10 +403,19 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 {
                     let mid = gen_id("m");
                     t.queued.push(mid.clone());
+                    let sender = if t.queued.len() % 2 == 0 {
+                        Some(nc_protocol::Sender::Agent {
+                            thread_id: "coord".into(),
+                            title: "Coordinator".into(),
+                        })
+                    } else {
+                        Some(nc_protocol::Sender::User)
+                    };
                     cur.push(Event::MessageQueued {
                         thread_id: t.id.clone(),
                         message_id: mid,
                         text: text.clone(),
+                        sender,
                     });
                 }
             }
@@ -481,11 +496,20 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                     let continues = continues_prev.then(|| t.turns.last().cloned()).flatten();
                     t.active_turn = Some(uid.clone());
                     t.turns.push(uid.clone());
+                    let sender = if t.turns.len() % 2 == 0 {
+                        Some(nc_protocol::Sender::Agent {
+                            thread_id: "coord".into(),
+                            title: "Coordinator".into(),
+                        })
+                    } else {
+                        None
+                    };
                     cur.push(Event::TurnStarted {
                         thread_id: t.id.clone(),
                         turn_id: uid,
                         continues,
                         origin: origin.clone(),
+                        sender,
                     });
                 }
             }
@@ -516,6 +540,10 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                         t.tool_items.push(iid.clone());
                     }
                     t.streaming_items.push((iid.clone(), ik));
+                    let sender = (ik == ItemKind::UserText).then(|| nc_protocol::Sender::Agent {
+                        thread_id: "coord".into(),
+                        title: "Coordinator".into(),
+                    });
                     cur.push(Event::ItemStarted {
                         thread_id: t.id.clone(),
                         turn_id: uid,
@@ -523,6 +551,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                         kind: ik,
                         text: text.clone(),
                         tool,
+                        sender,
                     });
                 }
             }

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::event::{ItemKind, Outcome, ToolCall};
+use crate::event::{ItemKind, Outcome, Sender, ToolCall};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -80,6 +80,9 @@ pub struct Thread {
     /// The git worktree the thread's agent works in, when it has one of its own.
     #[serde(default)]
     pub worktree: Option<Worktree>,
+    /// Parent thread when this thread was delegated by another thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -135,6 +138,9 @@ pub struct Turn {
     /// What prompted the agent to start this turn itself; `None` for a turn the user started.
     #[serde(default)]
     pub origin: Option<String>,
+    /// Server-stamped provenance of whoever prompted this turn (`None` means the user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<Sender>,
     pub cause: Option<String>,
     pub error: Option<String>,
     pub cost_usd: Option<f64>,
@@ -210,6 +216,9 @@ pub struct Item {
     pub tool: Option<ToolCall>,
     pub result: Option<Value>,
     pub is_error: bool,
+    /// Server-stamped provenance for prompt items (`None` means the user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<Sender>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +257,8 @@ pub struct ThreadDetail {
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<Sender>,
 }
 
 impl Shell {

@@ -239,7 +239,8 @@ enum PreviewFixtures {
                 toolSummary: nil,
                 toolInput: nil,
                 result: nil,
-                isError: false
+                isError: false,
+                senderLabel: nil
             ),
             ItemView(
                 id: "item-think-1",
@@ -252,7 +253,8 @@ enum PreviewFixtures {
                 toolSummary: nil,
                 toolInput: nil,
                 result: nil,
-                isError: false
+                isError: false,
+                senderLabel: nil
             ),
             ItemView(
                 id: "item-tool-1",
@@ -265,7 +267,8 @@ enum PreviewFixtures {
                 toolSummary: "crates/server/src/git.rs",
                 toolInput: "{\n  \"file_path\": \"crates/server/src/git.rs\"\n}",
                 result: "Updated Git::restore",
-                isError: false
+                isError: false,
+                senderLabel: nil
             ),
             ItemView(
                 id: "item-a1",
@@ -303,7 +306,8 @@ enum PreviewFixtures {
                 toolSummary: nil,
                 toolInput: nil,
                 result: nil,
-                isError: false
+                isError: false,
+                senderLabel: nil
             ),
             ItemView(
                 id: "item-u2",
@@ -316,7 +320,8 @@ enum PreviewFixtures {
                 toolSummary: nil,
                 toolInput: nil,
                 result: nil,
-                isError: false
+                isError: false,
+                senderLabel: nil
             ),
             ItemView(
                 id: "item-tool-2",
@@ -329,7 +334,8 @@ enum PreviewFixtures {
                 toolSummary: "cargo test --workspace",
                 toolInput: "{\n  \"command\": \"cargo test --workspace\"\n}",
                 result: nil,
-                isError: false
+                isError: false,
+                senderLabel: nil
             ),
         ],
         requests: [pendingRequest],

@@ -375,6 +375,8 @@ pub struct ItemView {
     /// The tool's result as text.
     pub result: Option<String>,
     pub is_error: bool,
+    /// Server-stamped origin when this prompt came from another agent thread rather than a human.
+    pub sender_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,6 +494,7 @@ struct CachedItem {
     has_tool: bool,
     has_result: bool,
     is_error: bool,
+    sender: Option<nc_protocol::Sender>,
     view: Arc<ItemView>,
 }
 
@@ -541,6 +544,7 @@ impl ItemViewCache {
             && cached.has_tool == item.tool.is_some()
             && cached.has_result == item.result.is_some()
             && cached.is_error == item.is_error
+            && cached.sender == item.sender
         {
             return Arc::clone(&cached.view);
         }
@@ -554,6 +558,7 @@ impl ItemViewCache {
                 has_tool: item.tool.is_some(),
                 has_result: item.result.is_some(),
                 is_error: item.is_error,
+                sender: item.sender.clone(),
                 view: Arc::clone(&built),
             },
         );
@@ -604,6 +609,17 @@ pub fn item_view(i: &nc_protocol::Item, live_suffix: Option<&str>) -> ItemView {
         tool_input: i.tool.as_ref().map(|t| pretty(&t.input)),
         result: i.result.as_ref().map(result_text),
         is_error: i.is_error,
+        sender_label: match &i.sender {
+            Some(nc_protocol::Sender::Agent { thread_id, title }) => {
+                let name = if title.is_empty() {
+                    thread_id.as_str()
+                } else {
+                    title.as_str()
+                };
+                Some(format!("Agent: {name}"))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -1399,6 +1415,7 @@ mod tests {
             status: TurnStatus::Failed,
             continues: None,
             origin: None,
+            sender: None,
             cause: None,
             error: Some(err.into()),
             cost_usd: None,
@@ -1476,6 +1493,51 @@ mod tests {
             slash_commands("/p")
                 .iter()
                 .all(|c| c.name.starts_with("/p"))
+        );
+    }
+
+    #[test]
+    fn item_view_formats_agent_sender_label_and_leaves_human_none() {
+        let base = |sender| nc_protocol::Item {
+            id: "i1".into(),
+            turn_id: "u1".into(),
+            ordinal: 1,
+            kind: ItemKind::UserText,
+            status: ItemStatus::Done,
+            text: "hi".into(),
+            tool: None,
+            result: None,
+            is_error: false,
+            sender,
+        };
+        assert_eq!(item_view(&base(None), None).sender_label, None);
+        assert_eq!(
+            item_view(&base(Some(nc_protocol::Sender::User)), None).sender_label,
+            None
+        );
+        assert_eq!(
+            item_view(
+                &base(Some(nc_protocol::Sender::Agent {
+                    thread_id: "t-coord".into(),
+                    title: "Coordinator".into(),
+                })),
+                None,
+            )
+            .sender_label
+            .as_deref(),
+            Some("Agent: Coordinator")
+        );
+        assert_eq!(
+            item_view(
+                &base(Some(nc_protocol::Sender::Agent {
+                    thread_id: "t-coord".into(),
+                    title: String::new(),
+                })),
+                None,
+            )
+            .sender_label
+            .as_deref(),
+            Some("Agent: t-coord")
         );
     }
 }

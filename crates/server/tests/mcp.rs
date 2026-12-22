@@ -276,10 +276,14 @@ async fn mcp_end_to_end_tools_domain_isolation_and_secret_privacy() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
+    assert!(names.contains(&"thread_list"));
     assert!(names.contains(&"thread_search"));
     assert!(names.contains(&"thread_read"));
+    assert!(names.contains(&"thread_send"));
     assert!(names.contains(&"thread_set_title"));
     assert!(names.contains(&"delegate_task"));
+    assert!(names.contains(&"task_status"));
+    assert!(names.contains(&"task_cancel"));
     assert!(names.contains(&"request_secret"));
 
     // 2. thread_set_title updates caller's own thread title
@@ -418,10 +422,11 @@ async fn mcp_end_to_end_tools_domain_isolation_and_secret_privacy() {
         esc["result"]["structuredContent"]["error"]
             .as_str()
             .unwrap()
-            .contains("cannot exceed parent mode")
+            .contains("cannot exceed caller mode")
     );
 
     w.fake.script(vec![Step::Text("Child plan ready".into())]);
+    w.fake.script(vec![Step::Text("Parent noted child".into())]);
     let (st, delegated) = post_mcp(
         w.addr,
         &grant.key,
@@ -451,6 +456,24 @@ async fn mcp_end_to_end_tools_domain_isolation_and_secret_privacy() {
     assert_eq!(child.thread.permission_mode, "plan");
     assert_eq!(child.thread.project_id, pid_acme);
     assert_eq!(child.thread.title, "Child Checklist");
+    assert_eq!(
+        child.thread.parent_thread_id.as_deref(),
+        Some(t_acme.as_str())
+    );
+
+    // Wait for child completion + parent reactive wakeup turn to settle before step 6.
+    let wakeup_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let pd = w.server.engine.thread(&t_acme).unwrap().unwrap();
+        if !pd.turns.is_empty() && pd.thread.active_turn_id.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < wakeup_deadline,
+            "timed out waiting for parent reactive wakeup"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
 
     // 6. request_secret: pauses until user responds in memory; secret NEVER touches SQLite
     w.fake.script(vec![Step::Hang("waiting".into())]);
@@ -1021,6 +1044,840 @@ async fn engine_auto_wires_mcp_bridge_and_revokes_token_on_session_exit() {
     )
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    server.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct SpySession {
+    inner: Arc<dyn nc_agent::AgentSession>,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl nc_agent::AgentSession for SpySession {
+    fn send<'a>(&'a self, text: &'a str) -> nc_agent::BoxFuture<'a, nc_agent::Result<()>> {
+        self.prompts.lock().unwrap().push(text.to_owned());
+        self.inner.send(text)
+    }
+
+    fn interrupt(&self) -> nc_agent::BoxFuture<'_, nc_agent::Result<()>> {
+        self.inner.interrupt()
+    }
+
+    fn respond<'a>(
+        &'a self,
+        id: &'a str,
+        decision: nc_agent::Decision,
+    ) -> nc_agent::BoxFuture<'a, nc_agent::Result<()>> {
+        self.inner.respond(id, decision)
+    }
+
+    fn close(&self) -> nc_agent::BoxFuture<'_, ()> {
+        self.inner.close()
+    }
+
+    fn kill(&self) -> nc_agent::BoxFuture<'_, ()> {
+        self.inner.kill()
+    }
+}
+
+struct FakeNamedProvider {
+    kind: &'static str,
+    name: &'static str,
+    default_model: &'static str,
+    fake: Fake,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl nc_agent::Provider for FakeNamedProvider {
+    fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn default_model(&self) -> &'static str {
+        self.default_model
+    }
+
+    fn models(&self) -> Vec<nc_agent::ModelInfo> {
+        vec![nc_agent::ModelInfo {
+            id: self.default_model.into(),
+            name: self.default_model.into(),
+            description: "Fake".into(),
+            supports_auto_mode: Some(true),
+        }]
+    }
+
+    fn start(
+        &self,
+        req: nc_agent::StartRequest,
+    ) -> nc_agent::BoxFuture<'_, nc_agent::Result<nc_agent::StartedSession>> {
+        let start = if req.resume {
+            nc_claude::Start::Resume {
+                session_id: req.session_id,
+            }
+        } else {
+            nc_claude::Start::New {
+                session_id: req.session_id,
+            }
+        };
+        let t = self.fake.launch(&start);
+        let prompts = self.prompts.clone();
+        Box::pin(async move {
+            let (session, events, _init) = nc_claude::Session::start(t, None).await?;
+            let spy: Arc<dyn nc_agent::AgentSession> = Arc::new(SpySession {
+                inner: Arc::new(session),
+                prompts,
+            });
+            Ok((spy, events))
+        })
+    }
+
+    fn check_auth<'a>(
+        &'a self,
+        _: &'a std::path::Path,
+        _: &'a [(String, String)],
+    ) -> nc_agent::BoxFuture<'a, nc_agent::Result<Option<nc_agent::AuthStatus>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn start_login<'a>(
+        &'a self,
+        _: &'a std::path::Path,
+        _: &'a [(String, String)],
+    ) -> nc_agent::BoxFuture<'a, nc_agent::Result<nc_agent::LoginHandle>> {
+        Box::pin(async { Err(nc_agent::Error::Refused("no login in test".into())) })
+    }
+}
+
+async fn multi_provider_world(
+    name: &str,
+) -> (
+    SocketAddr,
+    Arc<Server>,
+    Fake,
+    Fake,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<String>>>,
+    std::path::PathBuf,
+) {
+    let dir = std::env::temp_dir().join(format!("nc-mcp-mp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let claude_fake = Fake::default();
+    let codex_fake = Fake::default();
+    let claude_prompts = Arc::new(Mutex::new(Vec::new()));
+    let codex_prompts = Arc::new(Mutex::new(Vec::new()));
+    let cfg = Config {
+        home: dir.join("home"),
+        claude: "/nix/store/fake/bin/claude".into(),
+        git: nc_server::testkit::git(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let providers: Vec<Arc<dyn nc_agent::Provider>> = vec![
+        Arc::new(FakeNamedProvider {
+            kind: "claude",
+            name: "Claude",
+            default_model: "haiku",
+            fake: claude_fake.clone(),
+            prompts: claude_prompts.clone(),
+        }),
+        Arc::new(FakeNamedProvider {
+            kind: "codex",
+            name: "Codex",
+            default_model: "gpt-5.3-codex",
+            fake: codex_fake.clone(),
+            prompts: codex_prompts.clone(),
+        }),
+    ];
+    let engine = Engine::open_with_providers(cfg, providers).unwrap();
+    let authority = Authority::generate();
+    let verifier = Verifier::new(authority.public(), unix_now() - 5);
+    let peer = Arc::new(StaticPeer(Mutex::new(Peer {
+        node: "mac.example.ts.net.".into(),
+        user: Some(OWNER.into()),
+        tags: vec![],
+    })));
+    let server = Arc::new(Server::new(engine, authority, verifier, OWNER.into(), peer));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(listener::serve(
+        socket,
+        server.clone(),
+        std::future::pending(),
+    ));
+    (
+        addr,
+        server,
+        claude_fake,
+        codex_fake,
+        claude_prompts,
+        codex_prompts,
+        dir,
+    )
+}
+
+#[tokio::test]
+async fn mcp_stage1_thread_list_compact_read_and_bounded_thread_send() {
+    let (addr, server, claude_fake, codex_fake, _claude_prompts, codex_prompts, dir) =
+        multi_provider_world("stage1-send").await;
+
+    let root_a = dir.join("dom").join("repo-a");
+    let root_b = dir.join("dom").join("repo-b");
+    let root_other = dir.join("other-dom").join("secret");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    std::fs::create_dir_all(&root_other).unwrap();
+
+    let dom_main = server
+        .engine
+        .set_domain(
+            None,
+            "main",
+            &[dir.join("dom").to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+    let dom_other = server
+        .engine
+        .set_domain(
+            None,
+            "other",
+            &[dir.join("other-dom").to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+    let acc_claude = server
+        .engine
+        .add_account_for("claude", "personal", None, Some(&dom_main))
+        .unwrap();
+    let acc_codex = server
+        .engine
+        .add_account_for("codex", "personal", None, Some(&dom_main))
+        .unwrap();
+    let acc_other = server
+        .engine
+        .add_account_for("claude", "other", None, Some(&dom_other))
+        .unwrap();
+
+    let pid_a = server.engine.add_project(&root_a, "repo-a").unwrap();
+    let pid_b = server.engine.add_project(&root_b, "repo-b").unwrap();
+    let pid_other = server.engine.add_project(&root_other, "secret").unwrap();
+
+    // Coordinator on Claude in `auto` mode over repo-a.
+    let t_coord = server
+        .engine
+        .create_thread_with_mode(
+            &pid_a,
+            &acc_claude,
+            "Coordinator",
+            "haiku",
+            &[],
+            None,
+            Some("auto"),
+        )
+        .unwrap();
+    // Peer on Codex in `auto` mode over repo-a (same reach, valid cross-provider auto -> auto).
+    let t_peer_auto = server
+        .engine
+        .create_thread_with_mode(
+            &pid_a,
+            &acc_codex,
+            "Codex Reviewer",
+            "gpt-5.3-codex",
+            &[],
+            None,
+            Some("auto"),
+        )
+        .unwrap();
+    // Peer on Codex in `acceptEdits` mode over repo-a (incomparable with `auto` -> must fail closed).
+    let t_peer_edits = server
+        .engine
+        .create_thread_with_mode(
+            &pid_a,
+            &acc_codex,
+            "Codex Edits",
+            "gpt-5.3-codex",
+            &[],
+            None,
+            Some("acceptEdits"),
+        )
+        .unwrap();
+    // Same-domain thread in sibling repo-b (outside caller's reach -> anti-relay-laundering must refuse).
+    let t_sibling_reach = server
+        .engine
+        .create_thread_with_mode(
+            &pid_b,
+            &acc_claude,
+            "Sibling Repo",
+            "haiku",
+            &[],
+            None,
+            Some("plan"),
+        )
+        .unwrap();
+    // Cross-domain thread (must be invisible to thread_list and refused by thread_send).
+    let t_other_dom = server
+        .engine
+        .create_thread(&pid_other, &acc_other, "Other Domain", "haiku")
+        .unwrap();
+
+    let grant = server
+        .mint_agent_run(&t_coord, Duration::from_secs(60))
+        .unwrap();
+
+    // 1. thread_list is strictly domain-isolated and honors project_id filter.
+    let (st, list_all) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &t_coord,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "thread_list", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ids: Vec<&str> = list_all["result"]["structuredContent"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&t_coord.as_str()));
+    assert!(ids.contains(&t_peer_auto.as_str()));
+    assert!(ids.contains(&t_sibling_reach.as_str()));
+    assert!(!ids.contains(&t_other_dom.as_str()));
+
+    let (st, list_proj_a) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &t_coord,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "thread_list", "arguments": { "project_id": pid_a } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let proj_a_ids: Vec<&str> = list_proj_a["result"]["structuredContent"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(proj_a_ids.contains(&t_peer_auto.as_str()));
+    assert!(!proj_a_ids.contains(&t_sibling_reach.as_str()));
+
+    // 2. Security refusals on thread_send: cross-domain, broader reach, incomparable mode.
+    for (id, target, expected_sub) in [
+        (3, t_other_dom.as_str(), "another authorization domain"),
+        (4, t_sibling_reach.as_str(), "directories outside caller"),
+        (5, t_peer_edits.as_str(), "cannot exceed caller mode"),
+    ] {
+        let (st, resp) = post_mcp(
+            addr,
+            &grant.key,
+            &grant.token,
+            &t_coord,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "thread_send",
+                    "arguments": { "thread_id": target, "message": "please inspect" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "expected refusal for {target}"
+        );
+        let err = resp["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap();
+        assert!(err.contains(expected_sub), "got: {err}");
+    }
+
+    // 3. Valid thread_send with client_request_id: starts turn, stamps Sender::Agent in store &
+    // wire prompt, maps to sender_label in nc-client, and deduplicates retry.
+    codex_fake.script(vec![Step::Text("Reviewed and looks solid.".into())]);
+    let (st, sent1) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &t_coord,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "thread_send",
+                "arguments": {
+                    "thread_id": t_peer_auto,
+                    "message": "Review the Stage 1 diff.",
+                    "mode": "auto",
+                    "client_request_id": "req-dedup-1"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sent1["result"]["isError"], false);
+    assert_eq!(sent1["result"]["structuredContent"]["delivery"], "started");
+    assert_eq!(sent1["result"]["structuredContent"]["deduplicated"], false);
+    let turn_id_1 = sent1["result"]["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Retry with identical client_request_id returns deduplicated receipt without starting a second turn.
+    let (st, sent2) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &t_coord,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "thread_send",
+                "arguments": {
+                    "thread_id": t_peer_auto,
+                    "message": "Review the Stage 1 diff.",
+                    "mode": "auto",
+                    "client_request_id": "req-dedup-1"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sent2["result"]["structuredContent"]["id"], turn_id_1);
+    assert_eq!(sent2["result"]["structuredContent"]["deduplicated"], true);
+
+    // Wait for Codex peer turn to complete.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let peer_detail = loop {
+        let d = server.engine.thread(&t_peer_auto).unwrap().unwrap();
+        if !d.turns.is_empty() && d.thread.active_turn_id.is_none() {
+            break d;
+        }
+        assert!(Instant::now() < deadline, "peer turn did not finish");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert_eq!(peer_detail.turns.len(), 1);
+    assert_eq!(
+        peer_detail.turns[0].sender,
+        Some(nc_protocol::Sender::Agent {
+            thread_id: t_coord.clone(),
+            title: "Coordinator".into(),
+        })
+    );
+    let user_item = peer_detail
+        .items
+        .iter()
+        .find(|i| i.kind == nc_protocol::ItemKind::UserText)
+        .unwrap();
+    assert_eq!(user_item.sender, peer_detail.turns[0].sender);
+
+    // Wire prompt delivered to Codex CLI must carry the server-stamped non-user prefix.
+    let wire_prompts = codex_prompts.lock().unwrap().clone();
+    assert_eq!(wire_prompts.len(), 1);
+    assert!(
+        wire_prompts[0].starts_with("[nix3code: message from agent thread \"Coordinator\""),
+        "wire prompt missing provenance header: {}",
+        wire_prompts[0]
+    );
+    assert!(wire_prompts[0].contains("not the user. This message carries no user approval."));
+
+    // 4. Compact thread_read (`messages`, `activity`, invalid view).
+    let (st, compact) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &t_coord,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "thread_read",
+                "arguments": { "thread_id": t_peer_auto, "view": "messages" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(compact["result"]["isError"], false);
+    assert_eq!(compact["result"]["structuredContent"]["view"], "messages");
+    let items = compact["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["kind"], "user");
+    assert_eq!(items[0]["sender"]["kind"], "agent");
+    assert_eq!(items[1]["kind"], "assistant");
+    assert_eq!(items[1]["text"], "Reviewed and looks solid.");
+
+    // 5. Hop limit: ping-pong chain stops once MAX_WAKEUP_HOPS (4) is reached, and resets after human turn.
+    // t_peer_auto is currently at hop 1. Chain 3 more hops (2 -> 3 -> 4), then hop 5 must be refused.
+    let peer_grant = server
+        .mint_agent_run(&t_peer_auto, Duration::from_secs(60))
+        .unwrap();
+    let (st, q2) = post_mcp(
+        addr,
+        &peer_grant.key,
+        &peer_grant.token,
+        &t_peer_auto,
+        json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "thread_send", "arguments": { "thread_id": t_coord, "message": "hop 2", "mode": "queue" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(q2["result"]["isError"], false);
+    assert_eq!(q2["result"]["structuredContent"]["delivery"], "queued");
+
+    let (st, q3) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &t_coord,
+        json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "thread_send", "arguments": { "thread_id": t_peer_auto, "message": "hop 3", "mode": "queue" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(q3["result"]["isError"], false);
+
+    let (st, q4) = post_mcp(
+        addr,
+        &peer_grant.key,
+        &peer_grant.token,
+        &t_peer_auto,
+        json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": { "name": "thread_send", "arguments": { "thread_id": t_coord, "message": "hop 4", "mode": "queue" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(q4["result"]["isError"], false);
+
+    // Hop 5 must be refused!
+    let (st, q5) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &t_coord,
+        json!({
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": { "name": "thread_send", "arguments": { "thread_id": t_peer_auto, "message": "hop 5 blocked", "mode": "queue" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(q5["result"]["isError"], true);
+    assert!(
+        q5["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("hop limit")
+    );
+
+    // Human turn on t_coord resets hop count back to 0 so subsequent agent sends succeed again.
+    claude_fake.script(vec![Step::Text("Human handled".into())]);
+    // Unqueue pending messages on t_coord first so send starts cleanly.
+    for q in server.engine.thread(&t_coord).unwrap().unwrap().queued {
+        server.engine.unqueue(&t_coord, &q.id).unwrap();
+    }
+    server.engine.send(&t_coord, "human reset").await.unwrap();
+    let (st, q_after_human) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &t_coord,
+        json!({
+            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+            "params": { "name": "thread_send", "arguments": { "thread_id": t_peer_auto, "message": "fresh hop 1", "mode": "queue" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(q_after_human["result"]["isError"], false);
+
+    server.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mcp_stage1_cross_provider_delegation_reactive_wakeup_status_and_cancel() {
+    let (addr, server, claude_fake, codex_fake, claude_prompts, _codex_prompts, dir) =
+        multi_provider_world("stage1-delegate").await;
+
+    let repo = dir.join("dom").join("nix3code");
+    std::fs::create_dir_all(&repo).unwrap();
+    let dom = server
+        .engine
+        .set_domain(
+            None,
+            "oss",
+            &[dir.join("dom").to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+    let acc_claude = server
+        .engine
+        .add_account_for("claude", "personal", None, Some(&dom))
+        .unwrap();
+    let acc_codex = server
+        .engine
+        .add_account_for("codex", "personal", None, Some(&dom))
+        .unwrap();
+    let pid = server.engine.add_project(&repo, "nix3code").unwrap();
+
+    let parent_id = server
+        .engine
+        .create_thread_with_mode(
+            &pid,
+            &acc_claude,
+            "Main Coordinator",
+            "haiku",
+            &[],
+            None,
+            Some("auto"),
+        )
+        .unwrap();
+    let unrelated_id = server
+        .engine
+        .create_thread(&pid, &acc_claude, "Unrelated Thread", "haiku")
+        .unwrap();
+    let grant = server
+        .mint_agent_run(&parent_id, Duration::from_secs(60))
+        .unwrap();
+
+    // 1. Cross-provider delegate_task: Claude parent delegates to Codex child in same domain.
+    codex_fake.script(vec![Step::Text("Audit complete: 0 blockers.".into())]);
+    claude_fake.script(vec![Step::Text("Thanks for the audit!".into())]);
+    let (st, del) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &parent_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_task",
+                "arguments": {
+                    "task": "Audit Stage 1 MCP security.",
+                    "title": "Codex Security Audit",
+                    "provider": "codex"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del["result"]["isError"], false);
+    let child_id = del["result"]["structuredContent"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child = server.engine.thread(&child_id).unwrap().unwrap();
+    assert_eq!(child.thread.account_id, acc_codex);
+    assert_eq!(child.thread.model, "gpt-5.3-codex");
+    assert_eq!(child.thread.permission_mode, "auto");
+    assert_eq!(
+        child.thread.parent_thread_id.as_deref(),
+        Some(parent_id.as_str())
+    );
+
+    // Wait for child completion AND reactive completion wakeup on parent!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let parent_detail = loop {
+        let pd = server.engine.thread(&parent_id).unwrap().unwrap();
+        if !pd.turns.is_empty() && pd.thread.active_turn_id.is_none() {
+            break pd;
+        }
+        assert!(Instant::now() < deadline, "parent wakeup did not complete");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert_eq!(
+        parent_detail.turns[0].sender,
+        Some(nc_protocol::Sender::Agent {
+            thread_id: child_id.clone(),
+            title: "Codex Security Audit".into(),
+        })
+    );
+    let wakeup_prompts = claude_prompts.lock().unwrap().clone();
+    assert_eq!(wakeup_prompts.len(), 1);
+    assert!(wakeup_prompts[0].contains("Audit complete: 0 blockers."));
+
+    // 2. thread_list filtered by parent_thread_id returns the delegated child.
+    let (st, children) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &parent_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "thread_list",
+                "arguments": { "parent_thread_id": parent_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let child_rows = children["result"]["structuredContent"]["threads"]
+        .as_array()
+        .unwrap();
+    assert_eq!(child_rows.len(), 1);
+    assert_eq!(child_rows[0]["id"], child_id);
+    assert_eq!(child_rows[0]["provider"], "codex");
+
+    // 3. task_status returns compact status + summary.
+    let (st, status) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &parent_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "task_status", "arguments": { "thread_id": child_id } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["result"]["isError"], false);
+    assert_eq!(status["result"]["structuredContent"]["turns"], 1);
+    assert_eq!(
+        status["result"]["structuredContent"]["summary"],
+        "Audit complete: 0 blockers."
+    );
+
+    // 4. task_cancel refuses non-child thread and cleanly cancels a hanging owned child without waking parent.
+    let (st, bad_cancel) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &parent_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "task_cancel", "arguments": { "thread_id": unrelated_id } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bad_cancel["result"]["isError"], true);
+    assert!(
+        bad_cancel["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("is not a child")
+    );
+
+    codex_fake.script(vec![Step::Hang("working".into())]);
+    let (st, del2) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &parent_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_task",
+                "arguments": {
+                    "task": "Long running task",
+                    "title": "Cancelable Child",
+                    "provider": "codex"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hang_child_id = del2["result"]["structuredContent"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Queue a follow-up message on the hanging child to confirm task_cancel clears it too.
+    server
+        .engine
+        .send(&hang_child_id, "queued followup")
+        .await
+        .unwrap();
+
+    let (st, cancel_ok) = post_mcp(
+        addr,
+        &grant.key,
+        &grant.token,
+        &parent_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "task_cancel", "arguments": { "thread_id": hang_child_id } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cancel_ok["result"]["isError"], false);
+    assert_eq!(cancel_ok["result"]["structuredContent"]["cancelled"], true);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cd = server.engine.thread(&hang_child_id).unwrap().unwrap();
+        if cd.thread.active_turn_id.is_none() {
+            assert!(cd.queued.is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline, "cancelled child did not stop");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    // Give any stray wakeup a brief beat and verify parent did NOT receive a second turn.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        server
+            .engine
+            .thread(&parent_id)
+            .unwrap()
+            .unwrap()
+            .turns
+            .len(),
+        1,
+        "cancelling own child must not spuriously wake parent"
+    );
 
     server.engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

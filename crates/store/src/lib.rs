@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/010_worktrees_checkpoints.sql"),
     include_str!("migrations/011_lifecycle_rollback.sql"),
     include_str!("migrations/012_modes_queue_order.sql"),
+    include_str!("migrations/013_orchestration.sql"),
 ];
 
 #[derive(Debug)]
@@ -258,7 +259,7 @@ impl Store {
         };
         let turns = self
             .conn
-            .prepare("SELECT id, ordinal, status, continues, cause, error, cost_usd, started_at, ended_at, origin, checkpoint, rolled_back FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
+            .prepare("SELECT id, ordinal, status, continues, cause, error, cost_usd, started_at, ended_at, origin, checkpoint, rolled_back, sender FROM turns WHERE thread_id = ?1 ORDER BY ordinal")?
             .query_map([id], |r| {
                 Ok(Turn {
                     id: r.get(0)?,
@@ -266,6 +267,7 @@ impl Store {
                     status: dec_col(r, 2)?,
                     continues: r.get(3)?,
                     origin: r.get(9)?,
+                    sender: json_col(r, 12)?,
                     cause: r.get(4)?,
                     error: r.get(5)?,
                     cost_usd: r.get(6)?,
@@ -278,7 +280,7 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         let items = self
             .conn
-            .prepare("SELECT id, turn_id, ordinal, kind, status, text, tool, result, is_error FROM items WHERE thread_id = ?1 ORDER BY ordinal")?
+            .prepare("SELECT id, turn_id, ordinal, kind, status, text, tool, result, is_error, sender FROM items WHERE thread_id = ?1 ORDER BY ordinal")?
             .query_map([id], |r| {
                 Ok(Item {
                     id: r.get(0)?,
@@ -290,6 +292,7 @@ impl Store {
                     tool: json_col(r, 6)?,
                     result: json_col(r, 7)?,
                     is_error: r.get(8)?,
+                    sender: json_col(r, 9)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -310,11 +313,14 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         let queued = self
             .conn
-            .prepare("SELECT id, text FROM queued WHERE thread_id = ?1 ORDER BY position, seq")?
+            .prepare(
+                "SELECT id, text, sender FROM queued WHERE thread_id = ?1 ORDER BY position, seq",
+            )?
             .query_map([id], |r| {
                 Ok(nc_protocol::QueuedMessage {
                     id: r.get(0)?,
                     text: r.get(1)?,
+                    sender: json_col(r, 2)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -384,7 +390,7 @@ impl Store {
     fn threads<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Thread>> {
         let sql = format!(
             "SELECT id, project_id, account_id, title, model, provider_session_id, status, active_turn_id, last_seq, created_at, updated_at,
-               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending'), add_dirs, worktree, pinned, archived, permission_mode
+               (SELECT COUNT(*) FROM requests r WHERE r.thread_id = threads.id AND r.status = 'pending'), add_dirs, worktree, pinned, archived, permission_mode, parent_thread_id
              FROM threads WHERE {filter}"
         );
         Ok(self
@@ -407,6 +413,7 @@ impl Store {
                     pending_requests: r.get(11)?,
                     add_dirs: json_col(r, 12)?.unwrap_or_default(),
                     worktree: json_col(r, 13)?,
+                    parent_thread_id: r.get(17)?,
                     pinned: r.get::<_, i64>(14)? != 0,
                     archived: r.get::<_, i64>(15)? != 0,
                 })
@@ -497,13 +504,14 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             provider_session_id,
             add_dirs,
             worktree,
+            parent_thread_id,
         } => {
             let worktree = worktree.as_ref().map(serde_json::to_string).transpose()?;
             let mode = permission_mode.as_deref().unwrap_or("default");
             tx.execute(
-                "INSERT INTO threads (id, project_id, account_id, title, model, permission_mode, provider_session_id, status, last_seq, created_at, updated_at, add_dirs, worktree)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'idle', ?8, ?9, ?9, ?10, ?11)",
-                params![thread_id, project_id, account_id, title, model, mode, provider_session_id, seq, at, serde_json::to_string(add_dirs)?, worktree],
+                "INSERT INTO threads (id, project_id, account_id, title, model, permission_mode, provider_session_id, status, last_seq, created_at, updated_at, add_dirs, worktree, parent_thread_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'idle', ?8, ?9, ?9, ?10, ?11, ?12)",
+                params![thread_id, project_id, account_id, title, model, mode, provider_session_id, seq, at, serde_json::to_string(add_dirs)?, worktree, parent_thread_id],
             )?;
         }
         Event::ThreadModeSet {
@@ -520,6 +528,7 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             turn_id,
             continues,
             origin,
+            sender,
         } => {
             let active: Option<String> = tx.query_row(
                 "SELECT active_turn_id FROM threads WHERE id = ?1",
@@ -531,10 +540,11 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
                     "turn {turn_id}: thread {thread_id} is already running turn {active}"
                 ));
             }
+            let sender_json = sender.as_ref().map(serde_json::to_string).transpose()?;
             tx.execute(
-                "INSERT INTO turns (id, thread_id, ordinal, status, continues, started_at, origin)
-                 VALUES (?1, ?2, (SELECT COUNT(*) + 1 FROM turns WHERE thread_id = ?2), 'running', ?3, ?4, ?5)",
-                params![turn_id, thread_id, continues, at, origin],
+                "INSERT INTO turns (id, thread_id, ordinal, status, continues, started_at, origin, sender)
+                 VALUES (?1, ?2, (SELECT COUNT(*) + 1 FROM turns WHERE thread_id = ?2), 'running', ?3, ?4, ?5, ?6)",
+                params![turn_id, thread_id, continues, at, origin, sender_json],
             )?;
             tx.execute(
                 "UPDATE threads SET status = 'running', active_turn_id = ?2 WHERE id = ?1",
@@ -548,15 +558,17 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             kind,
             text,
             tool,
+            sender,
         } => {
             running_turn(tx, thread_id, turn_id)?;
             if *kind == ItemKind::ToolCall && tool.is_none() {
                 return invariant(format!("item {item_id}: a tool call needs its tool"));
             }
+            let sender_json = sender.as_ref().map(serde_json::to_string).transpose()?;
             tx.execute(
-                "INSERT INTO items (id, thread_id, turn_id, ordinal, kind, status, text, tool)
-                 VALUES (?1, ?2, ?3, (SELECT COUNT(*) + 1 FROM items WHERE thread_id = ?2), ?4, 'streaming', ?5, ?6)",
-                params![item_id, thread_id, turn_id, enc(kind)?, text, tool.as_ref().map(serde_json::to_string).transpose()?],
+                "INSERT INTO items (id, thread_id, turn_id, ordinal, kind, status, text, tool, sender)
+                 VALUES (?1, ?2, ?3, (SELECT COUNT(*) + 1 FROM items WHERE thread_id = ?2), ?4, 'streaming', ?5, ?6, ?7)",
+                params![item_id, thread_id, turn_id, enc(kind)?, text, tool.as_ref().map(serde_json::to_string).transpose()?, sender_json],
             )?;
         }
         Event::ItemTextAppended {
@@ -659,11 +671,13 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             thread_id,
             message_id,
             text,
+            sender,
         } => {
+            let sender_json = sender.as_ref().map(serde_json::to_string).transpose()?;
             tx.execute(
-                "INSERT INTO queued (id, thread_id, text, seq, position)
-                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), 0) + 1 FROM queued WHERE thread_id = ?2))",
-                params![message_id, thread_id, text, seq],
+                "INSERT INTO queued (id, thread_id, text, seq, position, sender)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), 0) + 1 FROM queued WHERE thread_id = ?2), ?5)",
+                params![message_id, thread_id, text, seq, sender_json],
             )?;
         }
         Event::MessageEdited {

@@ -109,10 +109,14 @@ fn mcp_operation_for(method: &str, params: &Value) -> Result<&'static str, Strin
                 .as_str()
                 .ok_or_else(|| "missing tool name".to_owned())?;
             match name {
+                "thread_list" => Ok("mcp.thread.list"),
                 "thread_search" => Ok("mcp.thread.search"),
                 "thread_read" => Ok("mcp.thread.read"),
+                "thread_send" => Ok("mcp.thread.send"),
                 "thread_set_title" => Ok("mcp.thread.title"),
                 "delegate_task" => Ok("mcp.delegate"),
+                "task_status" => Ok("mcp.task.status"),
+                "task_cancel" => Ok("mcp.task.cancel"),
                 "request_secret" => Ok("mcp.secret.request"),
                 other => Err(format!("unknown MCP tool {other}")),
             }
@@ -238,6 +242,22 @@ async fn dispatch_tool(
 ) -> Result<Value, String> {
     let e = &server.engine;
     match name {
+        "thread_list" => {
+            let project_id = args["project_id"].as_str();
+            let parent_thread_id = args["parent_thread_id"].as_str();
+            let include_archived = args["include_archived"].as_bool().unwrap_or(false);
+            let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+            let threads = e
+                .list_threads_in_domain(
+                    caller_thread,
+                    project_id,
+                    parent_thread_id,
+                    include_archived,
+                    limit,
+                )
+                .map_err(|err| err.to_string())?;
+            Ok(json!({ "threads": threads }))
+        }
         "thread_search" => {
             let query = args["query"].as_str().unwrap_or("");
             let limit = args["limit"].as_u64().unwrap_or(20) as usize;
@@ -249,16 +269,93 @@ async fn dispatch_tool(
         "thread_read" => {
             let target = args["thread_id"].as_str().unwrap_or(caller_thread);
             let limit = args["limit"].as_u64().map(|n| n as usize);
+            let view = args["view"].as_str().unwrap_or("raw");
             let mut detail = e
                 .read_thread_for_agent(caller_thread, target)
                 .map_err(|err| err.to_string())?;
-            if let Some(lim) = limit
-                && detail.items.len() > lim
-            {
-                let start = detail.items.len() - lim;
-                detail.items.drain(..start);
+            match view {
+                "raw" => {
+                    if let Some(lim) = limit
+                        && detail.items.len() > lim
+                    {
+                        let start = detail.items.len() - lim;
+                        detail.items.drain(..start);
+                    }
+                    serde_json::to_value(detail).map_err(|err| err.to_string())
+                }
+                "messages" | "activity" => {
+                    let include_tools = view == "activity";
+                    let mut entries: Vec<Value> = detail
+                        .items
+                        .iter()
+                        .filter(|i| match i.kind {
+                            nc_protocol::ItemKind::UserText
+                            | nc_protocol::ItemKind::AssistantText => true,
+                            nc_protocol::ItemKind::ToolCall => include_tools,
+                            nc_protocol::ItemKind::Thinking => false,
+                        })
+                        .map(|i| match i.kind {
+                            nc_protocol::ItemKind::UserText => json!({
+                                "id": i.id,
+                                "turn_id": i.turn_id,
+                                "kind": "user",
+                                "sender": i.sender,
+                                "text": i.text,
+                            }),
+                            nc_protocol::ItemKind::AssistantText => json!({
+                                "id": i.id,
+                                "turn_id": i.turn_id,
+                                "kind": "assistant",
+                                "text": i.text,
+                            }),
+                            nc_protocol::ItemKind::ToolCall => json!({
+                                "id": i.id,
+                                "turn_id": i.turn_id,
+                                "kind": "tool",
+                                "tool": i.tool.as_ref().map(|t| &t.name),
+                                "is_error": i.is_error,
+                            }),
+                            nc_protocol::ItemKind::Thinking => Value::Null,
+                        })
+                        .collect();
+                    if let Some(lim) = limit
+                        && entries.len() > lim
+                    {
+                        let start = entries.len() - lim;
+                        entries.drain(..start);
+                    }
+                    Ok(json!({
+                        "thread": {
+                            "id": detail.thread.id,
+                            "title": detail.thread.title,
+                            "status": detail.thread.status,
+                            "permission_mode": detail.thread.permission_mode,
+                            "parent_thread_id": detail.thread.parent_thread_id,
+                            "pending_requests": detail.thread.pending_requests,
+                        },
+                        "view": view,
+                        "items": entries,
+                    }))
+                }
+                other => Err(format!(
+                    "unsupported thread_read view {other:?} (expected messages, activity, or raw)"
+                )),
             }
-            serde_json::to_value(detail).map_err(|err| err.to_string())
+        }
+        "thread_send" => {
+            let target = args["thread_id"]
+                .as_str()
+                .ok_or_else(|| "missing thread_id".to_owned())?;
+            let message = args["message"]
+                .as_str()
+                .ok_or_else(|| "missing message".to_owned())?;
+            let mode = args["mode"].as_str().unwrap_or("auto");
+            let client_request_id = args["client_request_id"].as_str();
+            let receipt = e
+                .send_to_thread(caller_thread, target, message, mode, client_request_id)
+                .await
+                .map_err(|err| err.to_string())?;
+            serde_json::to_value(receipt).map_err(|err| err.to_string())
         }
         "thread_set_title" => {
             let title = args["title"]
@@ -272,14 +369,39 @@ async fn dispatch_tool(
             let task = args["task"]
                 .as_str()
                 .ok_or_else(|| "missing task".to_owned())?;
-            let title = args["title"].as_str();
-            let worktree = args["worktree"].as_bool().unwrap_or(false);
-            let permission_mode = args["permission_mode"].as_str();
+            let req = crate::engine::agent_tools::DelegateRequest {
+                task,
+                title: args["title"].as_str(),
+                worktree: args["worktree"].as_bool().unwrap_or(false),
+                permission_mode: args["permission_mode"].as_str(),
+                provider: args["provider"].as_str(),
+                account_id: args["account_id"].as_str(),
+                model: args["model"].as_str(),
+            };
             let (thread_id, turn_id) = e
-                .delegate_child_thread(caller_thread, task, title, worktree, permission_mode)
+                .delegate_child_thread_with(caller_thread, req)
                 .await
                 .map_err(|err| err.to_string())?;
             Ok(json!({ "thread_id": thread_id, "turn_id": turn_id }))
+        }
+        "task_status" => {
+            let target = args["thread_id"]
+                .as_str()
+                .ok_or_else(|| "missing thread_id".to_owned())?;
+            let status = e
+                .task_status(caller_thread, target)
+                .map_err(|err| err.to_string())?;
+            serde_json::to_value(status).map_err(|err| err.to_string())
+        }
+        "task_cancel" => {
+            let target = args["thread_id"]
+                .as_str()
+                .ok_or_else(|| "missing thread_id".to_owned())?;
+            let cancelled = e
+                .cancel_child_task(caller_thread, target)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(json!({ "thread_id": target, "cancelled": cancelled }))
         }
         "request_secret" => {
             let secret_name = args["name"]
@@ -305,6 +427,19 @@ async fn dispatch_tool(
 fn tool_definitions() -> Value {
     json!([
         {
+            "name": "thread_list",
+            "description": "List threads within the current authorization domain (optionally filtered by project_id or parent_thread_id).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "parent_thread_id": { "type": "string" },
+                    "include_archived": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            }
+        },
+        {
             "name": "thread_search",
             "description": "Search threads within the current authorization domain by title or message text.",
             "inputSchema": {
@@ -317,13 +452,28 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "thread_read",
-            "description": "Read a thread's turns and recent items (restricted to the current authorization domain).",
+            "description": "Read a thread's turns and recent items (restricted to the current authorization domain). Use view='messages' or 'activity' for compact summaries, or 'raw' for full ThreadDetail.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "thread_id": { "type": "string" },
+                    "view": { "type": "string", "enum": ["messages", "activity", "raw"] },
                     "limit": { "type": "integer", "minimum": 1 }
                 }
+            }
+        },
+        {
+            "name": "thread_send",
+            "description": "Send a server-stamped peer message to another thread within the same domain, directory reach, and permission bounds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" },
+                    "message": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["auto", "queue", "steer"] },
+                    "client_request_id": { "type": "string" }
+                },
+                "required": ["thread_id", "message"]
             }
         },
         {
@@ -339,16 +489,41 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "delegate_task",
-            "description": "Start a child thread in the same project and authorization domain with a permission mode that does not exceed the current thread's.",
+            "description": "Start a linked child thread in the same project and authorization domain (optionally on another provider/account/model) with a permission mode that does not exceed the current thread's. Completion wakes the parent automatically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string" },
                     "title": { "type": "string" },
                     "worktree": { "type": "boolean" },
-                    "permission_mode": { "type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypassPermissions"] }
+                    "permission_mode": { "type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypassPermissions"] },
+                    "provider": { "type": "string" },
+                    "account_id": { "type": "string" },
+                    "model": { "type": "string" }
                 },
                 "required": ["task"]
+            }
+        },
+        {
+            "name": "task_status",
+            "description": "Check compact status, turn count, pending approvals, and latest summary of a thread in the current authorization domain.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" }
+                },
+                "required": ["thread_id"]
+            }
+        },
+        {
+            "name": "task_cancel",
+            "description": "Cancel a delegated child thread owned by the current thread (unqueues pending messages and interrupts any active turn).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" }
+                },
+                "required": ["thread_id"]
             }
         },
         {

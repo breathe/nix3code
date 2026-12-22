@@ -8,7 +8,7 @@ mod fold;
 mod model;
 pub mod wire;
 
-pub use event::{Event, ItemKind, Outcome, Resolution, ToolCall};
+pub use event::{Event, ItemKind, Outcome, Resolution, Sender, ToolCall};
 pub use model::{
     Account, Change, Checkpoint, Domain, DomainAuthority, FileChange, Item, ItemStatus, Project,
     QueuedMessage, Request, RequestStatus, Shell, Thread, ThreadDetail, ThreadStatus, Turn,

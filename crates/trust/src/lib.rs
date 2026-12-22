@@ -76,10 +76,14 @@ pub const OPERATIONS: &[&str] = &[
     "terminal.resize",
     "terminal.close",
     "mcp.initialize",
+    "mcp.thread.list",
     "mcp.thread.read",
     "mcp.thread.search",
+    "mcp.thread.send",
     "mcp.thread.title",
     "mcp.delegate",
+    "mcp.task.status",
+    "mcp.task.cancel",
     "mcp.secret.request",
 ];
 
@@ -87,10 +91,14 @@ pub const OPERATIONS: &[&str] = &[
 /// Never includes destructive, admin, account, domain, or raw terminal operations.
 pub const AGENT_OPERATIONS: &[&str] = &[
     "mcp.initialize",
+    "mcp.thread.list",
     "mcp.thread.read",
     "mcp.thread.search",
+    "mcp.thread.send",
     "mcp.thread.title",
     "mcp.delegate",
+    "mcp.task.status",
+    "mcp.task.cancel",
     "mcp.secret.request",
 ];
 

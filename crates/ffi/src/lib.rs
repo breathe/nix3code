@@ -1154,6 +1154,7 @@ pub struct ItemView {
     pub tool_input: Option<String>,
     pub result: Option<String>,
     pub is_error: bool,
+    pub sender_label: Option<String>,
 }
 
 impl From<view::ItemView> for ItemView {
@@ -1170,6 +1171,7 @@ impl From<view::ItemView> for ItemView {
             tool_input: v.tool_input,
             result: v.result,
             is_error: v.is_error,
+            sender_label: v.sender_label,
         }
     }
 }

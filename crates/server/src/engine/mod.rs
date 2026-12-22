@@ -6,14 +6,14 @@
 //! provider session, at most three times in a row within five minutes.
 
 mod accounts;
-mod agent_tools;
+pub(crate) mod agent_tools;
 mod checkpoints;
 mod fs;
 mod pump;
 mod terminals;
 mod threads;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -366,6 +366,14 @@ pub(super) struct Inner {
     /// Turns that ended: (thread, turn, whether the queue should then run). Each is
     /// snapshotted before the thread's next queued message starts.
     pub(super) ended: mpsc::UnboundedSender<(String, String, bool)>,
+    /// Idempotency cache for `thread_send` keyed by `(caller_thread_id, target_thread_id, client_request_id)`.
+    pub(super) sent_requests: Mutex<HashMap<(String, String, String), agent_tools::SendReceipt>>,
+    /// Consecutive agent-to-agent wakeup hop depth per thread (resets to 0 on a human user turn).
+    pub(super) turn_hops: Mutex<HashMap<String, u8>>,
+    /// Rolling-window timestamps (unix ms) of agent-initiated wakeups delivered to each thread.
+    pub(super) wakeup_budget: Mutex<HashMap<String, Vec<i64>>>,
+    /// Child threads explicitly cancelled by their parent (suppresses redundant wakeup).
+    pub(super) suppressed_wakeups: Mutex<HashSet<String>>,
 }
 
 pub(super) fn now_ms() -> i64 {
@@ -416,6 +424,10 @@ impl Engine {
                 git,
                 before: Mutex::default(),
                 ended,
+                sent_requests: Mutex::default(),
+                turn_hops: Mutex::default(),
+                wakeup_budget: Mutex::default(),
+                suppressed_wakeups: Mutex::default(),
             }),
         };
         // The queue runner: when a thread goes idle, its oldest queued message starts a turn.
@@ -439,8 +451,11 @@ impl Engine {
                         tokio::task::spawn_blocking(move || checkpoint_after(&captured, &t, &u))
                             .await;
                     if wake {
-                        let _ = inner.idle.send(thread_id);
+                        let _ = inner.idle.send(thread_id.clone());
                     }
+                    Engine { inner }
+                        .notify_parent_of_child_completion(&thread_id, &turn_id)
+                        .await;
                 });
             }
         });
@@ -704,6 +719,7 @@ mod tests {
                 status: TurnStatus::Interrupted,
                 continues: continues.map(str::to_owned),
                 origin: None,
+                sender: None,
                 cause: Some("server_restart".into()),
                 error: None,
                 cost_usd: None,
@@ -723,6 +739,7 @@ mod tests {
             provider_session_id: "s".into(),
             add_dirs: vec![],
             worktree: None,
+            parent_thread_id: None,
             pinned: false,
             archived: false,
             status: ThreadStatus::Idle,

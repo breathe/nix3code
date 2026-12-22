@@ -183,6 +183,7 @@ proptest! {
                 provider_session_id: "s1".into(),
                 add_dirs: vec![],
                 worktree: None,
+                parent_thread_id: None,
                 status: ThreadStatus::Idle,
                 active_turn_id: None,
                 pending_requests: 0,
@@ -215,6 +216,7 @@ proptest! {
                         turn_id: turn_id.clone(),
                         origin: None,
                         continues: None,
+                        sender: None,
                     };
                     detail.apply(&Stored { seq, at: seq as i64, event: ev.clone() });
                     cache.apply_event(&ev);
@@ -248,6 +250,7 @@ proptest! {
                         kind,
                         text: if kind == ItemKind::ToolCall { String::new() } else { text },
                         tool,
+                        sender: None,
                     };
                     detail.apply(&Stored { seq, at: seq as i64, event: ev.clone() });
                     cache.apply_event(&ev);

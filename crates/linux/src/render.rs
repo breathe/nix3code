@@ -108,7 +108,9 @@ pub fn view_item_card<'a>(
     } else {
         Color::from_rgb(0.22, 0.24, 0.29)
     };
+    let is_agent_prompt = item.kind == ItemKindView::User && item.sender_label.is_some();
     let bg = match item.kind {
+        ItemKindView::User if is_agent_prompt => Color::from_rgb(0.17, 0.14, 0.11),
         ItemKindView::User => Color::from_rgb(0.14, 0.17, 0.23),
         ItemKindView::Assistant => Color::from_rgb(0.11, 0.12, 0.15),
         ItemKindView::Thinking => Color::from_rgb(0.12, 0.11, 0.16),
@@ -116,7 +118,7 @@ pub fn view_item_card<'a>(
     };
 
     let role = match item.kind {
-        ItemKindView::User => "User",
+        ItemKindView::User => item.sender_label.as_deref().unwrap_or("User"),
         ItemKindView::Assistant => {
             if item.state == ItemState::Streaming {
                 "Assistant ●"
@@ -127,9 +129,14 @@ pub fn view_item_card<'a>(
         ItemKindView::Thinking => "Thinking",
         ItemKindView::Tool => item.tool_name.as_deref().unwrap_or("Tool"),
     };
+    let role_color = if is_agent_prompt {
+        Color::from_rgb(0.92, 0.74, 0.42)
+    } else {
+        Color::from_rgb(0.70, 0.78, 0.92)
+    };
 
     let mut hdr = row![
-        text(role).size(12).color(Color::from_rgb(0.70, 0.78, 0.92)),
+        text(role).size(12).color(role_color),
         button(text(if selected { "✓ Sel" } else { "Sel" }).size(10))
             .on_press(Message::SelectItem { idx, extend: false })
             .padding([1, 6]),

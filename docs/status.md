@@ -31,13 +31,14 @@ shrink to nothing.
 
 - **Composer extras.** "Always allow" rule suggestions and composer file/image attachments
   are not built yet (`@`-mention file search and `/` slash commands are live).
-- **Agent orchestration & MCP.** `thread_search`, raw `thread_read`, `thread_set_title`,
-  unlinked `delegate_task`, and in-memory `request_secret` are live on `POST /v1/mcp`. Still
-  missing: server-stamped `User | Agent` sender provenance in protocol/store/UI, `thread_send`
-  (with `auto`/`queue`/`steer`, `client_request_id`, domain/reach + fail-closed cross-provider
-  mode bounds), `parent_thread_id` + cross-provider delegation + hop/budget-limited reactive
-  completion wakeup, `task_status` / `task_cancel`, compact `thread_read` (`messages` vs.
-  `activity`) / `thread_list`, and HTML/browser previews, scheduled tasks, and usage meters.
+- **Agent orchestration & MCP.** Stage 1 is live on `POST /v1/mcp`: server-stamped
+  `User | Agent` sender provenance across protocol/store/UI (Iced & SwiftUI), `thread_list`,
+  `thread_search`, compact `thread_read` (`messages` / `activity` / `raw`), `thread_send`
+  (`auto` / `queue` / `steer`, `client_request_id` idempotency, domain/reach subset +
+  fail-closed cross-provider mode bounds, hop/budget caps), linked cross-provider
+  `delegate_task` with reactive completion wakeup, `task_status`, `task_cancel`,
+  `thread_set_title`, and in-memory `request_secret`. Still missing: HTML/browser previews,
+  scheduled tasks, and usage meters.
 - **Evidence panels & declarative fleets.** Ordered after MCP orchestration: (1) read-only
   single-host overview watching `provable` `status.json` (`provable.status.v4`), (2) on-demand
   row expansion via `show change` (`provable.change.v2`) and `show evidence`

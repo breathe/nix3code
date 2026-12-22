@@ -177,11 +177,16 @@ fn phase1_v1_database_migrates_rebuilds_and_accepts_modern_events() {
                     thread_id: "t1".into(),
                     message_id: "m1".into(),
                     text: "first".into(),
+                    sender: None,
                 },
                 Event::MessageQueued {
                     thread_id: "t1".into(),
                     message_id: "m2".into(),
                     text: "second".into(),
+                    sender: Some(nc_protocol::Sender::Agent {
+                        thread_id: "peer-1".into(),
+                        title: "Peer".into(),
+                    }),
                 },
                 Event::MessageEdited {
                     thread_id: "t1".into(),

@@ -58,6 +58,9 @@ pub enum Event {
         /// project's own checkout.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<crate::Worktree>,
+        /// Parent thread when this thread was delegated by another thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_thread_id: Option<String>,
     },
     /// The thread's permission/interaction mode changed.
     ThreadModeSet {
@@ -76,6 +79,9 @@ pub enum Event {
         thread_id: String,
         message_id: String,
         text: String,
+        /// Server-stamped sender provenance (`None` means the user).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<Sender>,
     },
     /// A queued message's text was edited before its turn started.
     MessageEdited {
@@ -103,6 +109,9 @@ pub enum Event {
         /// background command finishing).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<String>,
+        /// Server-stamped provenance of whoever prompted this turn (`None` means the user).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<Sender>,
     },
     ItemStarted {
         thread_id: String,
@@ -111,6 +120,9 @@ pub enum Event {
         kind: ItemKind,
         text: String,
         tool: Option<ToolCall>,
+        /// Server-stamped provenance for prompt items (`None` means the user).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<Sender>,
     },
     /// Streamed text, persisted in batches.
     ItemTextAppended {
@@ -250,6 +262,15 @@ impl Event {
     }
 }
 
+/// Server-stamped provenance of a prompt, queued message, or turn.
+/// Never trusted from message content; stamped by `nc-server` from the authenticated caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Sender {
+    User,
+    Agent { thread_id: String, title: String },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
@@ -294,6 +315,7 @@ mod tests {
             turn_id: "u".into(),
             continues: None,
             origin: None,
+            sender: None,
         };
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["type"], e.kind());

@@ -30,6 +30,7 @@ fn setup() -> Vec<Event> {
             provider_session_id: "s-1".into(),
             add_dirs: vec![],
             worktree: None,
+            parent_thread_id: None,
         },
     ]
 }
@@ -41,6 +42,7 @@ fn turn(turn_id: &str) -> Vec<Event> {
             turn_id: turn_id.into(),
             continues: None,
             origin: None,
+            sender: None,
         },
         Event::ItemStarted {
             thread_id: T.into(),
@@ -49,6 +51,7 @@ fn turn(turn_id: &str) -> Vec<Event> {
             kind: ItemKind::UserText,
             text: "write a.txt".into(),
             tool: None,
+            sender: None,
         },
         Event::ItemFinished {
             thread_id: T.into(),
@@ -84,6 +87,7 @@ fn a_turn_with_streaming_text_a_tool_call_and_an_approval() {
                     name: "Write".into(),
                     input: json!({}),
                 }),
+                sender: None,
             },
             Event::ItemFinished {
                 thread_id: T.into(),
@@ -130,6 +134,7 @@ fn a_turn_with_streaming_text_a_tool_call_and_an_approval() {
                 kind: ItemKind::AssistantText,
                 text: String::new(),
                 tool: None,
+                sender: None,
             },
             Event::ItemTextAppended {
                 thread_id: T.into(),
@@ -208,6 +213,7 @@ fn ending_a_turn_settles_what_it_left_open() {
                 kind: ItemKind::AssistantText,
                 text: "The".into(),
                 tool: None,
+                sender: None,
             },
             Event::RequestOpened {
                 thread_id: T.into(),
@@ -286,6 +292,7 @@ fn invariants() {
             turn_id: "u2".into(),
             continues: None,
             origin: None,
+            sender: None,
         }],
     ));
     // No text after an item is finished.
@@ -305,6 +312,7 @@ fn invariants() {
             turn_id: "u9".into(),
             continues: None,
             origin: None,
+            sender: None,
         }],
     ));
     // Requests resolve once.
@@ -344,6 +352,7 @@ fn invariants() {
             kind: ItemKind::AssistantText,
             text: String::new(),
             tool: None,
+            sender: None,
         }],
     ));
 }

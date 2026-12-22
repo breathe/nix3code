@@ -171,6 +171,7 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Even
                             "effective": effective,
                         }),
                     }),
+                    sender: None,
                 });
                 events.push(Event::ItemFinished {
                     thread_id: tid(),
@@ -371,6 +372,7 @@ fn own_turn(inner: &Inner, thread_id: &str, st: &mut TurnState) {
         turn_id: turn_id.clone(),
         continues: None,
         origin: Some(origin),
+        sender: None,
     }]) {
         Ok(_) => st.turn_id = Some(turn_id),
         // A turn of the user's started at the same moment; the work lands there.
@@ -414,6 +416,7 @@ fn start_item(inner: &Inner, thread_id: &str, st: &mut TurnState, key: BlockKey,
             kind,
             text,
             tool,
+            sender: None,
         }],
     );
 }
@@ -433,6 +436,7 @@ fn materialize(inner: &Inner, thread_id: &str, st: &mut TurnState, item_id: &str
             kind: ItemKind::Thinking,
             text: String::new(),
             tool: None,
+            sender: None,
         }],
     );
 }

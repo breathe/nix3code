@@ -89,6 +89,7 @@ fn build_large_thread(item_count: usize) -> SharedThreadView {
                 tool_input: None,
                 result: None,
                 is_error: false,
+                sender_label: None,
             },
             1 => ItemView {
                 id: format!("item-{i:05}"),
@@ -102,6 +103,7 @@ fn build_large_thread(item_count: usize) -> SharedThreadView {
                 tool_input: None,
                 result: None,
                 is_error: false,
+                sender_label: None,
             },
             2 => ItemView {
                 id: format!("item-{i:05}"),
@@ -118,6 +120,7 @@ fn build_large_thread(item_count: usize) -> SharedThreadView {
                         .into(),
                 ),
                 is_error: false,
+                sender_label: None,
             },
             _ => {
                 let md = format!(
@@ -140,6 +143,7 @@ fn build_large_thread(item_count: usize) -> SharedThreadView {
                     tool_input: None,
                     result: None,
                     is_error: false,
+                    sender_label: None,
                 }
             }
         };

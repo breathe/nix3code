@@ -434,11 +434,25 @@ struct ItemRow: View {
     var body: some View {
         switch item.kind {
         case .user:
-            Text(item.text)
+            if let sender = item.senderLabel {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(sender, systemImage: "cpu")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                    Text(item.text)
+                }
                 .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
-                .frame(maxWidth: 620, alignment: .trailing)
-                .frame(maxWidth: .infinity, alignment: .trailing)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.orange.opacity(0.3)))
+                .frame(maxWidth: 620, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(item.text)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
+                    .frame(maxWidth: 620, alignment: .trailing)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         case .assistant:
             VStack(alignment: .leading, spacing: 4) {
                 MarkdownView(blocks: item.blocks)

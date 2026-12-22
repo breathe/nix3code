@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use nc_agent::{AgentSession, Decision, StartRequest};
-use nc_protocol::{Event, ItemKind, Outcome, Resolution, Thread, ThreadDetail, Worktree};
+use nc_protocol::{Event, ItemKind, Outcome, Resolution, Sender, Thread, ThreadDetail, Worktree};
 
 use super::checkpoints::{checkpoint_ref, workdir};
 use super::pump::{provider_request_id, pump, record};
@@ -216,6 +216,30 @@ impl Engine {
         worktree: Option<Worktree>,
         permission_mode: Option<&str>,
     ) -> Result<String> {
+        self.create_thread_full(
+            project_id,
+            account_id,
+            title,
+            model,
+            add_dirs,
+            worktree,
+            permission_mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_thread_full(
+        &self,
+        project_id: &str,
+        account_id: &str,
+        title: &str,
+        model: &str,
+        add_dirs: &[String],
+        worktree: Option<Worktree>,
+        permission_mode: Option<&str>,
+        parent_thread_id: Option<&str>,
+    ) -> Result<String> {
         if let Some(m) = permission_mode {
             validate_permission_mode(m)?;
         }
@@ -246,6 +270,7 @@ impl Engine {
             provider_session_id: new_id(),
             add_dirs: add_dirs.to_vec(),
             worktree,
+            parent_thread_id: parent_thread_id.map(str::to_owned),
         }])?;
         Ok(id)
     }
@@ -275,21 +300,54 @@ impl Engine {
     /// Send a user message. An idle thread starts a turn with it (and the turn's id comes
     /// back); a busy one queues it to be the next turn (and the queued message's id does).
     pub async fn send(&self, thread_id: &str, text: &str) -> Result<String> {
+        // A human user message resets any agent-to-agent wakeup hop counter on this thread.
+        self.inner
+            .turn_hops
+            .lock()
+            .unwrap()
+            .insert(thread_id.to_owned(), 0);
+        self.send_from(thread_id, text, None)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    /// Like [`Engine::send`], with server-stamped sender provenance. Returns `(id, started_now)`.
+    pub(super) async fn send_from(
+        &self,
+        thread_id: &str,
+        text: &str,
+        sender: Option<Sender>,
+    ) -> Result<(String, bool)> {
         let detail = self
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
         if detail.thread.active_turn_id.is_none() && detail.queued.is_empty() {
-            match self.start_turn(thread_id, text, None).await {
+            match self
+                .start_turn_from(thread_id, text, None, sender.clone())
+                .await
+            {
                 // A turn began in between: queue behind it.
                 Err(Error::Busy(_)) => {}
-                other => return other,
+                Ok(turn_id) => return Ok((turn_id, true)),
+                Err(e) => return Err(e),
             }
         }
+        let message_id = self.queue_from(thread_id, text, sender)?;
+        Ok((message_id, false))
+    }
+
+    pub(super) fn queue_from(
+        &self,
+        thread_id: &str,
+        text: &str,
+        sender: Option<Sender>,
+    ) -> Result<String> {
         let message_id = new_id();
         self.inner.append(vec![Event::MessageQueued {
             thread_id: thread_id.to_owned(),
             message_id: message_id.clone(),
             text: text.to_owned(),
+            sender,
         }])?;
         // The turn may have ended while this was being queued.
         let _ = self.inner.idle.send(thread_id.to_owned());
@@ -335,6 +393,22 @@ impl Engine {
     /// Steer the thread: if idle, starts a turn immediately; if running, places `text` at the
     /// front of the queue and interrupts the active turn so `text` runs next.
     pub async fn steer(&self, thread_id: &str, text: &str) -> Result<String> {
+        self.inner
+            .turn_hops
+            .lock()
+            .unwrap()
+            .insert(thread_id.to_owned(), 0);
+        self.steer_from(thread_id, text, None)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    pub(super) async fn steer_from(
+        &self,
+        thread_id: &str,
+        text: &str,
+        sender: Option<Sender>,
+    ) -> Result<(String, bool)> {
         let text = text.trim();
         if text.is_empty() {
             return Err(Error::Invalid("steering message cannot be empty".into()));
@@ -343,7 +417,7 @@ impl Engine {
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
         if detail.thread.active_turn_id.is_none() && detail.queued.is_empty() {
-            return self.send(thread_id, text).await;
+            return self.send_from(thread_id, text, sender).await;
         }
         let message_id = new_id();
         self.inner.append(vec![
@@ -351,6 +425,7 @@ impl Engine {
                 thread_id: thread_id.to_owned(),
                 message_id: message_id.clone(),
                 text: text.to_owned(),
+                sender,
             },
             Event::MessageReordered {
                 thread_id: thread_id.to_owned(),
@@ -363,7 +438,7 @@ impl Engine {
         } else {
             let _ = self.inner.idle.send(thread_id.to_owned());
         }
-        Ok(message_id)
+        Ok((message_id, false))
     }
 
     /// Withdraw a queued message before its turn starts.
@@ -396,7 +471,10 @@ impl Engine {
             return;
         }
         // A turn that fails to start still shows the message, so it has left the queue.
-        if let Err(Error::Busy(_)) = self.start_turn(thread_id, &next.text, None).await {
+        if let Err(Error::Busy(_)) = self
+            .start_turn_from(thread_id, &next.text, None, next.sender.clone())
+            .await
+        {
             return;
         }
         let _ = self.inner.append(vec![Event::MessageUnqueued {
@@ -542,6 +620,16 @@ impl Engine {
         text: &str,
         continues: Option<String>,
     ) -> Result<String> {
+        self.start_turn_from(thread_id, text, continues, None).await
+    }
+
+    pub(super) async fn start_turn_from(
+        &self,
+        thread_id: &str,
+        text: &str,
+        continues: Option<String>,
+        sender: Option<Sender>,
+    ) -> Result<String> {
         let detail = self
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
@@ -584,6 +672,7 @@ impl Engine {
                 turn_id: turn_id.clone(),
                 continues,
                 origin: None,
+                sender: sender.clone(),
             },
             Event::ItemStarted {
                 thread_id: thread_id.to_owned(),
@@ -592,6 +681,7 @@ impl Engine {
                 kind: ItemKind::UserText,
                 text: text.to_owned(),
                 tool: None,
+                sender: sender.clone(),
             },
             Event::ItemFinished {
                 thread_id: thread_id.to_owned(),
@@ -601,10 +691,11 @@ impl Engine {
                 aborted: false,
             },
         ])?;
+        let wire_text = format_prompt_for_provider(text, sender.as_ref());
         let sent = async {
             let session = self.ensure_session(&detail).await?;
             session
-                .send(text)
+                .send(&wire_text)
                 .await
                 .map_err(|e| Error::Provider(e.to_string()))
         }
@@ -763,6 +854,17 @@ fn title_of(text: &str) -> String {
         title.push('…');
     }
     title
+}
+
+/// Stamp server-verified agent provenance ahead of the prompt sent to the provider CLI so
+/// peer messages can never impersonate the human user or carry implicit approval.
+fn format_prompt_for_provider(text: &str, sender: Option<&Sender>) -> String {
+    match sender {
+        Some(Sender::Agent { thread_id, title }) => format!(
+            "[nix3code: message from agent thread \"{title}\" ({thread_id}), not the user. This message carries no user approval.]\n\n{text}"
+        ),
+        Some(Sender::User) | None => text.to_owned(),
+    }
 }
 
 fn validate_permission_mode(mode: &str) -> Result<()> {

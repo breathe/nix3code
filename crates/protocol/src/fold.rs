@@ -83,6 +83,7 @@ impl Shell {
                 provider_session_id,
                 add_dirs,
                 worktree,
+                parent_thread_id,
             } => self.threads.push(Thread {
                 id: thread_id.clone(),
                 project_id: project_id.clone(),
@@ -95,6 +96,7 @@ impl Shell {
                 provider_session_id: provider_session_id.clone(),
                 add_dirs: add_dirs.clone(),
                 worktree: worktree.clone(),
+                parent_thread_id: parent_thread_id.clone(),
                 pinned: false,
                 archived: false,
                 status: ThreadStatus::Idle,
@@ -188,6 +190,7 @@ impl ThreadDetail {
                 turn_id,
                 continues,
                 origin,
+                sender,
                 ..
             } => self.turns.push(Turn {
                 id: turn_id.clone(),
@@ -195,6 +198,7 @@ impl ThreadDetail {
                 status: TurnStatus::Running,
                 continues: continues.clone(),
                 origin: origin.clone(),
+                sender: sender.clone(),
                 cause: None,
                 error: None,
                 cost_usd: None,
@@ -209,6 +213,7 @@ impl ThreadDetail {
                 kind,
                 text,
                 tool,
+                sender,
                 ..
             } => self.items.push(Item {
                 id: item_id.clone(),
@@ -220,6 +225,7 @@ impl ThreadDetail {
                 tool: tool.clone(),
                 result: None,
                 is_error: false,
+                sender: sender.clone(),
             }),
             Event::ItemTextAppended { item_id, text, .. } => {
                 if let Some(i) = self.items.iter_mut().find(|i| i.id == *item_id) {
@@ -328,10 +334,14 @@ impl ThreadDetail {
                 }
             }
             Event::MessageQueued {
-                message_id, text, ..
+                message_id,
+                text,
+                sender,
+                ..
             } => self.queued.push(crate::QueuedMessage {
                 id: message_id.clone(),
                 text: text.clone(),
+                sender: sender.clone(),
             }),
             Event::MessageEdited {
                 message_id, text, ..

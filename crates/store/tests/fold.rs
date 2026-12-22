@@ -2,7 +2,8 @@
 //! any point, plus the events after it, gives the store's final state.
 
 use nc_protocol::{
-    Change, Checkpoint, Event, FileChange, ItemKind, Outcome, Resolution, ToolCall, Worktree,
+    Change, Checkpoint, Event, FileChange, ItemKind, Outcome, Resolution, Sender, ToolCall,
+    Worktree,
 };
 use nc_store::Store;
 use serde_json::json;
@@ -35,6 +36,7 @@ fn batches() -> Vec<Vec<Event>> {
             provider_session_id: "s".into(),
             add_dirs: vec![],
             worktree: None,
+            parent_thread_id: None,
         }],
         vec![Event::ThreadCreated {
             thread_id: "t2".into(),
@@ -50,6 +52,7 @@ fn batches() -> Vec<Vec<Event>> {
                 branch: "nix3code/two-abc123".into(),
                 base: "c0".into(),
             }),
+            parent_thread_id: Some(thread(T)),
         }],
         vec![Event::SessionBound {
             thread_id: thread(T),
@@ -61,6 +64,7 @@ fn batches() -> Vec<Vec<Event>> {
                 turn_id: "u1".into(),
                 continues: None,
                 origin: None,
+                sender: Some(Sender::User),
             },
             Event::ItemStarted {
                 thread_id: thread(T),
@@ -69,6 +73,7 @@ fn batches() -> Vec<Vec<Event>> {
                 kind: ItemKind::UserText,
                 text: "hi".into(),
                 tool: None,
+                sender: Some(Sender::User),
             },
             Event::ItemFinished {
                 thread_id: thread(T),
@@ -84,6 +89,7 @@ fn batches() -> Vec<Vec<Event>> {
                 kind: ItemKind::AssistantText,
                 text: String::new(),
                 tool: None,
+                sender: None,
             },
         ],
         vec![Event::ItemTextAppended {
@@ -115,6 +121,7 @@ fn batches() -> Vec<Vec<Event>> {
                     name: "Write".into(),
                     input: json!({}),
                 }),
+                sender: None,
             },
             Event::ItemFinished {
                 thread_id: thread(T),
@@ -161,6 +168,7 @@ fn batches() -> Vec<Vec<Event>> {
                 kind: ItemKind::AssistantText,
                 text: "partial".into(),
                 tool: None,
+                sender: None,
             },
         ],
         vec![Event::TurnEnded {
@@ -191,6 +199,10 @@ fn batches() -> Vec<Vec<Event>> {
             turn_id: "u2".into(),
             continues: Some("u1".into()),
             origin: None,
+            sender: Some(Sender::Agent {
+                thread_id: "t2".into(),
+                title: "two".into(),
+            }),
         }],
         vec![Event::DomainSet {
             domain_id: "d1".into(),
