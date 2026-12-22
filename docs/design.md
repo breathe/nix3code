@@ -93,36 +93,42 @@ flowchart LR
   thread, reading sibling threads, requesting a secret from the user, or invoking typed
   workspace/Provable boundary tools), the server mints a short-lived Biscuit token attenuated
   to the specific run/thread and exposes an authenticated local MCP endpoint.
-- **Declarative shell observation, confinement & capability grants.** Rather than fighting
-  each provider CLI's separate sandbox and hook format (where macOS Seatbelt cannot nest
-  Provable's confinement and vendor sandboxes may block `/nix/store`, the Nix daemon, or
-  `.git` writes), `nc-server` splits execution into two tiers and governs both through the
-  same trust model:
-  - *Declarative devShell outside the sandbox:* For flakes with a `devShell`, `nc-server`
-    realizes the environment on the host via `provable shell-env` (refusing shells with a
-    `shellHook`). Because Provable caches evaluation against tracked files, overhead is
-    milliseconds on unchanged turns and paid only when tracked Nix declarations change.
-  - *Inner dev loop (confined, Nix-aware):* Routine workspace commands (`cargo`, `rustc`,
-    `rustfmt`, `nixfmt`, local scripts) run with that resolved environment inside a
-    Nix-aware OS sandbox (macOS Seatbelt / Linux namespaces: read-only `/nix/store`,
-    writable workspace/scratch/target, no Nix daemon socket, no host home/credentials, no
-    network), exposed via a typed `dev_run` MCP tool (or inside a provider's native sandbox
-    where it permits read-only `/nix/store`).
-  - *Boundary operations (typed MCP tools, never nested):* Actions that legitimately need
-    host confinement, the Nix daemon, `.git` writes, or domain credentials — `provable_prove`,
-    `provable_admit`, and scoped `git_stage` / `git_commit` / `git_merge` — are exposed as
-    typed MCP tools with structured arguments (exact worktree, check names, or target name;
-    no raw shell strings or flag smuggling such as `--force` or hook overrides). Provable
-    runs on the host under its own full confinement rather than nested inside an agent
-    sandbox.
-  - *Scoped Biscuit capability grants:* Users can grant time- and scope-bounded Biscuit
-    capabilities (for example, `provable.prove`, `provable.admit(target="main")`, and
-    `git.commit` on repository `nix3code` for a session or hours) via a user-signed command,
-    never from repo-committed hooks or agent-writable files. `nc-trust` checks each typed
-    MCP call against the grant and skips prompting across all providers and restarts while
-    work stays within scope. Anything outside the grant fails closed to an exact-action
-    approval, and a grant never confers domain credentials or releases Provable's own
-    key-signed holds or root approvals.
+- **Declarative shell observation, confinement & native review.** Agents keep a full
+  general-purpose Unix shell (pipelines, scripts, compilers, debuggers, profilers, normal
+  `git` inside the thread's worktree) rather than replacing ordinary dev tools with bespoke
+  command wrappers. Security is split into three distinct layers:
+  1. *Confinement & grants bound what is possible:* For flakes with a `devShell`,
+     `nc-server` realizes the environment on the host via `provable shell-env` (refusing
+     `shellHook`; cached against tracked files in milliseconds so Nix re-evaluates only when
+     tracked declarations move). The resolved environment is treated as untrusted agent data
+     and injected **only** into the agent's Nix-aware OS sandbox (macOS Seatbelt / Linux
+     namespaces: read-only `/nix/store`, writable thread worktree and isolated scratch/target
+     dirs, zero ambient credentials, no writes to `.provable/` or `~/.cache/provable`, and
+     domain-scoped network/Nix rules distinguishing trusted personal OSS from unfamiliar or
+     sensitive workspaces). Host-side tools (`provable`, server-side `git`) run from
+     server-fixed store paths, never inherit the workspace's resolved devShell env, and
+     ignore checkout-local `.git/hooks` and `core.fsmonitor`; because Git and Nix still
+     honour other `.git/config` keys (`core.sshCommand`, `credential.helper`, filters, URL
+     rewrites), `.git/config` stays out of agent write reach (or host operations run from a
+     commit ID in a host-owned checkout).
+  2. *Each harness's native reviewer evaluates contextual appropriateness:* `nix3code`
+     exposes first-class native `auto` mode across providers — Claude's Auto classifier
+     (gated by model `supportsAutoMode`), Codex's `on-request` + `auto_review` guardian
+     subagent + `workspace-write`, and Antigravity's native ACP `auto` mode — while keeping
+     full access / `bypassPermissions` as a separate explicit choice. If a provider or model
+     cannot honor native `auto`, `nix3code` surfaces that unavailability clearly and keeps a
+     conservative fallback without silently emulating it. Blanket allowlists, hook
+     auto-approvals, or MCP paths must never silently bypass a provider's native reviewer or
+     override a denial.
+  3. *The human resolves escalations and grants additional authority:* Reviewer escalations,
+     explicit denial overrides, authority expansions (including any check in `flake.nix`
+     whose `host`, `network`, or `borrows` declaration changed since the last admitted
+     commit), cross-domain access, and Provable's hardware-touched holds/root approvals
+     always go to the human. Typed MCP tools are reserved for high-authority transitions
+     where structure adds clear value — secrets (`request_secret`), publication/deployment
+     (`provable_admit` pinned to an explicit `--rev <commit>`), delegation, and revocable,
+     time- and resource-scoped Biscuit capability grants (checked against a live server
+     revocation list on every call, never read from repo-committed or agent-writable files).
 
 ## Durability, worktrees & turn checkpoints
 
