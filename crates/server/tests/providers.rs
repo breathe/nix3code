@@ -77,6 +77,7 @@ impl Provider for FakeClaudeProvider {
             id: "haiku".into(),
             name: "Haiku".into(),
             description: "Fast".into(),
+            supports_auto_mode: Some(true),
         }]
     }
 
@@ -138,6 +139,7 @@ impl Provider for FakeAcpProvider {
             id: "gemini-4-neon".into(),
             name: "Gemini 4 Neon".into(),
             description: "Reasoning".into(),
+            supports_auto_mode: Some(true),
         }]
     }
 
@@ -772,5 +774,194 @@ async fn codex_engine_handles_streaming_approvals_refusal_interrupt_and_crash_re
         codex.seen_resumes.lock().unwrap().as_slice(),
         &["codex-thread-99"]
     );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn engine_accepts_auto_mode_and_records_conservative_fallback_visibly() {
+    let dir = tmp("auto-fallback");
+    let home = dir.join("home");
+    let project = dir.join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+
+    // Fake Codex provider that downgrades auto_review -> user to exercise end-to-end fallback.
+    struct DowngradingCodexProvider;
+
+    impl Provider for DowngradingCodexProvider {
+        fn kind(&self) -> &'static str {
+            "codex"
+        }
+        fn name(&self) -> &'static str {
+            "Codex"
+        }
+        fn default_model(&self) -> &'static str {
+            "default"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            nc_codex::provider::default_models()
+        }
+        fn start(&self, req: StartRequest) -> BoxFuture<'_, AgentResult<StartedSession>> {
+            Box::pin(async move {
+                let (client_in, peer_in) = tokio::io::duplex(64 * 1024);
+                let (peer_out, client_out) = tokio::io::duplex(64 * 1024);
+                let transport = Transport {
+                    stdin: Box::new(client_in),
+                    stdout: Box::new(client_out),
+                    stderr: None,
+                    child: None,
+                };
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(peer_in);
+                    let mut writer = peer_out;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap() == 0 {
+                            break;
+                        }
+                        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                        let method = msg["method"].as_str().unwrap_or("");
+                        let id = msg.get("id").cloned();
+                        match method {
+                            "initialize" => {
+                                let out = json!({
+                                    "id": id.unwrap(),
+                                    "result": { "userAgent": "codex/0.179.0" }
+                                });
+                                writer
+                                    .write_all(format!("{out}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                            "initialized" => {}
+                            "thread/start" => {
+                                let out = json!({
+                                    "id": id.unwrap(),
+                                    "result": {
+                                        "approvalPolicy": "on-request",
+                                        "approvalsReviewer": "user",
+                                        "cwd": msg["params"]["cwd"],
+                                        "model": "gpt-5.4",
+                                        "modelProvider": "openai",
+                                        "sandbox": "workspace-write",
+                                        "thread": { "id": "codex-auto-fallback" }
+                                    }
+                                });
+                                writer
+                                    .write_all(format!("{out}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                            "turn/start" => {
+                                assert_eq!(msg["params"]["approvalPolicy"], "untrusted");
+                                assert_eq!(msg["params"]["approvalsReviewer"], "user");
+                                for ev in [
+                                    json!({
+                                        "id": id.unwrap(),
+                                        "result": { "turn": { "id": "t1", "status": "inProgress", "items": [], "error": null } }
+                                    }),
+                                    json!({
+                                        "method": "item/completed",
+                                        "params": {
+                                            "threadId": "codex-auto-fallback",
+                                            "turnId": "t1",
+                                            "item": { "type": "agentMessage", "id": "m1", "text": "ok" }
+                                        }
+                                    }),
+                                    json!({
+                                        "method": "turn/completed",
+                                        "params": {
+                                            "threadId": "codex-auto-fallback",
+                                            "turn": { "id": "t1", "status": "completed", "items": [], "error": null }
+                                        }
+                                    }),
+                                ] {
+                                    writer
+                                        .write_all(format!("{ev}\n").as_bytes())
+                                        .await
+                                        .unwrap();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let opts = nc_codex::SessionOptions {
+                    cwd: req.cwd,
+                    add_dirs: req.add_dirs,
+                    model: req.model,
+                    permission_mode: req.permission_mode,
+                    resume_session_id: req.resume.then_some(req.session_id),
+                    client_name: "nix3code".into(),
+                    mcp_servers: req.mcp_servers,
+                };
+                let (session, rx) = nc_codex::CodexSession::start(transport, opts, None).await?;
+                Ok((Arc::new(session) as Arc<dyn AgentSession>, rx))
+            })
+        }
+        fn check_auth<'a>(
+            &'a self,
+            _config_dir: &'a Path,
+            _env: &'a [(String, String)],
+        ) -> BoxFuture<'a, AgentResult<Option<AuthStatus>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn start_login<'a>(
+            &'a self,
+            _config_dir: &'a Path,
+            _env: &'a [(String, String)],
+        ) -> BoxFuture<'a, AgentResult<LoginHandle>> {
+            Box::pin(async { Err(nc_agent::Error::Refused("fake".into())) })
+        }
+    }
+
+    let providers: Vec<Arc<dyn Provider>> = vec![Arc::new(DowngradingCodexProvider)];
+    let engine = Engine::open_with_providers(config(home), providers).unwrap();
+
+    let account = engine
+        .add_account_for("codex", "Codex", None, None)
+        .unwrap();
+    let (thread, _) = engine
+        .start_thread_with_mode(
+            &project,
+            &[],
+            &account,
+            "default",
+            "hello",
+            false,
+            Some("auto"),
+        )
+        .await
+        .unwrap();
+
+    let detail = wait_for(&engine, &thread, |d| {
+        d.turns.len() == 1 && d.turns[0].status == TurnStatus::Completed
+    })
+    .await;
+
+    // Server visibly downgraded the thread's persisted mode back to conservative default.
+    assert_eq!(detail.thread.permission_mode, "default");
+    assert!(detail.items.iter().any(|i| {
+        i.kind == ItemKind::ToolCall
+            && i.tool.as_ref().is_some_and(|t| t.name == "PermissionMode")
+            && i.is_error
+    }));
+
+    // Explicit separate bypassPermissions is accepted by set_thread_mode while invalid modes fail.
+    engine
+        .set_thread_mode(&thread, "bypassPermissions")
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .thread(&thread)
+            .unwrap()
+            .unwrap()
+            .thread
+            .permission_mode,
+        "bypassPermissions"
+    );
+    assert!(engine.set_thread_mode(&thread, "bogus").await.is_err());
+
     engine.shutdown().await;
 }

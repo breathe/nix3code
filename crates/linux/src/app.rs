@@ -1228,17 +1228,28 @@ impl App {
         .spacing(8)
         .align_y(iced::Alignment::Center);
 
-        for mode in ["plan", "default", "acceptEdits"] {
+        for (mode, label) in [
+            ("plan", "plan"),
+            ("default", "default"),
+            ("acceptEdits", "acceptEdits"),
+            ("auto", "auto"),
+            ("bypassPermissions", "full access"),
+        ] {
             let active = thread.info.permission_mode == mode;
+            let style = if active {
+                if mode == "bypassPermissions" {
+                    button::danger
+                } else {
+                    button::primary
+                }
+            } else {
+                button::secondary
+            };
             header = header.push(
-                button(text(mode).size(10))
+                button(text(label).size(10))
                     .on_press(Message::SetPermissionMode(mode.into()))
                     .padding([3, 7])
-                    .style(if active {
-                        button::primary
-                    } else {
-                        button::secondary
-                    }),
+                    .style(style),
             );
         }
 
@@ -1489,7 +1500,7 @@ impl App {
                         .size(12),
                     row![
                         text_input(
-                            "Permission mode (default/plan/acceptEdits)",
+                            "Permission mode (plan/default/acceptEdits/auto/bypassPermissions)",
                             permission_mode
                         )
                         .on_input(Message::NewThreadModeChanged)

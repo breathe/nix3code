@@ -64,6 +64,7 @@ impl Provider for ClaudeProvider {
                 id: m.id,
                 name: m.name,
                 description: m.description,
+                supports_auto_mode: m.supports_auto_mode,
             })
             .collect()
     }
@@ -71,6 +72,8 @@ impl Provider for ClaudeProvider {
     fn start(&self, req: StartRequest) -> BoxFuture<'_, Result<StartedSession>> {
         let claude = self.claude.clone();
         Box::pin(async move {
+            let requested_mode = req.permission_mode.clone();
+            let requested_model = req.model.clone();
             let spawn = SpawnConfig {
                 claude,
                 cwd: req.cwd,
@@ -91,7 +94,8 @@ impl Provider for ClaudeProvider {
                 mcp_servers: req.mcp_servers,
             };
             let transport = spawn.spawn()?;
-            let (session, rx, _init) = Session::start(transport, None).await?;
+            let (session, rx, _init) =
+                Session::start_for_mode(transport, &requested_mode, &requested_model, None).await?;
             Ok((Arc::new(session) as Arc<dyn AgentSession>, rx))
         })
     }

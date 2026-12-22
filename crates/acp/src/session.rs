@@ -322,25 +322,103 @@ impl AcpSession {
             }
         }
 
+        let available_modes: Option<Vec<String>> = opened
+            .get("modes")
+            .and_then(|m| m.get("availableModes"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty());
+
         // Resume preserves the old mode. Explicitly reset even to default, and never
         // expose a session to the engine if the provider refused the requested policy.
-        let mode = match opts.permission_mode.as_str() {
-            "default" => "default",
-            "plan" => "plan",
-            "acceptEdits" => "accept-edits",
+        // For native `"auto"`, if the ACP agent does not advertise or refuses it, fall back
+        // conservatively to `"default"` and surface the fallback clearly rather than emulating.
+        let mut fallback_reason: Option<String> = None;
+        match opts.permission_mode.as_str() {
+            "default" | "plan" | "acceptEdits" => {
+                let mode = match opts.permission_mode.as_str() {
+                    "default" => "default",
+                    "plan" => "plan",
+                    _ => "accept-edits",
+                };
+                session
+                    .request(
+                        "session/set_mode",
+                        json!({ "sessionId": session_id, "modeId": mode }),
+                        Some(STARTUP_TIMEOUT),
+                    )
+                    .await?;
+            }
+            "auto" => {
+                let advertised = available_modes
+                    .as_ref()
+                    .is_none_or(|ms| ms.iter().any(|m| m == "auto"));
+                if !advertised {
+                    session
+                        .request(
+                            "session/set_mode",
+                            json!({ "sessionId": session_id, "modeId": "default" }),
+                            Some(STARTUP_TIMEOUT),
+                        )
+                        .await?;
+                    fallback_reason = Some(format!(
+                        "ACP provider did not advertise native auto mode (available: {}); fell back to conservative default mode",
+                        available_modes.unwrap_or_default().join(", ")
+                    ));
+                } else if let Err(e) = session
+                    .request(
+                        "session/set_mode",
+                        json!({ "sessionId": session_id, "modeId": "auto" }),
+                        Some(STARTUP_TIMEOUT),
+                    )
+                    .await
+                {
+                    session
+                        .request(
+                            "session/set_mode",
+                            json!({ "sessionId": session_id, "modeId": "default" }),
+                            Some(STARTUP_TIMEOUT),
+                        )
+                        .await?;
+                    fallback_reason = Some(format!(
+                        "ACP provider refused native auto mode ({e}); fell back to conservative default mode"
+                    ));
+                }
+            }
+            "bypassPermissions" => {
+                const BYPASS_CANDIDATES: &[&str] =
+                    &["bypassPermissions", "bypass", "yolo", "turbo"];
+                let chosen = match &available_modes {
+                    Some(ms) => BYPASS_CANDIDATES
+                        .iter()
+                        .find(|cand| ms.iter().any(|m| m == *cand))
+                        .copied()
+                        .ok_or_else(|| {
+                            Error::Refused(format!(
+                                "ACP provider does not advertise a full-access/bypass mode (available: {})",
+                                ms.join(", ")
+                            ))
+                        })?,
+                    None => "bypass",
+                };
+                session
+                    .request(
+                        "session/set_mode",
+                        json!({ "sessionId": session_id, "modeId": chosen }),
+                        Some(STARTUP_TIMEOUT),
+                    )
+                    .await?;
+            }
             other => {
                 return Err(Error::Refused(format!(
                     "unsupported ACP permission mode {other:?}"
                 )));
             }
-        };
-        session
-            .request(
-                "session/set_mode",
-                json!({ "sessionId": session_id, "modeId": mode }),
-                Some(STARTUP_TIMEOUT),
-            )
-            .await?;
+        }
 
         let version = init["agentInfo"]["version"].as_str().map(str::to_owned);
         let _ = session.inner.events.send(Event::Init {
@@ -350,6 +428,13 @@ impl AcpSession {
             version,
             capabilities: Vec::new(),
         });
+        if let Some(reason) = fallback_reason {
+            let _ = session.inner.events.send(Event::ModeFallback {
+                requested: "auto".into(),
+                effective: "default".into(),
+                reason,
+            });
+        }
 
         Ok((session, rx))
     }

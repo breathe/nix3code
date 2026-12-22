@@ -160,25 +160,41 @@ struct PermissionModeMenu: View {
     let disabled: Bool
     let onSelect: (String) -> Void
 
-    private static let modes: [(id: String, label: String, icon: String)] = [
+    private static let standardModes: [(id: String, label: String, icon: String)] = [
+        ("plan", "Plan", "map"),
         ("default", "Default", "shield"),
         ("acceptEdits", "Accept edits", "pencil.and.outline"),
-        ("plan", "Plan", "map"),
+        ("auto", "Auto", "sparkles"),
     ]
 
+    private static let bypassMode: (id: String, label: String, icon: String) = (
+        "bypassPermissions", "Full access", "exclamationmark.shield"
+    )
+
+    private static let allModes: [(id: String, label: String, icon: String)] =
+        standardModes + [bypassMode]
+
     private var current: (id: String, label: String, icon: String) {
-        Self.modes.first { $0.id == mode } ?? Self.modes[0]
+        Self.allModes.first { $0.id == mode } ?? Self.standardModes[1]
     }
 
     var body: some View {
         Menu {
-            ForEach(Self.modes, id: \.id) { m in
+            ForEach(Self.standardModes, id: \.id) { m in
                 Button { onSelect(m.id) } label: {
                     if m.id == mode {
                         Label(m.label, systemImage: "checkmark")
                     } else {
                         Label(m.label, systemImage: m.icon)
                     }
+                }
+            }
+            Divider()
+            Button { onSelect(Self.bypassMode.id) } label: {
+                if Self.bypassMode.id == mode {
+                    Label(Self.bypassMode.label, systemImage: "checkmark")
+                } else {
+                    Label(Self.bypassMode.label, systemImage: Self.bypassMode.icon)
                 }
             }
         } label: {
@@ -209,8 +225,15 @@ struct ThreadHeader: View {
                 Label(info.accountName, systemImage: "person.crop.circle")
                 Label(info.modelName, systemImage: "cpu")
                 if info.permissionMode != "default" {
-                    Label(info.permissionMode == "acceptEdits" ? "Accept edits" : "Plan", systemImage: info.permissionMode == "plan" ? "map" : "pencil.and.outline")
-                        .foregroundStyle(.tint)
+                    let badge: (String, String) = switch info.permissionMode {
+                    case "plan": ("Plan", "map")
+                    case "acceptEdits": ("Accept edits", "pencil.and.outline")
+                    case "auto": ("Auto", "sparkles")
+                    case "bypassPermissions": ("Full access", "exclamationmark.shield")
+                    default: (info.permissionMode, "shield")
+                    }
+                    Label(badge.0, systemImage: badge.1)
+                        .foregroundStyle(info.permissionMode == "bypassPermissions" ? Color.orange : Color.accentColor)
                 }
             }
             .fixedSize()

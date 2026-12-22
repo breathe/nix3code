@@ -146,6 +146,13 @@ pub enum Event {
     PermissionWithdrawn {
         id: String,
     },
+    /// The requested permission mode (e.g. native `"auto"`) was unavailable on this
+    /// provider/model/account, so the adapter fell back conservatively to `effective`.
+    ModeFallback {
+        requested: String,
+        effective: String,
+        reason: String,
+    },
     /// Background work (e.g. a command the model left running) finished and the provider
     /// is starting a turn of its own to tell the model.
     TaskNotification {
@@ -208,6 +215,9 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// Whether this model is known to support the provider's native Auto reviewer (`None`
+    /// when determined at session start, e.g. by account eligibility).
+    pub supports_auto_mode: Option<bool>,
 }
 
 /// Whether an account directory is currently signed in with its provider.

@@ -17,6 +17,8 @@ fn permission_rank(mode: &str) -> Result<u8> {
         "plan" => Ok(0),
         "default" => Ok(1),
         "acceptEdits" => Ok(2),
+        "auto" => Ok(3),
+        "bypassPermissions" => Ok(4),
         other => Err(Error::Invalid(format!("unknown permission mode {other:?}"))),
     }
 }
@@ -89,7 +91,7 @@ impl Engine {
 
     /// Launch a child thread delegated from `parent_thread_id` in the same project, account,
     /// and authorization domain. The child's permission mode may narrow the parent's mode,
-    /// never widen it (`plan` <= `default` <= `acceptEdits`).
+    /// never widen it (`plan` <= `default` <= `acceptEdits` <= `auto` <= `bypassPermissions`).
     pub async fn delegate_child_thread(
         &self,
         parent_thread_id: &str,

@@ -765,6 +765,7 @@ pub struct ModelView {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub supports_auto_mode: Option<bool>,
 }
 
 impl From<view::ModelView> for ModelView {
@@ -773,6 +774,7 @@ impl From<view::ModelView> for ModelView {
             id: v.id,
             name: v.name,
             description: v.description,
+            supports_auto_mode: v.supports_auto_mode,
         }
     }
 }

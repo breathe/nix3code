@@ -45,6 +45,18 @@ impl Session {
         t: Transport,
         tap: Option<Tap>,
     ) -> Result<(Session, mpsc::UnboundedReceiver<Event>, Value)> {
+        Self::start_for_mode(t, "default", "", tap).await
+    }
+
+    /// Like [`Session::start`], and when `requested_mode == "auto"` verifies that Claude's
+    /// `initialize` reply actually activated native Auto mode for `requested_model`. If Auto
+    /// is unavailable, switches conservatively to `"default"` and emits [`Event::ModeFallback`].
+    pub async fn start_for_mode(
+        t: Transport,
+        requested_mode: &str,
+        requested_model: &str,
+        tap: Option<Tap>,
+    ) -> Result<(Session, mpsc::UnboundedReceiver<Event>, Value)> {
         let inner = Arc::new(Inner {
             stdin: tokio::sync::Mutex::new(Some(t.stdin)),
             pending: Mutex::default(),
@@ -58,6 +70,7 @@ impl Session {
             tokio::spawn(read_stderr(stderr, tail.clone(), inner.tap.clone()));
         }
         let (tx, rx) = mpsc::unbounded_channel();
+        let fallback_tx = tx.clone();
         let reader = tokio::spawn(read_loop(inner.clone(), t.stdout, t.child, tail, tx));
         let session = Session {
             inner,
@@ -66,6 +79,19 @@ impl Session {
         let init = session
             .request(json!({ "subtype": "initialize", "hooks": {} }))
             .await?;
+
+        if requested_mode == "auto"
+            && let Some(reason) = claude_auto_unavailable(&init, requested_model)
+        {
+            if init.get("current_permission_mode").and_then(Value::as_str) != Some("default") {
+                session.set_permission_mode("default").await?;
+            }
+            let _ = fallback_tx.send(Event::ModeFallback {
+                requested: "auto".into(),
+                effective: "default".into(),
+                reason,
+            });
+        }
         Ok((session, rx, init))
     }
 
@@ -405,5 +431,219 @@ async fn read_stderr(
             t.pop_front();
         }
         t.push_back(line);
+    }
+}
+
+/// Returns a human-readable fallback reason when the caller requested native `"auto"` mode
+/// but Claude's `initialize` response indicates Auto is not active or unsupported by the model.
+fn claude_auto_unavailable(init: &Value, requested_model: &str) -> Option<String> {
+    if let Some(actual) = init.get("current_permission_mode").and_then(Value::as_str)
+        && actual != "auto"
+    {
+        return Some(format!(
+            "Claude Code started in {actual:?} instead of native auto mode; fell back to conservative default mode"
+        ));
+    }
+    if let Some(models) = init.get("models").and_then(Value::as_array)
+        && models.iter().any(|m| m.get("supportsAutoMode").is_some())
+    {
+        let target = if requested_model.is_empty() {
+            "default"
+        } else {
+            requested_model
+        };
+        if let Some(model) = models.iter().find(|m| {
+            m.get("value").and_then(Value::as_str) == Some(target)
+                || m.get("resolvedModel").and_then(Value::as_str) == Some(target)
+        }) && model.get("supportsAutoMode").and_then(Value::as_bool) != Some(true)
+        {
+            return Some(format!(
+                "Claude model {target:?} does not support native auto mode; fell back to conservative default mode"
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod auto_mode_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn fake_transport() -> (
+        Transport,
+        BufReader<tokio::io::DuplexStream>,
+        tokio::io::DuplexStream,
+    ) {
+        let (client_in, peer_out) = tokio::io::duplex(64 * 1024);
+        let (peer_in, client_out) = tokio::io::duplex(64 * 1024);
+        let transport = Transport {
+            stdin: Box::new(client_in),
+            stdout: Box::new(client_out),
+            stderr: None,
+            child: None,
+        };
+        (transport, BufReader::new(peer_out), peer_in)
+    }
+
+    async fn read_json(r: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        r.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn send_json(w: &mut tokio::io::DuplexStream, v: Value) {
+        let mut s = serde_json::to_string(&v).unwrap();
+        s.push('\n');
+        w.write_all(s.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_mode_active_when_confirmed_and_model_supports_it() {
+        let (transport, mut peer_r, mut peer_w) = fake_transport();
+        let peer = tokio::spawn(async move {
+            let req = read_json(&mut peer_r).await;
+            assert_eq!(req["request"]["subtype"], "initialize");
+            send_json(
+                &mut peer_w,
+                json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req["request_id"],
+                        "response": {
+                            "current_permission_mode": "auto",
+                            "models": [
+                                { "value": "default", "supportsAutoMode": true },
+                                { "value": "claude-haiku-4-5-20251001" }
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+            drop(peer_w);
+        });
+        let (session, mut rx, _) = Session::start_for_mode(transport, "auto", "default", None)
+            .await
+            .unwrap();
+        session.close().await;
+        peer.await.unwrap();
+        let mut saw_fallback = false;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, Event::ModeFallback { .. }) {
+                saw_fallback = true;
+            }
+        }
+        assert!(!saw_fallback);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_falls_back_when_model_lacks_supports_auto_mode() {
+        let (transport, mut peer_r, mut peer_w) = fake_transport();
+        let peer = tokio::spawn(async move {
+            let req = read_json(&mut peer_r).await;
+            assert_eq!(req["request"]["subtype"], "initialize");
+            send_json(
+                &mut peer_w,
+                json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req["request_id"],
+                        "response": {
+                            "current_permission_mode": "auto",
+                            "models": [
+                                { "value": "default", "supportsAutoMode": true },
+                                { "value": "claude-haiku-4-5-20251001" }
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+            // Expect explicit downgrade to conservative default mode.
+            let set = read_json(&mut peer_r).await;
+            assert_eq!(set["request"]["subtype"], "set_permission_mode");
+            assert_eq!(set["request"]["mode"], "default");
+            send_json(
+                &mut peer_w,
+                json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": set["request_id"],
+                        "response": {}
+                    }
+                }),
+            )
+            .await;
+            drop(peer_w);
+        });
+        let (session, mut rx, _) =
+            Session::start_for_mode(transport, "auto", "claude-haiku-4-5-20251001", None)
+                .await
+                .unwrap();
+        session.close().await;
+        peer.await.unwrap();
+        let mut fallbacks = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let Event::ModeFallback {
+                requested,
+                effective,
+                reason,
+            } = ev
+            {
+                fallbacks.push((requested, effective, reason));
+            }
+        }
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks[0].0, "auto");
+        assert_eq!(fallbacks[0].1, "default");
+        assert!(fallbacks[0].2.contains("claude-haiku-4-5-20251001"));
+    }
+
+    #[tokio::test]
+    async fn auto_mode_falls_back_when_cli_starts_in_default() {
+        let (transport, mut peer_r, mut peer_w) = fake_transport();
+        let peer = tokio::spawn(async move {
+            let req = read_json(&mut peer_r).await;
+            send_json(
+                &mut peer_w,
+                json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req["request_id"],
+                        "response": {
+                            "current_permission_mode": "default",
+                            "models": [{ "value": "default", "supportsAutoMode": true }]
+                        }
+                    }
+                }),
+            )
+            .await;
+            drop(peer_w);
+        });
+        let (session, mut rx, _) = Session::start_for_mode(transport, "auto", "default", None)
+            .await
+            .unwrap();
+        session.close().await;
+        peer.await.unwrap();
+        let mut saw_fallback = false;
+        while let Some(ev) = rx.recv().await {
+            if let Event::ModeFallback {
+                requested,
+                effective,
+                ..
+            } = ev
+            {
+                assert_eq!(requested, "auto");
+                assert_eq!(effective, "default");
+                saw_fallback = true;
+            }
+        }
+        assert!(saw_fallback);
     }
 }

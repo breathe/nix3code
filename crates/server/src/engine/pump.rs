@@ -137,6 +137,57 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Even
                 }
             }
         }
+        A::ModeFallback {
+            requested,
+            effective,
+            reason,
+        } => {
+            tracing::warn!(
+                thread = %thread_id,
+                requested = %requested,
+                effective = %effective,
+                reason = %reason,
+                "provider permission mode fell back conservatively"
+            );
+            let mut events = vec![Event::ThreadModeSet {
+                thread_id: tid(),
+                permission_mode: effective.clone(),
+            }];
+            if let Some(turn_id) = st.turn_id.clone() {
+                let item_id = new_id();
+                let tool_use_id = format!("{turn_id}/mode_fallback");
+                events.push(Event::ItemStarted {
+                    thread_id: tid(),
+                    turn_id,
+                    item_id: item_id.clone(),
+                    kind: ItemKind::ToolCall,
+                    text: String::new(),
+                    tool: Some(ToolCall {
+                        tool_use_id,
+                        name: "PermissionMode".into(),
+                        input: serde_json::json!({
+                            "summary": format!("{requested} unavailable → {effective}"),
+                            "requested": requested,
+                            "effective": effective,
+                        }),
+                    }),
+                });
+                events.push(Event::ItemFinished {
+                    thread_id: tid(),
+                    item_id: item_id.clone(),
+                    text: None,
+                    tool_input: None,
+                    aborted: false,
+                });
+                events.push(Event::ToolResultRecorded {
+                    thread_id: tid(),
+                    item_id,
+                    content: serde_json::Value::String(reason),
+                    is_error: true,
+                });
+            }
+            record(inner, events);
+        }
         A::TaskNotification { summary } => {
             // During a turn the model hears of it there; otherwise the agent starts a turn.
             if st.turn_id.is_none() {

@@ -27,7 +27,7 @@ pub struct SpawnConfig {
     /// is keyed by this exact string, so the caller always passes the same canonical form.
     pub config_dir: PathBuf,
     pub model: String,
-    /// `default`, `acceptEdits`, `plan` or `bypassPermissions`.
+    /// `plan`, `default`, `acceptEdits`, `auto`, or `bypassPermissions`.
     pub permission_mode: String,
     pub start: Start,
     /// The environment to start from (the server's captured login-shell environment).

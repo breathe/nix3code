@@ -122,6 +122,7 @@ impl Provider for LauncherClaudeProvider {
                 id: m.id,
                 name: m.name,
                 description: m.description,
+                supports_auto_mode: m.supports_auto_mode,
             })
             .collect()
     }
@@ -585,6 +586,7 @@ impl Engine {
                             id: m.id,
                             name: m.name,
                             description: m.description,
+                            supports_auto_mode: m.supports_auto_mode,
                         })
                         .collect(),
                 })

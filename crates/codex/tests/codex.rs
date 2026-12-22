@@ -105,6 +105,18 @@ async fn next_event(rx: &mut mpsc::UnboundedReceiver<Event>) -> Event {
         .expect("event stream closed")
 }
 
+async fn collect_until_turn_end(rx: &mut mpsc::UnboundedReceiver<Event>) -> Vec<Event> {
+    let mut out = Vec::new();
+    loop {
+        let ev = next_event(rx).await;
+        let done = matches!(ev, Event::TurnEnded(_));
+        out.push(ev);
+        if done {
+            return out;
+        }
+    }
+}
+
 #[tokio::test]
 async fn handshake_streamed_text_and_command_approval_allow() {
     let (transport, mut peer) = FakePeer::pair();
@@ -723,5 +735,237 @@ async fn resume_falls_back_to_thread_start_and_probe_auth_reads_account() {
         assert_eq!(status.signed_in, expected_signed_in);
         assert_eq!(status.email.as_deref(), expected_email);
         probe.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn auto_mode_uses_auto_review_and_preserves_guardian_decisions_and_denials() {
+    let (transport, mut peer) = FakePeer::pair();
+    let server = tokio::spawn(async move {
+        let init = peer.recv().await;
+        peer.send(json!({
+            "id": init["id"],
+            "result": { "userAgent": "codex/0.179.0", "codexHome": "/tmp", "platformFamily": "unix", "platformOs": "linux" }
+        }))
+        .await;
+        let _ = peer.recv().await; // initialized
+
+        let start = peer.recv().await;
+        assert_eq!(start["method"], "thread/start");
+        assert_eq!(start["params"]["approvalPolicy"], "on-request");
+        assert_eq!(start["params"]["sandbox"], "workspace-write");
+        assert_eq!(start["params"]["approvalsReviewer"], "auto_review");
+        peer.send(json!({
+            "id": start["id"],
+            "result": {
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "auto_review",
+                "cwd": "/tmp/repo",
+                "model": "gpt-5.4",
+                "modelProvider": "openai",
+                "sandbox": "workspace-write",
+                "thread": { "id": "auto-thread-1" }
+            }
+        }))
+        .await;
+
+        let turn = peer.recv().await;
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["approvalPolicy"], "on-request");
+        assert_eq!(turn["params"]["approvalsReviewer"], "auto_review");
+        peer.send(json!({
+            "id": turn["id"],
+            "result": { "turn": { "id": "t1", "status": "inProgress", "items": [], "error": null } }
+        }))
+        .await;
+
+        // Guardian approves one command and denies a risky push.
+        peer.send(json!({
+            "method": "item/autoApprovalReview/completed",
+            "params": {
+                "threadId": "auto-thread-1",
+                "turnId": "t1",
+                "reviewId": "r1",
+                "startedAtMs": 100,
+                "completedAtMs": 150,
+                "decisionSource": "agent",
+                "action": { "type": "command", "command": "cargo test", "cwd": "/tmp/repo", "source": "shell" },
+                "review": { "status": "approved", "riskLevel": "low", "rationale": "read-only test run" }
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "method": "item/autoApprovalReview/completed",
+            "params": {
+                "threadId": "auto-thread-1",
+                "turnId": "t1",
+                "reviewId": "r2",
+                "startedAtMs": 200,
+                "completedAtMs": 250,
+                "decisionSource": "agent",
+                "action": { "type": "command", "command": "git push --force", "cwd": "/tmp/repo", "source": "shell" },
+                "review": { "status": "denied", "riskLevel": "high", "rationale": "force push rewrites shared history" }
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": "auto-thread-1",
+                "turn": { "id": "t1", "status": "completed", "items": [], "error": null }
+            }
+        }))
+        .await;
+    });
+
+    let mut opts = default_opts();
+    opts.permission_mode = "auto".into();
+    let (session, mut rx) = CodexSession::start(transport, opts, None).await.unwrap();
+    session.send("test and push").await.unwrap();
+
+    let events = collect_until_turn_end(&mut rx).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ModeFallback { .. }))
+    );
+
+    let review_results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } if tool_use_id.starts_with("auto_review_") => Some((tool_use_id.as_str(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        review_results,
+        vec![("auto_review_r1", false), ("auto_review_r2", true)]
+    );
+
+    let Some(Event::TurnEnded(end)) = events.last() else {
+        panic!("expected TurnEnded");
+    };
+    assert_eq!(end.denials.len(), 1);
+    assert_eq!(end.denials[0]["reviewId"], "r2");
+    assert_eq!(end.denials[0]["status"], "denied");
+
+    session.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_mode_falls_back_conservatively_when_codex_downgrades_or_refuses_auto_review() {
+    // Case 1: Codex silently downgrades approvalsReviewer to "user" in thread/start reply.
+    {
+        let (transport, mut peer) = FakePeer::pair();
+        let server = tokio::spawn(async move {
+            let init = peer.recv().await;
+            peer.send(json!({ "id": init["id"], "result": { "userAgent": "codex/0.179.0" } }))
+                .await;
+            let _ = peer.recv().await; // initialized
+            let start = peer.recv().await;
+            assert_eq!(start["params"]["approvalsReviewer"], "auto_review");
+            peer.send(json!({
+                "id": start["id"],
+                "result": {
+                    "approvalPolicy": "on-request",
+                    "approvalsReviewer": "user",
+                    "cwd": "/tmp/repo",
+                    "model": "gpt-5.4",
+                    "modelProvider": "openai",
+                    "sandbox": "workspace-write",
+                    "thread": { "id": "downgraded-1" }
+                }
+            }))
+            .await;
+
+            // Subsequent turn/start must use conservative default ("untrusted" + "user").
+            let turn = peer.recv().await;
+            assert_eq!(turn["method"], "turn/start");
+            assert_eq!(turn["params"]["approvalPolicy"], "untrusted");
+            assert_eq!(turn["params"]["approvalsReviewer"], "user");
+            peer.send(json!({
+                "id": turn["id"],
+                "result": { "turn": { "id": "t1", "status": "inProgress", "items": [], "error": null } }
+            }))
+            .await;
+            peer.send(json!({
+                "method": "turn/completed",
+                "params": { "threadId": "downgraded-1", "turn": { "id": "t1", "status": "completed", "items": [], "error": null } }
+            }))
+            .await;
+        });
+
+        let mut opts = default_opts();
+        opts.permission_mode = "auto".into();
+        let (session, mut rx) = CodexSession::start(transport, opts, None).await.unwrap();
+        session.send("hi").await.unwrap();
+        let events = collect_until_turn_end(&mut rx).await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ModeFallback { requested, effective, .. }
+            if requested == "auto" && effective == "default"
+        )));
+        session.close().await;
+        server.await.unwrap();
+    }
+
+    // Case 2: Codex returns an RPC error on thread/start with auto_review -> retries with user.
+    {
+        let (transport, mut peer) = FakePeer::pair();
+        let server = tokio::spawn(async move {
+            let init = peer.recv().await;
+            peer.send(json!({ "id": init["id"], "result": { "userAgent": "codex/0.179.0" } }))
+                .await;
+            let _ = peer.recv().await; // initialized
+            let start1 = peer.recv().await;
+            assert_eq!(start1["params"]["approvalsReviewer"], "auto_review");
+            peer.send(json!({
+                "id": start1["id"],
+                "error": { "code": -32602, "message": "auto_review unavailable for account" }
+            }))
+            .await;
+            let start2 = peer.recv().await;
+            assert_eq!(start2["method"], "thread/start");
+            assert_eq!(start2["params"]["approvalPolicy"], "untrusted");
+            assert_eq!(start2["params"]["approvalsReviewer"], "user");
+            peer.send(json!({
+                "id": start2["id"],
+                "result": {
+                    "approvalPolicy": "untrusted",
+                    "approvalsReviewer": "user",
+                    "cwd": "/tmp/repo",
+                    "model": "gpt-5.4",
+                    "modelProvider": "openai",
+                    "sandbox": "workspace-write",
+                    "thread": { "id": "fallback-2" }
+                }
+            }))
+            .await;
+        });
+
+        let mut opts = default_opts();
+        opts.permission_mode = "auto".into();
+        let (session, mut rx) = CodexSession::start(transport, opts, None).await.unwrap();
+        let mut saw_fallback = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::ModeFallback {
+                requested,
+                effective,
+                ..
+            } = ev
+            {
+                assert_eq!(requested, "auto");
+                assert_eq!(effective, "default");
+                saw_fallback = true;
+            }
+        }
+        assert!(saw_fallback);
+        session.close().await;
+        server.await.unwrap();
     }
 }

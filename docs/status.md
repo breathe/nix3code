@@ -14,11 +14,18 @@ shrink to nothing.
 - **Linux TPM device key.** `nc-linux` persists a `0600` software P-256 device key under
   `~/.nix3code/linux-client/device.key` today; TPM-backed hardware signing on Linux is not
   wired yet.
-- **Server-managed Nix devShell, typed boundary MCP tools & Biscuit capability grants.**
-  Not built yet: server-side `provable shell-env` realization, Nix-aware confined `dev_run`,
-  typed `provable_prove` / `provable_admit` / scoped git MCP tools (avoiding nested
-  sandboxes), and persistent user-granted, time- and scope-bounded Biscuit capability grants
-  that skip prompts across providers while staying inside declared scope.
+- **First-class native `auto` permission mode.** Wired across `nc-protocol`, `nc-agent`,
+  `nc-claude`, `nc-codex`, `nc-acp`, `nc-server`, `nc-client`, `nc-ffi`, Iced, and SwiftUI
+  (with separate explicit `bypassPermissions`, honest unavailability fallback to `default`,
+  and Codex `item/autoApprovalReview/completed` + denial surfacing). Still missing: a UI
+  action to explicitly invoke Codex's `thread/approveGuardianDeniedAction` when the human
+  chooses to override a guardian denial.
+- **Server-managed Nix devShell, confinement & high-authority MCP grants.** Not built yet
+  (ordered after native `auto` mode): host-side `provable shell-env` injection into a
+  Nix-aware general-purpose shell sandbox (with `.provable/` isolation and host-side git
+  hook/config hardening), flake `host`/`network`/`borrows` declaration-diff checks, commit-
+  pinned `provable_admit`, and revocable, time- and resource-scoped Biscuit capability
+  grants.
 
 ## Daily-driver capabilities
 

@@ -145,21 +145,25 @@ pub fn default_models() -> Vec<ModelInfo> {
             id: "default".into(),
             name: "Default".into(),
             description: "Antigravity's default model".into(),
+            supports_auto_mode: Some(true),
         },
         ModelInfo {
             id: "gemini-4-neon".into(),
             name: "Gemini 4 Neon".into(),
             description: "High-capability reasoning and coding".into(),
+            supports_auto_mode: Some(true),
         },
         ModelInfo {
             id: "gemini-4-pro".into(),
             name: "Gemini 4 Pro".into(),
             description: "Balanced reasoning and coding".into(),
+            supports_auto_mode: Some(true),
         },
         ModelInfo {
             id: "gemini-4-flash".into(),
             name: "Gemini 4 Flash".into(),
             description: "Fast everyday tasks".into(),
+            supports_auto_mode: Some(true),
         },
     ]
 }

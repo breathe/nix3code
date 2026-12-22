@@ -236,7 +236,7 @@ pub mod ops {
         /// directory's repository has checked out.
         #[serde(default)]
         pub worktree: bool,
-        /// Permission/interaction mode (`"default"`, `"acceptEdits"`, `"plan"`).
+        /// Permission/interaction mode (`"plan"`, `"default"`, `"acceptEdits"`, `"auto"`, `"bypassPermissions"`).
         #[serde(default)]
         pub permission_mode: Option<String>,
     }
@@ -331,6 +331,8 @@ pub mod ops {
         pub id: String,
         pub name: String,
         pub description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub supports_auto_mode: Option<bool>,
     }
 
     /// The directories inside a directory on the server (`None`: the home directory), for
@@ -349,7 +351,7 @@ pub mod ops {
         pub dirs: Vec<String>,
     }
 
-    /// Change a thread's permission/interaction mode (`"default"`, `"acceptEdits"`, `"plan"`). → null
+    /// Change a thread's permission/interaction mode (`"plan"`, `"default"`, `"acceptEdits"`, `"auto"`, `"bypassPermissions"`). → null
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct ThreadModeSet {
         pub thread_id: String,

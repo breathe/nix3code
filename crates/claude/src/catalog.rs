@@ -15,6 +15,8 @@ pub struct Model {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(rename = "supportsAutoMode", default)]
+    pub supports_auto_mode: Option<bool>,
 }
 
 /// The CLI's own default choice.
@@ -46,7 +48,12 @@ mod tests {
     #[test]
     fn the_recording_lists_models_including_the_default_and_haiku() {
         let m = models();
-        assert!(m.iter().any(|m| m.id == DEFAULT_MODEL));
+        let default = m.iter().find(|m| m.id == DEFAULT_MODEL).unwrap();
+        assert_eq!(default.supports_auto_mode, Some(true));
         assert!(m.iter().any(|m| m.id == "haiku" && !m.name.is_empty()));
+        let haiku45 = m.iter().find(|m| m.id == "claude-haiku-4-5-20251001");
+        if let Some(h) = haiku45 {
+            assert_ne!(h.supports_auto_mode, Some(true));
+        }
     }
 }

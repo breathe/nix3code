@@ -346,7 +346,7 @@ fn tool_definitions() -> Value {
                     "task": { "type": "string" },
                     "title": { "type": "string" },
                     "worktree": { "type": "boolean" },
-                    "permission_mode": { "type": "string", "enum": ["plan", "default", "acceptEdits"] }
+                    "permission_mode": { "type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypassPermissions"] }
                 },
                 "required": ["task"]
             }

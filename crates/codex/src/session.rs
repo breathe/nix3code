@@ -38,18 +38,20 @@ pub struct SessionOptions {
     pub mcp_servers: Vec<McpServerConfig>,
 }
 
-/// Fail-closed mapping from nix3code's permission mode to Codex's `(approvalPolicy, sandbox)`.
+/// Fail-closed mapping from nix3code's permission mode to Codex's
+/// `(approvalPolicy, sandbox, approvalsReviewer)`.
 ///
-/// Nothing is auto-approved unless `bypassPermissions` is explicitly requested, and
-/// `approvalsReviewer` is always `"user"` so Codex's server-side `auto_review` never silently
-/// approves commands on the user's behalf.
-pub(crate) fn policy_for_mode(mode: &str) -> (&'static str, &'static str) {
+/// `"auto"` uses Codex's native `on-request` + `workspace-write` + `auto_review` guardian
+/// reviewer; `"bypassPermissions"` is a separate explicit choice. Every other mode keeps
+/// `approvalsReviewer = "user"` so nothing is auto-approved behind the user's back.
+pub(crate) fn policy_for_mode(mode: &str) -> (&'static str, &'static str, &'static str) {
     match mode {
-        "plan" => ("untrusted", "read-only"),
-        "acceptEdits" => ("on-request", "workspace-write"),
-        "bypassPermissions" => ("never", "danger-full-access"),
+        "plan" => ("untrusted", "read-only", "user"),
+        "acceptEdits" => ("on-request", "workspace-write", "user"),
+        "auto" => ("on-request", "workspace-write", "auto_review"),
+        "bypassPermissions" => ("never", "danger-full-access", "user"),
         // "default" and any unrecognized mode fail closed.
-        _ => ("untrusted", "workspace-write"),
+        _ => ("untrusted", "workspace-write", "user"),
     }
 }
 
@@ -407,6 +409,7 @@ struct Shared {
     child: tokio::sync::Mutex<Option<Child>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     session_id: Mutex<String>,
+    effective_mode: Mutex<String>,
     turn_errors: Mutex<Vec<String>>,
 }
 
@@ -441,6 +444,7 @@ impl CodexSession {
             child: tokio::sync::Mutex::new(transport.child),
             stderr_tail,
             session_id: Mutex::new(String::new()),
+            effective_mode: Mutex::new(opts.permission_mode.clone()),
             turn_errors: Mutex::default(),
         });
 
@@ -480,6 +484,7 @@ impl CodexSession {
             child: tokio::sync::Mutex::new(transport.child),
             stderr_tail,
             session_id: Mutex::new(String::new()),
+            effective_mode: Mutex::new("default".into()),
             turn_errors: Mutex::default(),
         });
         let reader_shared = shared.clone();
@@ -542,25 +547,45 @@ impl CodexSession {
         .await?;
         write_frame(&self.shared, &wire::notification("initialized", json!({}))).await?;
 
-        let (approval_policy, sandbox) = policy_for_mode(&self.opts.permission_mode);
+        let (approval_policy, sandbox, approvals_reviewer) =
+            policy_for_mode(&self.opts.permission_mode);
         let model = (!self.opts.model.is_empty() && self.opts.model != "default")
             .then_some(self.opts.model.as_str());
         let config = codex_config_overrides(&self.opts.mcp_servers, &self.opts.add_dirs);
 
-        let mut base = Map::new();
-        base.insert(
-            "cwd".into(),
-            Value::String(self.opts.cwd.to_string_lossy().into_owned()),
-        );
-        base.insert("approvalPolicy".into(), json!(approval_policy));
-        base.insert("approvalsReviewer".into(), json!("user"));
-        base.insert("sandbox".into(), json!(sandbox));
-        if let Some(m) = model {
-            base.insert("model".into(), json!(m));
-        }
-        if let Some(c) = config {
-            base.insert("config".into(), c);
-        }
+        let build_params = |policy: &str, sb: &str, reviewer: &str| {
+            let mut base = Map::new();
+            base.insert(
+                "cwd".into(),
+                Value::String(self.opts.cwd.to_string_lossy().into_owned()),
+            );
+            base.insert("approvalPolicy".into(), json!(policy));
+            base.insert("approvalsReviewer".into(), json!(reviewer));
+            base.insert("sandbox".into(), json!(sb));
+            if let Some(m) = model {
+                base.insert("model".into(), json!(m));
+            }
+            if let Some(c) = config.clone() {
+                base.insert("config".into(), c);
+            }
+            base
+        };
+
+        let base = build_params(approval_policy, sandbox, approvals_reviewer);
+        let mut fallback_reason: Option<String> = None;
+
+        let start_fresh = |params: Map<String, Value>| {
+            let shared = self.shared.clone();
+            async move {
+                rpc_call(
+                    &shared,
+                    "thread/start",
+                    Value::Object(params),
+                    STARTUP_TIMEOUT,
+                )
+                .await
+            }
+        };
 
         let thread_res = if let Some(resume_id) = &self.opts.resume_session_id {
             let mut resume_params = base.clone();
@@ -580,24 +605,47 @@ impl CodexSession {
                         error = %e,
                         "codex thread/resume failed; falling back to thread/start"
                     );
-                    rpc_call(
-                        &self.shared,
-                        "thread/start",
-                        Value::Object(base),
-                        STARTUP_TIMEOUT,
-                    )
-                    .await?
+                    match start_fresh(base).await {
+                        Ok(v) => v,
+                        Err(e) if self.opts.permission_mode == "auto" => {
+                            let (fp, fs, fr) = policy_for_mode("default");
+                            let v = start_fresh(build_params(fp, fs, fr)).await?;
+                            *self.shared.effective_mode.lock().unwrap() = "default".into();
+                            fallback_reason = Some(format!(
+                                "Codex refused native auto_review ({e}); fell back to conservative default mode"
+                            ));
+                            v
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         } else {
-            rpc_call(
-                &self.shared,
-                "thread/start",
-                Value::Object(base),
-                STARTUP_TIMEOUT,
-            )
-            .await?
+            match start_fresh(base).await {
+                Ok(v) => v,
+                Err(e) if self.opts.permission_mode == "auto" => {
+                    let (fp, fs, fr) = policy_for_mode("default");
+                    let v = start_fresh(build_params(fp, fs, fr)).await?;
+                    *self.shared.effective_mode.lock().unwrap() = "default".into();
+                    fallback_reason = Some(format!(
+                        "Codex refused native auto_review ({e}); fell back to conservative default mode"
+                    ));
+                    v
+                }
+                Err(e) => return Err(e),
+            }
         };
+
+        if self.opts.permission_mode == "auto"
+            && fallback_reason.is_none()
+            && let Some(actual) = thread_res.get("approvalsReviewer").and_then(Value::as_str)
+            && !matches!(actual, "auto_review" | "guardian_subagent")
+        {
+            *self.shared.effective_mode.lock().unwrap() = "default".into();
+            fallback_reason = Some(format!(
+                "Codex session used approvalsReviewer={actual:?} instead of auto_review; fell back to conservative default mode"
+            ));
+        }
 
         let thread_id = thread_res["thread"]["id"]
             .as_str()
@@ -618,6 +666,13 @@ impl CodexSession {
             version,
             capabilities: vec!["codex-app-server".into()],
         });
+        if let Some(reason) = fallback_reason {
+            let _ = self.shared.events.send(Event::ModeFallback {
+                requested: "auto".into(),
+                effective: "default".into(),
+                reason,
+            });
+        }
         Ok(())
     }
 
@@ -633,7 +688,8 @@ impl AgentSession for CodexSession {
             if thread_id.is_empty() {
                 return Err(Error::Closed);
             }
-            let (approval_policy, _) = policy_for_mode(&self.opts.permission_mode);
+            let effective_mode = self.shared.effective_mode.lock().unwrap().clone();
+            let (approval_policy, _, approvals_reviewer) = policy_for_mode(&effective_mode);
             let mut params = Map::new();
             params.insert("threadId".into(), json!(thread_id));
             params.insert(
@@ -644,7 +700,7 @@ impl AgentSession for CodexSession {
                 }]),
             );
             params.insert("approvalPolicy".into(), json!(approval_policy));
-            params.insert("approvalsReviewer".into(), json!("user"));
+            params.insert("approvalsReviewer".into(), json!(approvals_reviewer));
             params.insert(
                 "cwd".into(),
                 Value::String(self.opts.cwd.to_string_lossy().into_owned()),
@@ -1278,6 +1334,79 @@ fn handle_notification(shared: &Shared, method: &str, params: Value) {
                 }
                 _ => {}
             }
+        }
+        "item/autoApprovalReview/started" => {
+            let review_id = params["reviewId"].as_str().unwrap_or("");
+            tracing::debug!(review_id = %review_id, "codex auto_review started");
+        }
+        "item/autoApprovalReview/completed" => {
+            let review_id = params["reviewId"].as_str().unwrap_or("review");
+            let review = &params["review"];
+            let status = review["status"].as_str().unwrap_or("unknown");
+            let risk_level = review["riskLevel"].as_str();
+            let rationale = review["rationale"].as_str();
+            let action = params.get("action").cloned().unwrap_or(Value::Null);
+            let is_error = status != "approved";
+            let summary = match risk_level {
+                Some(risk) => format!("{status} (risk: {risk})"),
+                None => status.to_owned(),
+            };
+            let tool_id = format!("auto_review_{review_id}");
+            let input = json!({
+                "summary": summary,
+                "status": status,
+                "riskLevel": risk_level,
+                "action": action,
+            });
+            let output = json!({
+                "status": status,
+                "riskLevel": risk_level,
+                "rationale": rationale,
+            });
+            let mut s = shared.stream.lock().unwrap();
+            s.finish_tool(
+                &shared.events,
+                &tool_id,
+                "AutoReview".into(),
+                input,
+                output,
+                is_error,
+            );
+            if is_error {
+                s.denials.push(json!({
+                    "reviewer": "auto_review",
+                    "reviewId": review_id,
+                    "status": status,
+                    "riskLevel": risk_level,
+                    "rationale": rationale,
+                    "action": action,
+                }));
+            }
+        }
+        "guardianWarning" => {
+            let message = params["message"].as_str().unwrap_or("Guardian warning");
+            let mut s = shared.stream.lock().unwrap();
+            let tool_id = format!("guardian_warning_{}", s.next_block);
+            s.finish_tool(
+                &shared.events,
+                &tool_id,
+                "AutoReview".into(),
+                json!({ "summary": "Guardian warning" }),
+                Value::String(message.to_owned()),
+                true,
+            );
+        }
+        "autoApprovalReview/strictReviewRequired" => {
+            let mut s = shared.stream.lock().unwrap();
+            let tool_id = format!("strict_review_{}", s.next_block);
+            s.finish_tool(
+                &shared.events,
+                &tool_id,
+                "AutoReview".into(),
+                json!({ "summary": "Strict review required" }),
+                params,
+                true,
+            );
         }
         "error" => {
             let will_retry = params["willRetry"].as_bool().unwrap_or(false);

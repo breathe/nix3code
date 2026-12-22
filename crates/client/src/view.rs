@@ -141,6 +141,7 @@ pub struct ModelView {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub supports_auto_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -206,7 +207,7 @@ pub struct NewThread {
     pub text: String,
     /// In a git worktree of its own, on a new branch.
     pub worktree: bool,
-    /// `"default"`, `"acceptEdits"`, or `"plan"`.
+    /// `"plan"`, `"default"`, `"acceptEdits"`, `"auto"`, or `"bypassPermissions"`.
     pub permission_mode: String,
 }
 
@@ -224,7 +225,7 @@ pub struct ThreadInfo {
     pub model: String,
     /// "Haiku 5.5", or the model's id when the catalog doesn't know it.
     pub model_name: String,
-    /// `"default"`, `"acceptEdits"`, or `"plan"`.
+    /// `"plan"`, `"default"`, `"acceptEdits"`, `"auto"`, or `"bypassPermissions"`.
     pub permission_mode: String,
     /// The branch of the thread's own worktree, when it has one.
     pub branch: Option<String>,
@@ -671,6 +672,7 @@ pub fn catalog_view(c: &ops::CatalogReply) -> CatalogView {
                         id: m.id.clone(),
                         name: m.name.clone(),
                         description: m.description.clone(),
+                        supports_auto_mode: m.supports_auto_mode,
                     })
                     .collect(),
             })
@@ -1019,6 +1021,7 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
         "WebFetch" => field("url"),
         "WebSearch" => field("query"),
         "Task" | "Agent" => field("description"),
+        "AutoReview" | "PermissionMode" => field("summary"),
         _ => None,
     }
     .or_else(|| {
@@ -1260,6 +1263,11 @@ const SLASH_CATALOG: &[(&str, &str, &str)] = &[
         "/accept-edits",
         "Auto-accept file edits on this thread",
     ),
+    (
+        "/auto",
+        "/auto",
+        "Switch thread to native Auto safety-reviewed mode",
+    ),
     ("/title", "/title <name>", "Rename this thread"),
     ("/pin", "/pin", "Pin this thread to the top of the sidebar"),
     ("/unpin", "/unpin", "Unpin this thread"),
@@ -1304,6 +1312,9 @@ pub fn parse_slash_command(input: &str) -> Option<SlashAction> {
         }),
         "/accept-edits" if arg.is_empty() => Some(SlashAction::SetMode {
             mode: "acceptEdits".into(),
+        }),
+        "/auto" if arg.is_empty() => Some(SlashAction::SetMode {
+            mode: "auto".into(),
         }),
         "/title" if !arg.is_empty() => Some(SlashAction::Rename {
             title: arg.to_owned(),
@@ -1430,6 +1441,23 @@ mod tests {
             Some(SlashAction::SetMode {
                 mode: "plan".into()
             })
+        );
+        assert_eq!(
+            parse_slash_command("/auto"),
+            Some(SlashAction::SetMode {
+                mode: "auto".into()
+            })
+        );
+        assert_eq!(
+            tool_summary("AutoReview", &json!({ "summary": "denied (risk: high)" })),
+            "denied (risk: high)"
+        );
+        assert_eq!(
+            tool_summary(
+                "PermissionMode",
+                &json!({ "summary": "auto unavailable → default" })
+            ),
+            "auto unavailable → default"
         );
         assert_eq!(
             parse_slash_command("/title  Fix PTY scrollback "),

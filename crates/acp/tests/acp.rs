@@ -409,3 +409,140 @@ async fn resume_applies_requested_mode_and_fails_closed_on_refusal() {
         assert_eq!(result.is_err(), refused);
     }
 }
+
+#[tokio::test]
+async fn auto_mode_uses_native_auto_and_falls_back_conservatively_when_unavailable() {
+    // 1. Advertises "auto" -> sets "auto" cleanly, no fallback.
+    {
+        let (transport, mut fake) = FakeAcp::new();
+        let server = tokio::spawn(async move {
+            for method in ["initialize", "authenticate"] {
+                let req = fake.read_msg().await;
+                assert_eq!(req["method"], method);
+                fake.send_msg(wire::response_ok(req["id"].clone(), json!({})))
+                    .await;
+            }
+            let new = fake.read_msg().await;
+            assert_eq!(new["method"], "session/new");
+            fake.send_msg(wire::response_ok(
+                new["id"].clone(),
+                json!({
+                    "sessionId": "s-auto",
+                    "modes": {
+                        "currentModeId": "default",
+                        "availableModes": [
+                            { "id": "default", "name": "Default" },
+                            { "id": "auto", "name": "Auto" }
+                        ]
+                    }
+                }),
+            ))
+            .await;
+            let mode = fake.read_msg().await;
+            assert_eq!(mode["method"], "session/set_mode");
+            assert_eq!(mode["params"]["modeId"], "auto");
+            fake.send_msg(wire::response_ok(mode["id"].clone(), json!({})))
+                .await;
+        });
+        let mut options = opts(None);
+        options.permission_mode = "auto".into();
+        let (session, mut rx) = AcpSession::start(transport, options, None).await.unwrap();
+        let mut saw_fallback = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, Event::ModeFallback { .. }) {
+                saw_fallback = true;
+            }
+        }
+        assert!(!saw_fallback);
+        session.close().await;
+        server.await.unwrap();
+    }
+
+    // 2. Does NOT advertise "auto" -> sets "default" directly and emits ModeFallback.
+    {
+        let (transport, mut fake) = FakeAcp::new();
+        let server = tokio::spawn(async move {
+            for method in ["initialize", "authenticate"] {
+                let req = fake.read_msg().await;
+                assert_eq!(req["method"], method);
+                fake.send_msg(wire::response_ok(req["id"].clone(), json!({})))
+                    .await;
+            }
+            let new = fake.read_msg().await;
+            fake.send_msg(wire::response_ok(
+                new["id"].clone(),
+                json!({
+                    "sessionId": "s-no-auto",
+                    "modes": {
+                        "currentModeId": "default",
+                        "availableModes": [
+                            { "id": "default", "name": "Default" },
+                            { "id": "plan", "name": "Plan" }
+                        ]
+                    }
+                }),
+            ))
+            .await;
+            let mode = fake.read_msg().await;
+            assert_eq!(mode["method"], "session/set_mode");
+            assert_eq!(mode["params"]["modeId"], "default");
+            fake.send_msg(wire::response_ok(mode["id"].clone(), json!({})))
+                .await;
+        });
+        let mut options = opts(None);
+        options.permission_mode = "auto".into();
+        let (session, mut rx) = AcpSession::start(transport, options, None).await.unwrap();
+        let mut saw_fallback = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::ModeFallback {
+                requested,
+                effective,
+                ..
+            } = ev
+            {
+                assert_eq!(requested, "auto");
+                assert_eq!(effective, "default");
+                saw_fallback = true;
+            }
+        }
+        assert!(saw_fallback);
+        session.close().await;
+        server.await.unwrap();
+    }
+
+    // 3. bypassPermissions fails closed when not advertised.
+    {
+        let (transport, mut fake) = FakeAcp::new();
+        let server = tokio::spawn(async move {
+            for method in ["initialize", "authenticate"] {
+                let req = fake.read_msg().await;
+                assert_eq!(req["method"], method);
+                fake.send_msg(wire::response_ok(req["id"].clone(), json!({})))
+                    .await;
+            }
+            let new = fake.read_msg().await;
+            fake.send_msg(wire::response_ok(
+                new["id"].clone(),
+                json!({
+                    "sessionId": "s-no-bypass",
+                    "modes": {
+                        "currentModeId": "default",
+                        "availableModes": [
+                            { "id": "default", "name": "Default" },
+                            { "id": "auto", "name": "Auto" }
+                        ]
+                    }
+                }),
+            ))
+            .await;
+        });
+        let mut options = opts(None);
+        options.permission_mode = "bypassPermissions".into();
+        let err = AcpSession::start(transport, options, None)
+            .await
+            .err()
+            .expect("bypassPermissions should fail closed when unadvertised");
+        assert!(err.to_string().contains("full-access/bypass"));
+        server.await.unwrap();
+    }
+}

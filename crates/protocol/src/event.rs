@@ -45,7 +45,7 @@ pub enum Event {
         account_id: String,
         title: String,
         model: String,
-        /// The permission/interaction mode (`"default"`, `"acceptEdits"`, `"plan"`).
+        /// The permission/interaction mode (`"plan"`, `"default"`, `"acceptEdits"`, `"auto"`, `"bypassPermissions"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<String>,
         /// The provider's session id, chosen up front so a crash before the first reply can

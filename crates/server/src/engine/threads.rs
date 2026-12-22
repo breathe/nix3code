@@ -250,8 +250,9 @@ impl Engine {
         Ok(id)
     }
 
-    /// Change a thread's permission/interaction mode (`"default"`, `"acceptEdits"`, `"plan"`).
-    /// Closes any idle provider session so the next turn starts with the new mode.
+    /// Change a thread's permission/interaction mode (`"plan"`, `"default"`, `"acceptEdits"`,
+    /// `"auto"`, or `"bypassPermissions"`). Closes any idle provider session so the next turn
+    /// starts with the new mode.
     pub async fn set_thread_mode(&self, thread_id: &str, permission_mode: &str) -> Result<()> {
         validate_permission_mode(permission_mode)?;
         let detail = self
@@ -766,9 +767,9 @@ fn title_of(text: &str) -> String {
 
 fn validate_permission_mode(mode: &str) -> Result<()> {
     match mode {
-        "default" | "acceptEdits" | "plan" => Ok(()),
+        "plan" | "default" | "acceptEdits" | "auto" | "bypassPermissions" => Ok(()),
         other => Err(Error::Invalid(format!(
-            "unsupported permission mode {other:?} (expected default, acceptEdits, or plan)"
+            "unsupported permission mode {other:?} (expected plan, default, acceptEdits, auto, or bypassPermissions)"
         ))),
     }
 }

@@ -111,21 +111,25 @@ pub fn default_models() -> Vec<ModelInfo> {
             id: "default".into(),
             name: "Default".into(),
             description: "Codex's default model".into(),
+            supports_auto_mode: None,
         },
         ModelInfo {
             id: "gpt-5.4".into(),
             name: "GPT-5.4".into(),
             description: "Frontier agentic coding and reasoning".into(),
+            supports_auto_mode: None,
         },
         ModelInfo {
             id: "gpt-5.3-codex".into(),
             name: "GPT-5.3 Codex".into(),
             description: "Fast coding and repository edits".into(),
+            supports_auto_mode: None,
         },
         ModelInfo {
             id: "gpt-5.4-mini".into(),
             name: "GPT-5.4 Mini".into(),
             description: "Lightweight everyday tasks".into(),
+            supports_auto_mode: None,
         },
     ]
 }
