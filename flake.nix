@@ -512,6 +512,11 @@
         wait = 900;
         # The gate pushes the channel there, so another machine can follow it.
         channelRemote = "origin";
+        # Move the branch alongside the channel in one atomic push once admitted.
+        land = {
+          remote = "origin";
+          branch = "main";
+        };
         checks.aarch64-darwin = [
           "pin"
           "fmt"
