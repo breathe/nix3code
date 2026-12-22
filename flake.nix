@@ -456,8 +456,8 @@
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin (appChecks pkgs)
       );
 
-      # What a commit must meet before it counts as main: its checks passed on the Mac. Linux
-      # joins once a pass made on max-framework can be read here.
+      # What a commit must meet before it counts as main: its checks passed on both macOS and
+      # Linux (signed by max-framework's `nix3code-passes` key).
       #   nix develop -c provable admit --only-judge main
       # What `provable prove --builds` builds, pushes to the binary cache and signs: the server, whose
       # closure holds the pinned agent. The cache and the signing key belong to a machine (the
@@ -505,6 +505,11 @@
         channelAuthority = "nix3code-channel";
         channelCosigner = "nix3code-channel-pq";
         channelKeys = import ./nix/channel-keys.nix;
+        # Signed Linux check passes from max-framework (`nix3code-passes`).
+        passAuthority = "nix3code-passes";
+        passKeys = import ./nix/pass-keys.nix;
+        # Allow enough time for a cold Linux check run on max-framework.
+        wait = 900;
         # The gate pushes the channel there, so another machine can follow it.
         channelRemote = "origin";
         checks.aarch64-darwin = [
@@ -517,6 +522,13 @@
           "app"
           "core-ios"
           "ios"
+        ];
+        checks.x86_64-linux = [
+          "pin"
+          "fmt"
+          "clippy"
+          "compile"
+          "tests"
         ];
         # What an admitted commit offers this Mac to install: the Mac app as Xcode built it, the
         # iPhone app for it to put on the phones, the server, and the pinned agent CLIs.
