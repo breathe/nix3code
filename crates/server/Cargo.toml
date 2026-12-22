@@ -27,6 +27,7 @@ tracing-subscriber = { workspace = true }
 nc-acp = { path = "../acp" }
 nc-agent = { path = "../agent" }
 nc-claude = { path = "../claude" }
+nc-codex = { path = "../codex" }
 nc-protocol = { path = "../protocol" }
 nc-store = { path = "../store" }
 serde_json = { workspace = true }

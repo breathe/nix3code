@@ -46,7 +46,8 @@ flowchart LR
   subgraph backends["Agent Adapters"]
     Claude["nc-claude"]
     ACP["nc-acp (Antigravity / ACP)"]
-    Other["future: Codex, barz"]
+    Codex["nc-codex (Codex app-server)"]
+    Other["future: barz"]
   end
 
   Mac --> FFI --> Client
@@ -55,7 +56,7 @@ flowchart LR
   WS --> Engine
   Engine --> Store
   Engine --> Providers
-  Providers --> Claude & ACP & Other
+  Providers --> Claude & ACP & Codex & Other
 ```
 
 - **`nc-protocol`**: Wire frames, commands, domain events, and the pure client fold
@@ -66,9 +67,11 @@ flowchart LR
   tables. Tested for exact parity against `nc-protocol`'s fold.
 - **`nc-agent`**: The provider-agnostic `Provider` and `AgentSession` traits, normalized
   streaming events, permission/interaction decisions, model catalog, and OAuth login handles.
-- **`nc-claude` / `nc-acp` / future adapters**: Self-contained protocol drivers that isolate
-  per-account credentials in server-owned directories (never `~/.claude` or `~/.gemini`) and
-  translate each CLI's wire format into `nc-agent` events.
+- **`nc-claude` / `nc-acp` / `nc-codex` / future adapters**: Self-contained protocol drivers that
+  isolate per-account credentials in server-owned directories (never `~/.claude`, `~/.gemini`, or
+  `~/.codex`), route every approval explicitly to the user (for Codex, forcing
+  `approvalsReviewer: "user"` and fail-closed `untrusted` policy by default), and translate each
+  CLI's wire format into `nc-agent` events.
 - **`nc-server`**: Axum WebSocket listener, Tailscale whois, domain credential isolation,
   orchestration engine, git worktrees/checkpoints/rollback, PTY terminals, workspace file search,
   and the agent-facing MCP server.

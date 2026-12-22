@@ -427,3 +427,350 @@ async fn claude_and_antigravity_run_side_by_side_and_resume_canonical_acp_sessio
         &["acp-canonical-session-42"]
     );
 }
+
+/// Scripted in-process fake `codex app-server --stdio` peer driven through `nc-server::Engine`.
+struct FakeCodexProvider {
+    seen_resumes: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeCodexProvider {
+    fn new() -> Self {
+        Self {
+            seen_resumes: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl Provider for FakeCodexProvider {
+    fn kind(&self) -> &'static str {
+        "codex"
+    }
+
+    fn name(&self) -> &'static str {
+        "Codex"
+    }
+
+    fn default_model(&self) -> &'static str {
+        "gpt-5.4"
+    }
+
+    fn models(&self) -> Vec<ModelInfo> {
+        nc_codex::provider::default_models()
+    }
+
+    fn start(&self, req: StartRequest) -> BoxFuture<'_, AgentResult<StartedSession>> {
+        let seen_resumes = self.seen_resumes.clone();
+        Box::pin(async move {
+            let (client_in, server_in) = tokio::io::duplex(65536);
+            let (server_out, client_out) = tokio::io::duplex(65536);
+            let transport = Transport {
+                stdin: Box::new(client_in),
+                stdout: Box::new(client_out),
+                stderr: None,
+                child: None,
+            };
+
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(server_in).lines();
+                let mut out = server_out;
+                let mut send = async |v: Value| {
+                    let mut s = serde_json::to_string(&v).unwrap();
+                    s.push('\n');
+                    let _ = out.write_all(s.as_bytes()).await;
+                    let _ = out.flush().await;
+                };
+                let mut turn_num: u32 = 0;
+
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let Some(method) = msg["method"].as_str() else {
+                        continue;
+                    };
+                    let id = msg["id"].clone();
+                    match method {
+                        "initialize" => {
+                            send(json!({
+                                "id": id,
+                                "result": {
+                                    "userAgent": "codex-cli/0.179.0",
+                                    "codexHome": "/tmp/codex-fake",
+                                    "platformFamily": "unix",
+                                    "platformOs": "linux",
+                                }
+                            }))
+                            .await;
+                        }
+                        "thread/start" => {
+                            assert_eq!(msg["params"]["approvalsReviewer"], "user");
+                            assert_eq!(msg["params"]["approvalPolicy"], "untrusted");
+                            send(json!({
+                                "id": id,
+                                "result": {
+                                    "approvalPolicy": "untrusted",
+                                    "approvalsReviewer": "user",
+                                    "cwd": msg["params"]["cwd"],
+                                    "model": "gpt-5.4",
+                                    "modelProvider": "openai",
+                                    "sandbox": "workspace-write",
+                                    "thread": { "id": "codex-thread-99" }
+                                }
+                            }))
+                            .await;
+                        }
+                        "thread/resume" => {
+                            let tid = msg["params"]["threadId"].as_str().unwrap().to_owned();
+                            seen_resumes.lock().unwrap().push(tid.clone());
+                            send(json!({
+                                "id": id,
+                                "result": {
+                                    "approvalPolicy": "untrusted",
+                                    "approvalsReviewer": "user",
+                                    "cwd": msg["params"]["cwd"],
+                                    "model": "gpt-5.4",
+                                    "modelProvider": "openai",
+                                    "sandbox": "workspace-write",
+                                    "thread": { "id": tid }
+                                }
+                            }))
+                            .await;
+                        }
+                        "turn/start" => {
+                            turn_num += 1;
+                            let turn_id = format!("t-{turn_num}");
+                            let prompt = msg["params"]["input"][0]["text"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned();
+                            send(json!({
+                                "id": id,
+                                "result": { "turn": { "id": turn_id, "status": "inProgress" } }
+                            }))
+                            .await;
+
+                            if prompt == "crash" {
+                                send(json!({
+                                    "method": "item/agentMessage/delta",
+                                    "params": { "threadId": "codex-thread-99", "turnId": turn_id, "itemId": "m-crash", "delta": "partial before crash" }
+                                }))
+                                .await;
+                                // Drop connection mid-turn to simulate child death.
+                                return;
+                            }
+
+                            if prompt == "slow" {
+                                send(json!({
+                                    "method": "item/agentMessage/delta",
+                                    "params": { "threadId": "codex-thread-99", "turnId": turn_id, "itemId": "m-slow", "delta": "working..." }
+                                }))
+                                .await;
+                                // Wait for turn/interrupt from the engine.
+                                while let Ok(Some(next)) = lines.next_line().await {
+                                    let req: Value = serde_json::from_str(&next).unwrap();
+                                    if req["method"] == "turn/interrupt" {
+                                        send(json!({ "id": req["id"], "result": {} })).await;
+                                        send(json!({
+                                            "method": "turn/completed",
+                                            "params": {
+                                                "threadId": "codex-thread-99",
+                                                "turn": { "id": turn_id, "status": "interrupted" }
+                                            }
+                                        }))
+                                        .await;
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+
+                            if prompt == "approve" || prompt == "refuse" {
+                                send(json!({
+                                    "id": 500 + turn_num,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": {
+                                        "threadId": "codex-thread-99",
+                                        "turnId": turn_id,
+                                        "itemId": format!("cmd-{turn_num}"),
+                                        "startedAtMs": 1000,
+                                        "command": "echo test",
+                                        "cwd": "/tmp/repo"
+                                    }
+                                }))
+                                .await;
+                                let ans_line = lines.next_line().await.unwrap().unwrap();
+                                let ans: Value = serde_json::from_str(&ans_line).unwrap();
+                                let decision = ans["result"]["decision"].as_str().unwrap_or("");
+                                send(json!({
+                                    "method": "item/agentMessage/delta",
+                                    "params": {
+                                        "threadId": "codex-thread-99",
+                                        "turnId": turn_id,
+                                        "itemId": format!("m-{turn_num}"),
+                                        "delta": format!("decision:{decision}")
+                                    }
+                                }))
+                                .await;
+                                send(json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-thread-99",
+                                        "turn": { "id": turn_id, "status": "completed" }
+                                    }
+                                }))
+                                .await;
+                                continue;
+                            }
+
+                            send(json!({
+                                "method": "item/agentMessage/delta",
+                                "params": {
+                                    "threadId": "codex-thread-99",
+                                    "turnId": turn_id,
+                                    "itemId": format!("m-{turn_num}"),
+                                    "delta": format!("codex:{prompt}")
+                                }
+                            }))
+                            .await;
+                            send(json!({
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": "codex-thread-99",
+                                    "turn": { "id": turn_id, "status": "completed" }
+                                }
+                            }))
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let opts = nc_codex::SessionOptions {
+                cwd: req.cwd,
+                add_dirs: req.add_dirs,
+                model: req.model,
+                permission_mode: req.permission_mode,
+                resume_session_id: req.resume.then_some(req.session_id),
+                client_name: "nix3code".into(),
+                mcp_servers: req.mcp_servers,
+            };
+            let (session, rx) = nc_codex::CodexSession::start(transport, opts, None).await?;
+            Ok((Arc::new(session) as Arc<dyn AgentSession>, rx))
+        })
+    }
+
+    fn check_auth<'a>(
+        &'a self,
+        _config_dir: &'a Path,
+        _env: &'a [(String, String)],
+    ) -> BoxFuture<'a, AgentResult<Option<AuthStatus>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn start_login<'a>(
+        &'a self,
+        _config_dir: &'a Path,
+        _env: &'a [(String, String)],
+    ) -> BoxFuture<'a, AgentResult<LoginHandle>> {
+        Box::pin(async { Err(nc_agent::Error::Refused("no fake login".into())) })
+    }
+}
+
+#[tokio::test]
+async fn codex_engine_handles_streaming_approvals_refusal_interrupt_and_crash_recovery() {
+    let dir = tmp("codex");
+    let home = dir.join("home");
+    let project_dir = dir.join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let codex = Arc::new(FakeCodexProvider::new());
+    let providers: Vec<Arc<dyn Provider>> =
+        vec![Arc::new(FakeClaudeProvider(Fake::default())), codex.clone()];
+    let engine = Engine::open_with_providers(config(home), providers).unwrap();
+    engine.recover().await.unwrap();
+
+    let acct = engine.add_account_for("codex", "work", None, None).unwrap();
+    let project = engine.add_project(&project_dir, "demo").unwrap();
+    let thread = engine
+        .create_thread(&project, &acct, "codex test", "gpt-5.4")
+        .unwrap();
+
+    // 1. Command approval -> allow ("accept")
+    engine.send(&thread, "approve").await.unwrap();
+    let waiting = wait_for(&engine, &thread, |d| {
+        d.thread.status == ThreadStatus::Waiting && d.requests.len() == 1
+    })
+    .await;
+    assert_eq!(waiting.thread.provider_session_id, "codex-thread-99");
+    engine
+        .respond(&thread, &waiting.requests[0].id, true)
+        .await
+        .unwrap();
+    let d1 = wait_for(&engine, &thread, |d| {
+        d.turns.len() == 1 && d.turns[0].status == TurnStatus::Completed
+    })
+    .await;
+    assert!(
+        d1.items
+            .iter()
+            .any(|i| i.kind == ItemKind::AssistantText && i.text == "decision:accept")
+    );
+
+    // 2. Command approval -> refusal ("decline")
+    engine.send(&thread, "refuse").await.unwrap();
+    let waiting2 = wait_for(&engine, &thread, |d| {
+        d.thread.status == ThreadStatus::Waiting && d.requests.len() == 2
+    })
+    .await;
+    let req2 = waiting2
+        .requests
+        .iter()
+        .find(|r| r.status == RequestStatus::Pending)
+        .unwrap();
+    engine.respond(&thread, &req2.id, false).await.unwrap();
+    let d2 = wait_for(&engine, &thread, |d| {
+        d.turns.len() == 2 && d.turns[1].status == TurnStatus::Completed
+    })
+    .await;
+    assert!(
+        d2.items
+            .iter()
+            .any(|i| i.kind == ItemKind::AssistantText && i.text == "decision:decline")
+    );
+
+    // 3. Interrupt mid-turn
+    engine.send(&thread, "slow").await.unwrap();
+    wait_for(&engine, &thread, |d| {
+        d.items
+            .iter()
+            .any(|i| i.kind == ItemKind::AssistantText && i.text == "working...")
+    })
+    .await;
+    engine.interrupt(&thread).await.unwrap();
+    wait_for(&engine, &thread, |d| {
+        d.turns.len() == 3 && d.turns[2].status == TurnStatus::Interrupted
+    })
+    .await;
+
+    // 4. Process dies mid-turn -> turn fails cleanly, next turn resumes `codex-thread-99`
+    engine.send(&thread, "crash").await.unwrap();
+    wait_for(&engine, &thread, |d| {
+        d.turns.len() == 4 && d.turns[3].status == TurnStatus::Failed
+    })
+    .await;
+
+    engine.send(&thread, "recovered").await.unwrap();
+    let d5 = wait_for(&engine, &thread, |d| {
+        d.turns.len() == 5 && d.turns[4].status == TurnStatus::Completed
+    })
+    .await;
+    assert!(
+        d5.items
+            .iter()
+            .any(|i| i.kind == ItemKind::AssistantText && i.text == "codex:recovered")
+    );
+    assert_eq!(
+        codex.seen_resumes.lock().unwrap().as_slice(),
+        &["codex-thread-99"]
+    );
+    engine.shutdown().await;
+}

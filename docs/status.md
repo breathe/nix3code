@@ -6,9 +6,8 @@ shrink to nothing.
 
 ## System topology & crate boundaries
 
-- **Additional providers.** `claude` (`nc-claude`) and `antigravity` (`nc-acp`) are wired;
-  `codex` is pinned in `nix/agents/codex/` for the `clis` offer, while its adapter (and a
-  future local `barz` adapter) are not built yet.
+- **Additional providers.** `claude` (`nc-claude`), `antigravity` (`nc-acp`), and `codex`
+  (`nc-codex`) are wired; a future local `barz` adapter is not built yet.
 
 ## Trust, domains & agent isolation
 

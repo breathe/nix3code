@@ -96,6 +96,7 @@
           ./crates
           ./nix/agents/claude/manifest.json
           ./nix/agents/antigravity/manifest.json
+          ./nix/agents/codex/manifest.json
         ];
       };
       # What the tests read when they run: the recorded Claude sessions they replay.
@@ -337,6 +338,7 @@
           ];
           NIX3CODE_PINNED_CLAUDE = "${(agents pkgs).claude}/bin/claude";
           NIX3CODE_PINNED_AGY = "${(agents pkgs).antigravity}/bin/agy";
+          NIX3CODE_PINNED_CODEX = "${(agents pkgs).codex}/bin/codex";
           # And the git it makes worktrees and turn snapshots with.
           NIX3CODE_PINNED_GIT = "${pkgs.gitMinimal}/bin/git";
           # `nix flake check` runs the tests.
@@ -596,6 +598,7 @@
               # The pinned agents the dev server runs, by store path (never a PATH lookup).
               NIX3CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
               NIX3CODE_AGY = "${(agents pkgs).antigravity}/bin/agy";
+              NIX3CODE_CODEX = "${(agents pkgs).codex}/bin/codex";
               NIX3CODE_GIT = "${pkgs.gitMinimal}/bin/git";
             }
             // pkgs.lib.optionalAttrs isLinux {

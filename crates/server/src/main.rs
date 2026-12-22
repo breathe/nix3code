@@ -22,6 +22,7 @@ use std::time::Duration;
 use nc_acp::AntigravityProvider;
 use nc_agent::Provider;
 use nc_claude::ClaudeProvider;
+use nc_codex::CodexProvider;
 use nc_server::listener::{self, Server};
 use nc_server::tailnet::{Identify, LocalApi};
 use nc_server::{Config, Engine};
@@ -77,9 +78,10 @@ fn home() -> PathBuf {
     }
 }
 
-/// The store paths of the pinned `claude`, `agy` and `git`, compiled in by the Nix package.
+/// The store paths of the pinned `claude`, `agy`, `codex` and `git`, compiled in by the Nix package.
 const PINNED_CLAUDE: Option<&str> = option_env!("NIX3CODE_PINNED_CLAUDE");
 const PINNED_AGY: Option<&str> = option_env!("NIX3CODE_PINNED_AGY");
+const PINNED_CODEX: Option<&str> = option_env!("NIX3CODE_PINNED_CODEX");
 const PINNED_GIT: Option<&str> = option_env!("NIX3CODE_PINNED_GIT");
 
 /// A tool the server runs: the path in `variable`, or the one this build pins; always an
@@ -108,6 +110,10 @@ fn agy() -> Result<PathBuf, Error> {
     tool("agy", "NIX3CODE_AGY", PINNED_AGY)
 }
 
+fn codex() -> Result<PathBuf, Error> {
+    tool("codex", "NIX3CODE_CODEX", PINNED_CODEX)
+}
+
 fn git() -> Result<PathBuf, Error> {
     tool("git", "NIX3CODE_GIT", PINNED_GIT)
 }
@@ -118,6 +124,7 @@ fn service_install() -> Result<(), Error> {
     for (variable, path, pinned) in [
         ("NIX3CODE_CLAUDE", claude()?, PINNED_CLAUDE),
         ("NIX3CODE_AGY", agy()?, PINNED_AGY),
+        ("NIX3CODE_CODEX", codex()?, PINNED_CODEX),
         ("NIX3CODE_GIT", git()?, PINNED_GIT),
     ] {
         if pinned.map(Path::new) != Some(path.as_path()) {
@@ -146,6 +153,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     std::fs::create_dir_all(&home)?;
     let claude = claude()?;
     let agy = agy()?;
+    let codex = codex()?;
     let git = git()?;
 
     let tailnet = Arc::new(LocalApi::default());
@@ -164,6 +172,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     let providers: Vec<Arc<dyn Provider>> = vec![
         Arc::new(ClaudeProvider::new(claude.clone(), home.join("shims"))),
         Arc::new(AntigravityProvider::new(agy)),
+        Arc::new(CodexProvider::new(codex)),
     ];
     let cfg = Config {
         home: home.clone(),

@@ -2660,6 +2660,7 @@ dependencies = [
  "nc-acp",
  "nc-agent",
  "nc-claude",
+ "nc-codex",
  "nc-protocol",
  "nc-store",
  "nc-trust",
