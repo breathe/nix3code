@@ -373,3 +373,19 @@ for required behaviour (`apps/server/src/orchestration-v2/`, mainly `ClaudeAdapt
   for `aarch64-darwin` and `x86_64-linux`. Machines deploy `clis` directly via `provable.deploy`,
   so interactive shells run the exact protocol-tested binaries and never transition when only
   the app or server changes.
+
+## Linux client (Iced 0.14)
+
+- **Chosen over GPUI after `spikes/iced/`.** Iced 0.14 maps 1:1 to `nc-client` (`HubChange` →
+  `Subscription`, immutable `nc_client::view` structs → `view()`, async commands → `Task`),
+  builds from crates.io with zero extra Nix C compile-time headers (27–29 s cold Linux release,
+  0.74 s incremental test rebuild with `mold`), and ships `iced_test::Simulator` so headless UI
+  interaction tests run inside `provable` with no display server or GPU (falling back to
+  `tiny-skia`).
+- **Small, property-tested custom primitives.** Iced lacks a built-in variable-height virtualized
+  list and cross-message text selection, so `nc-linux` owns small, self-contained, `proptest`-verified
+  modules for both: a prefix-sum variable-height virtual list with measured-height layout feedback
+  and scroll-anchor stability, and a cross-message selection/copy model.
+- **NixOS runtime wrapping.** Because Iced `dlopen`s Wayland, xkbcommon, and Vulkan at runtime,
+  the Linux Nix package wraps the binary with `LD_LIBRARY_PATH` covering `wayland`, `libxkbcommon`,
+  `vulkan-loader`, `libGL`, and `/run/opengl-driver/lib`.

@@ -1,7 +1,7 @@
 # nix3code: design
 
 nix3code is a coding-agent environment: a Rust server runs agent CLIs on your machines, and
-thin native clients (SwiftUI on macOS and iOS, GPUI on Linux) talk to those servers over your
+thin native clients (SwiftUI on macOS and iOS, Iced on Linux) talk to those servers over your
 tailnet. This document describes the **target design** — the shape the repository moves toward.
 Where the code falls short of it is tracked in [status.md](status.md); settled implementation
 choices live in [decisions.md](decisions.md).
@@ -15,7 +15,7 @@ choices live in [decisions.md](decisions.md).
    one policy engine (`nc-trust`). No second auth mechanism, no bearer secrets.
 3. **Thin native clients.** Orchestration, multi-host aggregation, markdown parsing, diff
    parsing, and view-model assembly live in Rust (`nc-server` and `nc-client`). SwiftUI and
-   GPUI render immutable view records and forward user input.
+   Iced render immutable view records and forward user input.
 4. **Hermetic, protocol-tested CLIs.** Nix pins every dependency and every agent CLI (`claude`,
    `agy`, `codex`). Servers invoke pinned store paths directly (never `$PATH`), and machines
    deploy the exact same admitted CLI bundle onto interactive shells.
@@ -28,7 +28,7 @@ choices live in [decisions.md](decisions.md).
 flowchart LR
   subgraph clients["Native Clients (thin)"]
     Mac["macOS / iOS (SwiftUI)"]
-    Linux["Linux (GPUI)"]
+    Linux["Linux (Iced)"]
   end
 
   subgraph core["Shared Client Core (Rust)"]
@@ -73,7 +73,7 @@ flowchart LR
   orchestration engine, git worktrees/checkpoints/rollback, PTY terminals, workspace file search,
   and the agent-facing MCP server.
 - **`nc-client`**: Multi-host connection supervisor, event folding, view-model builder,
-  markdown & diff parsers — shared directly by GPUI and wrapped thinly by `nc-ffi` (UniFFI)
+  markdown & diff parsers — shared directly by Iced and wrapped thinly by `nc-ffi` (UniFFI)
   for SwiftUI.
 
 ## Trust, domains & agent isolation
@@ -119,7 +119,7 @@ flowchart LR
 
 ## Native UI & testing
 
-- **Pure, value-driven views.** SwiftUI (macOS & iOS) and GPUI (Linux) views take plain
+- **Pure, value-driven views.** SwiftUI (macOS & iOS) and Iced (Linux) views take plain
   immutable view structs so every screen, state, and thread layout renders offline in previews
   and fixture tests without a live server.
 - **Fast, layered verification.** Unit tests, recorded wire replays, property-based tests on

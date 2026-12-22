@@ -343,6 +343,54 @@
           doCheck = false;
           meta.mainProgram = "nix3code";
         };
+
+      # The native Linux Iced client (`nix3code-linux`), wrapped with the libraries Iced dlopens
+      # at runtime (Wayland, X11 fallback, xkbcommon, Vulkan, OpenGL) plus a desktop entry.
+      linuxApp =
+        pkgs:
+        let
+          runtimeLibs = pkgs.lib.makeLibraryPath [
+            pkgs.wayland
+            pkgs.libxkbcommon
+            pkgs.vulkan-loader
+            pkgs.libGL
+            pkgs.libx11
+            pkgs.libxcursor
+            pkgs.libxi
+            pkgs.libxrandr
+          ];
+        in
+        workspaceFor pkgs {
+          pname = "nix3code-linux";
+          cargoBuildFlags = [
+            "-p"
+            "nc-linux"
+            "--bin"
+            "nix3code-linux"
+          ];
+          nativeBuildInputs = [
+            pkgs.removeReferencesTo
+            pkgs.makeWrapper
+          ]
+          ++ linuxLinker pkgs;
+          postInstall = ''
+            find $out -type f -exec remove-references-to -t ${toolchainFor pkgs} {} +
+            wrapProgram "$out/bin/nix3code-linux" \
+              --prefix LD_LIBRARY_PATH : "${runtimeLibs}:/run/opengl-driver/lib"
+            mkdir -p "$out/share/applications"
+            cat > "$out/share/applications/nix3code.desktop" <<'EOF'
+            [Desktop Entry]
+            Type=Application
+            Name=Nix3Code
+            Comment=Native coding-agent environment
+            Exec=nix3code-linux
+            Terminal=false
+            Categories=Development;IDE;
+            EOF
+          '';
+          doCheck = false;
+          meta.mainProgram = "nix3code-linux";
+        };
     in
     {
       packages = forAllSystems (
@@ -352,6 +400,9 @@
           nix3code = server pkgs;
           clis = clisFor pkgs;
           default = nix3code;
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nix3code-linux = linuxApp pkgs;
         }
       );
 
@@ -423,6 +474,9 @@
           server = server pkgs;
           clis = clisFor pkgs;
         }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          app = linuxApp pkgs;
+        }
       );
       provable.binaryCache = {
         publicKeys = [
@@ -472,12 +526,13 @@
           server.build = "server";
           clis.build = "clis";
         };
-        # And a Linux machine the server and the pinned agent CLIs.
+        # And a Linux machine the Iced desktop app, the server, and the pinned agent CLIs.
         channel.x86_64-linux = {
+          app.build = "app";
           server.build = "server";
           clis.build = "clis";
         };
-        # The server and agent CLIs, built and held by the binary cache with all they run.
+        # The server, agent CLIs, and Linux app, built and held by the binary cache with all they run.
         # Each system's is built on a machine of that system; the gate only asks the cache for it.
         builds.aarch64-darwin = [
           "server"
@@ -486,6 +541,7 @@
         builds.x86_64-linux = [
           "server"
           "clis"
+          "app"
         ];
       };
 
@@ -498,32 +554,48 @@
         {
           # On macOS, Xcode supplies the C toolchain, linker and SDK (also needed for Swift and
           # UniFFI XCFrameworks); Nix's compiler wrapper would hide them.
-          default = (if isDarwin then pkgs.mkShellNoCC else pkgs.mkShell) {
-            packages = [
-              rust
-              pkgs.rust-analyzer
-              pkgs.cargo-nextest
-              pkgs.sqlite
-              pkgs.nixfmt
-            ]
-            ++ builtins.attrValues (agents pkgs)
-            ++ [ provable.packages.${pkgs.stdenv.hostPlatform.system}.provable ]
-            ++ pkgs.lib.optionals isLinux (linuxLinker pkgs ++ [ pkgs.pkg-config ]);
+          default = (if isDarwin then pkgs.mkShellNoCC else pkgs.mkShell) (
+            {
+              packages = [
+                rust
+                pkgs.rust-analyzer
+                pkgs.cargo-nextest
+                pkgs.sqlite
+                pkgs.nixfmt
+              ]
+              ++ builtins.attrValues (agents pkgs)
+              ++ [ provable.packages.${pkgs.stdenv.hostPlatform.system}.provable ]
+              ++ pkgs.lib.optionals isLinux (linuxLinker pkgs ++ [ pkgs.pkg-config ]);
 
-            RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
-            # Scripts check this to refuse running outside the dev shell (and its pinned Rust).
-            # The tailnet's private binary cache, for `provable admit` (and `build` and `gate`).
-            # What reaches it, signs builds and signs the channel are named credentials the
-            # machine has (its routes file, which its own configuration names in
-            # PROVABLE_AUTHORITIES). Nothing here is worked out on entering the shell: the
-            # shell is declared, so provable's shell hook can load it.
-            PROVABLE_BINARY_CACHE = "s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache";
-            NIX3CODE_DEV_SHELL = "1";
-            # The pinned agents the dev server runs, by store path (never a PATH lookup).
-            NIX3CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
-            NIX3CODE_AGY = "${(agents pkgs).antigravity}/bin/agy";
-            NIX3CODE_GIT = "${pkgs.gitMinimal}/bin/git";
-          };
+              RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
+              # Scripts check this to refuse running outside the dev shell (and its pinned Rust).
+              # The tailnet's private binary cache, for `provable admit` (and `build` and `gate`).
+              # What reaches it, signs builds and signs the channel are named credentials the
+              # machine has (its routes file, which its own configuration names in
+              # PROVABLE_AUTHORITIES). Nothing here is worked out on entering the shell: the
+              # shell is declared, so provable's shell hook can load it.
+              PROVABLE_BINARY_CACHE = "s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache";
+              NIX3CODE_DEV_SHELL = "1";
+              # The pinned agents the dev server runs, by store path (never a PATH lookup).
+              NIX3CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
+              NIX3CODE_AGY = "${(agents pkgs).antigravity}/bin/agy";
+              NIX3CODE_GIT = "${pkgs.gitMinimal}/bin/git";
+            }
+            // pkgs.lib.optionalAttrs isLinux {
+              LD_LIBRARY_PATH = "${
+                pkgs.lib.makeLibraryPath [
+                  pkgs.wayland
+                  pkgs.libxkbcommon
+                  pkgs.vulkan-loader
+                  pkgs.libGL
+                  pkgs.libx11
+                  pkgs.libxcursor
+                  pkgs.libxi
+                  pkgs.libxrandr
+                ]
+              }:/run/opengl-driver/lib";
+            }
+          );
         }
       );
 

@@ -1,8 +1,16 @@
-//! Property-based tests for `nc-client`'s markdown and unified-diff parsers.
+//! Property-based tests for `nc-client`'s markdown, unified-diff, terminal, and view-cache logic.
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use nc_client::diff::{LineKind, lines as diff_lines};
 use nc_client::markdown::{BlockKind, parse as parse_md};
+use nc_client::view::{ItemViewCache, thread_view, thread_view_cached};
+use nc_protocol::{
+    Event, ItemKind, ItemStatus, Outcome, Stored, Thread, ThreadDetail, ThreadStatus, ToolCall,
+};
 use proptest::prelude::*;
+use serde_json::json;
 
 fn md_fragment() -> impl Strategy<Value = String> {
     prop_oneof![
@@ -156,4 +164,210 @@ proptest! {
         prop_assert!(!rendered.contains('\x07'));
         prop_assert!(!rendered.contains('\x08'));
     }
+
+    /// Cached thread view must be byte-for-byte identical to a fresh uncached `thread_view`
+    /// after every event, streaming delta, tool result, and snapshot reset, while reusing
+    /// finalized `Arc<ItemView>` pointers across subsequent streaming ticks.
+    #[test]
+    fn item_view_cache_matches_uncached_across_arbitrary_streams(
+        steps in prop::collection::vec(cache_step_strategy(), 1..40),
+    ) {
+        let mut detail = ThreadDetail {
+            thread: Thread {
+                id: "t1".into(),
+                project_id: "p1".into(),
+                account_id: "a1".into(),
+                model: "claude-sonnet".into(),
+                permission_mode: "default".into(),
+                title: "Cache prop".into(),
+                provider_session_id: "s1".into(),
+                add_dirs: vec![],
+                worktree: None,
+                status: ThreadStatus::Idle,
+                active_turn_id: None,
+                pending_requests: 0,
+                pinned: false,
+                archived: false,
+                last_seq: 0,
+                created_at: 0,
+                updated_at: 0,
+            },
+            turns: vec![],
+            items: vec![],
+            requests: vec![],
+            queued: vec![],
+        };
+        let mut live: HashMap<String, String> = HashMap::new();
+        let mut cache = ItemViewCache::default();
+        let mut seq = 0u64;
+        let mut next_item = 0usize;
+        let mut current_turn: Option<String> = None;
+        let mut active_item: Option<String> = None;
+        let mut last_tool: Option<String> = None;
+
+        for step in steps {
+            match step {
+                CacheStep::StartTurn => {
+                    seq += 1;
+                    let turn_id = format!("turn-{seq}");
+                    let ev = Event::TurnStarted {
+                        thread_id: "t1".into(),
+                        turn_id: turn_id.clone(),
+                        origin: None,
+                        continues: None,
+                    };
+                    detail.apply(&Stored { seq, at: seq as i64, event: ev.clone() });
+                    cache.apply_event(&ev);
+                    current_turn = Some(turn_id);
+                }
+                CacheStep::StartItem(kind_idx, text) => {
+                    let Some(turn_id) = current_turn.clone() else { continue };
+                    seq += 1;
+                    next_item += 1;
+                    let item_id = format!("item-{next_item}");
+                    let (kind, tool) = match kind_idx % 4 {
+                        0 => (ItemKind::UserText, None),
+                        1 => (ItemKind::AssistantText, None),
+                        2 => (ItemKind::Thinking, None),
+                        _ => (
+                            ItemKind::ToolCall,
+                            Some(ToolCall {
+                                tool_use_id: format!("call-{next_item}"),
+                                name: "Bash".into(),
+                                input: json!({ "command": text }),
+                            }),
+                        ),
+                    };
+                    if kind == ItemKind::ToolCall {
+                        last_tool = Some(item_id.clone());
+                    }
+                    let ev = Event::ItemStarted {
+                        thread_id: "t1".into(),
+                        turn_id,
+                        item_id: item_id.clone(),
+                        kind,
+                        text: if kind == ItemKind::ToolCall { String::new() } else { text },
+                        tool,
+                    };
+                    detail.apply(&Stored { seq, at: seq as i64, event: ev.clone() });
+                    cache.apply_event(&ev);
+                    active_item = Some(item_id);
+                }
+                CacheStep::Delta(chunk) => {
+                    if let Some(id) = &active_item {
+                        live.entry(id.clone()).or_default().push_str(&chunk);
+                    }
+                }
+                CacheStep::AppendLogged(chunk) => {
+                    if let Some(id) = active_item.clone() {
+                        seq += 1;
+                        let ev = Event::ItemTextAppended {
+                            thread_id: "t1".into(),
+                            item_id: id.clone(),
+                            text: chunk.clone(),
+                        };
+                        detail.apply(&Stored { seq, at: seq as i64, event: ev.clone() });
+                        cache.apply_event(&ev);
+                        if let Some(l) = live.get_mut(&id) {
+                            *l = l.strip_prefix(chunk.as_str()).map(str::to_owned).unwrap_or_default();
+                        }
+                    }
+                }
+                CacheStep::FinishItem(aborted, final_text) => {
+                    if let Some(id) = active_item.take() {
+                        seq += 1;
+                        let ev = Event::ItemFinished {
+                            thread_id: "t1".into(),
+                            item_id: id.clone(),
+                            text: final_text,
+                            tool_input: None,
+                            aborted,
+                        };
+                        detail.apply(&Stored { seq, at: seq as i64, event: ev.clone() });
+                        cache.apply_event(&ev);
+                        live.remove(&id);
+                    }
+                }
+                CacheStep::ToolResult(output, is_error) => {
+                    if let Some(id) = last_tool.clone() {
+                        seq += 1;
+                        let ev = Event::ToolResultRecorded {
+                            thread_id: "t1".into(),
+                            item_id: id,
+                            content: json!(output),
+                            is_error,
+                        };
+                        detail.apply(&Stored { seq, at: seq as i64, event: ev.clone() });
+                        cache.apply_event(&ev);
+                    }
+                }
+                CacheStep::EndTurn => {
+                    if let Some(turn_id) = current_turn.take() {
+                        seq += 1;
+                        let ev = Event::TurnEnded {
+                            thread_id: "t1".into(),
+                            turn_id,
+                            outcome: Outcome::Completed,
+                            error: None,
+                            cause: None,
+                            cost_usd: None,
+                        };
+                        detail.apply(&Stored { seq, at: seq as i64, event: ev.clone() });
+                        cache.apply_event(&ev);
+                        live.clear();
+                        active_item = None;
+                    }
+                }
+                CacheStep::ClearSnapshot => {
+                    live.clear();
+                    cache.clear();
+                }
+            }
+
+            let cached_a = thread_view_cached(&detail, &live, &mut cache, None, "h1", "host", None);
+            let cached_b = thread_view_cached(&detail, &live, &mut cache, None, "h1", "host", None);
+
+            // Build reference uncached ThreadDetail with live suffixes folded in
+            let mut ref_detail = detail.clone();
+            for item in ref_detail.items.iter_mut().filter(|i| i.status == ItemStatus::Streaming) {
+                if let Some(extra) = live.get(&item.id) {
+                    item.text.push_str(extra);
+                }
+            }
+            let expected = thread_view(ref_detail, None, "h1", "host", None);
+
+            prop_assert_eq!(cached_a.to_thread_view(), expected);
+            // Finalized items reuse the exact same Arc allocation across reads.
+            for ((item, a), b) in detail.items.iter().zip(&cached_a.items).zip(&cached_b.items) {
+                if item.status != ItemStatus::Streaming && !live.get(&item.id).is_some_and(|s| !s.is_empty()) {
+                    prop_assert!(Arc::ptr_eq(a, b));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CacheStep {
+    StartTurn,
+    StartItem(u8, String),
+    Delta(String),
+    AppendLogged(String),
+    FinishItem(bool, Option<String>),
+    ToolResult(String, bool),
+    EndTurn,
+    ClearSnapshot,
+}
+
+fn cache_step_strategy() -> impl Strategy<Value = CacheStep> {
+    prop_oneof![
+        2 => Just(CacheStep::StartTurn),
+        4 => (any::<u8>(), md_fragment()).prop_map(|(k, s)| CacheStep::StartItem(k, s)),
+        4 => md_fragment().prop_map(CacheStep::Delta),
+        3 => md_fragment().prop_map(CacheStep::AppendLogged),
+        3 => (any::<bool>(), prop::option::of(md_fragment())).prop_map(|(a, t)| CacheStep::FinishItem(a, t)),
+        2 => ("[a-zA-Z0-9 \n]{0,40}", any::<bool>()).prop_map(|(s, e)| CacheStep::ToolResult(s, e)),
+        1 => Just(CacheStep::EndTurn),
+        1 => Just(CacheStep::ClearSnapshot),
+    ]
 }

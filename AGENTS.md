@@ -1,7 +1,7 @@
 # nix3code
 
 A coding-agent environment: a Rust server that runs agent CLIs (Claude Code, Codex, ACP agents)
-on your machines, and native clients (SwiftUI on macOS and iOS, GPUI on Linux) that talk to it
+on your machines, and native clients (SwiftUI on macOS and iOS, Iced on Linux) that talk to it
 over the tailnet.
 
 Minimal, solid, opinionated. Do not add machinery the current phase doesn't need.
@@ -19,7 +19,7 @@ Minimal, solid, opinionated. Do not add machinery the current phase doesn't need
 - **One trust model.** Every request is allowed by a chain of proofs (federated identity →
   Tailscale peer → device key → attenuable Biscuit token); each link only narrows. Do not add a
   second auth mechanism.
-- **Thin apps.** Behaviour lives in the server and the Rust core; Swift and GPUI render and send
+- **Thin apps.** Behaviour lives in the server and the Rust core; Swift and Iced render and send
   input.
 - **Fast dev cycles.** Keep crates small, keep Swift free of logic, keep builds incremental.
 - **Xcode project** uses the JSON `.xcproj` format with synchronized folders. No fastlane.

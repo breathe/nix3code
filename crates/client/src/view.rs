@@ -1,11 +1,14 @@
-//! Platform-neutral view models shared by every native client (SwiftUI via `nc-ffi`, and GPUI
+//! Platform-neutral view models shared by every native client (SwiftUI via `nc-ffi`, and Iced
 //! directly). All presentation decisions — tool summaries, result text, markdown parsing, diff
 //! line parsing, path shortening, and catalog name lookup — live here so UI layers stay thin.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use nc_protocol::wire::ops;
-use nc_protocol::{ItemKind, ItemStatus, RequestStatus, ThreadStatus, TurnStatus};
+use nc_protocol::{Event, ItemKind, ItemStatus, RequestStatus, ThreadStatus, TurnStatus};
 use serde_json::Value;
 
 use crate::Connection;
@@ -447,6 +450,162 @@ pub struct ThreadView {
     pub queued: Vec<QueuedView>,
 }
 
+/// Same presentation model as [`ThreadView`], sharing finalized [`ItemView`]s via [`Arc`] so
+/// native Rust clients avoid cloning and re-parsing thousands of items on each streaming delta.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedThreadView {
+    pub id: String,
+    pub title: String,
+    pub info: ThreadInfo,
+    pub state: ThreadState,
+    pub pinned: bool,
+    pub archived: bool,
+    pub turns: Vec<TurnView>,
+    pub items: Vec<Arc<ItemView>>,
+    pub requests: Vec<RequestView>,
+    pub queued: Vec<QueuedView>,
+}
+
+impl SharedThreadView {
+    /// Materialize an owned [`ThreadView`] (used by UniFFI and callers that want owned items).
+    pub fn to_thread_view(&self) -> ThreadView {
+        ThreadView {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            info: self.info.clone(),
+            state: self.state,
+            pinned: self.pinned,
+            archived: self.archived,
+            turns: self.turns.clone(),
+            items: self.items.iter().map(|i| (**i).clone()).collect(),
+            requests: self.requests.clone(),
+            queued: self.queued.clone(),
+        }
+    }
+}
+
+struct CachedItem {
+    kind: ItemKind,
+    status: ItemStatus,
+    text_len: usize,
+    has_tool: bool,
+    has_result: bool,
+    is_error: bool,
+    view: Arc<ItemView>,
+}
+
+/// Per-thread cache of finalized [`ItemView`]s. Streaming items are always rebuilt freshly so
+/// live deltas are never stale, while finished items reuse their parsed Markdown and formatted
+/// tool JSON across streaming ticks.
+#[derive(Default)]
+pub struct ItemViewCache {
+    entries: HashMap<String, CachedItem>,
+}
+
+impl ItemViewCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn invalidate(&mut self, item_id: &str) {
+        self.entries.remove(item_id);
+    }
+
+    /// Drop cached entries affected by a logged thread event.
+    pub fn apply_event(&mut self, event: &Event) {
+        match event {
+            Event::ItemStarted { item_id, .. }
+            | Event::ItemTextAppended { item_id, .. }
+            | Event::ItemFinished { item_id, .. }
+            | Event::ToolResultRecorded { item_id, .. } => {
+                self.entries.remove(item_id);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn get_or_build(
+        &mut self,
+        item: &nc_protocol::Item,
+        live_suffix: Option<&str>,
+    ) -> Arc<ItemView> {
+        let has_live = live_suffix.is_some_and(|s| !s.is_empty());
+        if item.status == ItemStatus::Streaming || has_live {
+            return Arc::new(item_view(item, live_suffix));
+        }
+        if let Some(cached) = self.entries.get(&item.id)
+            && cached.kind == item.kind
+            && cached.status == item.status
+            && cached.text_len == item.text.len()
+            && cached.has_tool == item.tool.is_some()
+            && cached.has_result == item.result.is_some()
+            && cached.is_error == item.is_error
+        {
+            return Arc::clone(&cached.view);
+        }
+        let built = Arc::new(item_view(item, None));
+        self.entries.insert(
+            item.id.clone(),
+            CachedItem {
+                kind: item.kind,
+                status: item.status,
+                text_len: item.text.len(),
+                has_tool: item.tool.is_some(),
+                has_result: item.result.is_some(),
+                is_error: item.is_error,
+                view: Arc::clone(&built),
+            },
+        );
+        built
+    }
+
+    fn prune(&mut self, items: &[nc_protocol::Item]) {
+        if self.entries.len() > items.len().saturating_add(64) {
+            let live_ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+            self.entries.retain(|k, _| live_ids.contains(k.as_str()));
+        }
+    }
+}
+
+pub fn item_view(i: &nc_protocol::Item, live_suffix: Option<&str>) -> ItemView {
+    let text = match live_suffix {
+        Some(extra) if !extra.is_empty() && i.status == ItemStatus::Streaming => {
+            let mut s = String::with_capacity(i.text.len() + extra.len());
+            s.push_str(&i.text);
+            s.push_str(extra);
+            s
+        }
+        _ => i.text.clone(),
+    };
+    let blocks = if i.kind == ItemKind::AssistantText {
+        markdown(&text)
+    } else {
+        vec![]
+    };
+    ItemView {
+        id: i.id.clone(),
+        turn_id: i.turn_id.clone(),
+        kind: match i.kind {
+            ItemKind::UserText => ItemKindView::User,
+            ItemKind::AssistantText => ItemKindView::Assistant,
+            ItemKind::Thinking => ItemKindView::Thinking,
+            ItemKind::ToolCall => ItemKindView::Tool,
+        },
+        state: match i.status {
+            ItemStatus::Streaming => ItemState::Streaming,
+            ItemStatus::Done => ItemState::Done,
+            ItemStatus::Aborted => ItemState::Aborted,
+        },
+        text,
+        blocks,
+        tool_name: i.tool.as_ref().map(|t| t.name.clone()),
+        tool_summary: i.tool.as_ref().map(|t| tool_summary(&t.name, &t.input)),
+        tool_input: i.tool.as_ref().map(|t| pretty(&t.input)),
+        result: i.result.as_ref().map(result_text),
+        is_error: i.is_error,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueuedView {
     pub id: String,
@@ -695,14 +854,17 @@ pub fn shell_view(
     }
 }
 
-pub fn thread_view(
-    d: nc_protocol::ThreadDetail,
+pub fn thread_view_cached(
+    d: &nc_protocol::ThreadDetail,
+    live: &HashMap<String, String>,
+    cache: &mut ItemViewCache,
     shell: Option<&nc_protocol::Shell>,
     host_id: &str,
     host_name: &str,
     catalog: Option<&ops::CatalogReply>,
-) -> ThreadView {
-    ThreadView {
+) -> SharedThreadView {
+    cache.prune(&d.items);
+    SharedThreadView {
         id: d.thread.id.clone(),
         title: d.thread.title.clone(),
         info: thread_info(&d.thread, shell, host_id, host_name, catalog),
@@ -743,31 +905,11 @@ pub fn thread_view(
         items: d
             .items
             .iter()
-            .map(|i| ItemView {
-                id: i.id.clone(),
-                turn_id: i.turn_id.clone(),
-                kind: match i.kind {
-                    ItemKind::UserText => ItemKindView::User,
-                    ItemKind::AssistantText => ItemKindView::Assistant,
-                    ItemKind::Thinking => ItemKindView::Thinking,
-                    ItemKind::ToolCall => ItemKindView::Tool,
-                },
-                state: match i.status {
-                    ItemStatus::Streaming => ItemState::Streaming,
-                    ItemStatus::Done => ItemState::Done,
-                    ItemStatus::Aborted => ItemState::Aborted,
-                },
-                text: i.text.clone(),
-                blocks: if i.kind == ItemKind::AssistantText {
-                    markdown(&i.text)
-                } else {
-                    vec![]
-                },
-                tool_name: i.tool.as_ref().map(|t| t.name.clone()),
-                tool_summary: i.tool.as_ref().map(|t| tool_summary(&t.name, &t.input)),
-                tool_input: i.tool.as_ref().map(|t| pretty(&t.input)),
-                result: i.result.as_ref().map(result_text),
-                is_error: i.is_error,
+            .map(|i| {
+                let suffix = (i.status == ItemStatus::Streaming)
+                    .then(|| live.get(&i.id).map(String::as_str))
+                    .flatten();
+                cache.get_or_build(i, suffix)
             })
             .collect(),
         requests: d
@@ -801,6 +943,25 @@ pub fn thread_view(
             })
             .collect(),
     }
+}
+
+pub fn thread_view(
+    d: nc_protocol::ThreadDetail,
+    shell: Option<&nc_protocol::Shell>,
+    host_id: &str,
+    host_name: &str,
+    catalog: Option<&ops::CatalogReply>,
+) -> ThreadView {
+    thread_view_cached(
+        &d,
+        &HashMap::new(),
+        &mut ItemViewCache::default(),
+        shell,
+        host_id,
+        host_name,
+        catalog,
+    )
+    .to_thread_view()
 }
 
 pub fn markdown(text: &str) -> Vec<MdBlock> {

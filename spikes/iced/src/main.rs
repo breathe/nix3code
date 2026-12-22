@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Instant;
 
 use iced::{Font, Size, Theme};
@@ -5,7 +6,7 @@ use iced_test::core::renderer::Headless as _;
 use iced_test::core::{self, mouse};
 use iced_test::renderer::Renderer;
 use iced_test::runtime::{UserInterface, user_interface};
-use nc_client::view::thread_view;
+use nc_client::view::{ItemViewCache, thread_view, thread_view_cached};
 use spike_iced::app::{Message, SpikeApp};
 use spike_iced::fixture::build_thread_fixture;
 use spike_iced::virtual_list::RenderMode;
@@ -113,8 +114,40 @@ fn run_bench(cli_backend: Option<String>) {
         }
         let view_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
         let pure_view_ms = (view_ms - clone_ms).max(0.0);
+
+        // Compare against new cached SharedThreadView (warm cache + streaming tail delta)
+        let mut cache = ItemViewCache::default();
+        let mut live = HashMap::new();
+        let tail_id = detail.items.last().map(|i| i.id.clone()).unwrap_or_default();
+        // Warm cache once
+        let _ = thread_view_cached(
+            &detail,
+            &live,
+            &mut cache,
+            Some(&shell),
+            "h1",
+            "max-framework",
+            None,
+        );
+        let t2 = Instant::now();
+        let mut last_shared = None;
+        for step in 0..iters {
+            live.insert(tail_id.clone(), format!(" tok{step}"));
+            last_shared = Some(thread_view_cached(
+                &detail,
+                &live,
+                &mut cache,
+                Some(&shell),
+                "h1",
+                "max-framework",
+                None,
+            ));
+        }
+        let cached_shared_ms = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        std::hint::black_box(last_shared);
+
         println!(
-            "core items={count:5} | Client::thread clone={clone_ms:7.2}ms | Hub::thread thread_view={pure_view_ms:7.2}ms | combined={view_ms:7.2}ms"
+            "core items={count:5} | uncached(clone={clone_ms:6.2}ms view={pure_view_ms:6.2}ms total={view_ms:6.2}ms) | cached_shared={cached_shared_ms:6.3}ms"
         );
         std::hint::black_box(last_view);
     }

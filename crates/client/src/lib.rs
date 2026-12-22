@@ -104,10 +104,12 @@ struct State {
     terminals: HashMap<String, OpenTerminal>,
 }
 
-/// An open thread: the last snapshot plus folded events, and text streamed ahead of the log.
+/// An open thread: the last snapshot plus folded events, text streamed ahead of the log, and
+/// cached rendered [`crate::view::ItemView`]s for finalized items.
 struct Open {
     detail: Option<ThreadDetail>,
     live: HashMap<String, String>,
+    view_cache: crate::view::ItemViewCache,
 }
 
 /// A subscribed interactive terminal: its metadata, output offset, and bounded raw scrollback.
@@ -309,6 +311,31 @@ impl Client {
         Some(d)
     }
 
+    /// Build a [`crate::view::SharedThreadView`] directly from the folded thread state without
+    /// cloning [`ThreadDetail`] or re-parsing finalized items' Markdown/tool JSON.
+    pub fn thread_shared(
+        &self,
+        id: &str,
+        host_id: &str,
+        host_name: &str,
+        catalog: Option<&ops::CatalogReply>,
+    ) -> Option<crate::view::SharedThreadView> {
+        let mut s = self.inner.state.lock().unwrap();
+        let state = &mut *s;
+        let shell = state.shell.as_ref();
+        let open = state.threads.get_mut(id)?;
+        let detail = open.detail.as_ref()?;
+        Some(crate::view::thread_view_cached(
+            detail,
+            &open.live,
+            &mut open.view_cache,
+            shell,
+            host_id,
+            host_name,
+            catalog,
+        ))
+    }
+
     /// Follow a thread: its snapshot now (if online) and its events from then on, also after
     /// reconnecting.
     pub async fn open_thread(&self, id: &str) -> Result<()> {
@@ -321,6 +348,7 @@ impl Client {
             .or_insert_with(|| Open {
                 detail: None,
                 live: HashMap::new(),
+                view_cache: crate::view::ItemViewCache::default(),
             });
         let handle = self.inner.conn.lock().unwrap().clone();
         match handle {
@@ -907,6 +935,7 @@ impl Inner {
             && let Some(d) = &mut open.detail
         {
             d.apply(stored);
+            open.view_cache.apply_event(&stored.event);
             // Streamed text the log now has, or no longer needs.
             match &stored.event {
                 Event::ItemTextAppended { item_id, text, .. } => {
@@ -996,6 +1025,7 @@ impl Inner {
         if let Some(open) = s.threads.get_mut(id) {
             open.detail = Some(detail);
             open.live.clear();
+            open.view_cache.clear();
         }
         drop(s);
         self.mark(|d| {

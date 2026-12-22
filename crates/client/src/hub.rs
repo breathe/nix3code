@@ -12,9 +12,9 @@ use tokio::sync::mpsc;
 
 use crate::view::{
     AuthorityView, ConnectionView, DirListingView, DomainCheckView, FileDiffView, FileReadView,
-    HostView, NewThread, ShellView, TerminalInfoView, TerminalView, ThreadView, catalog_view,
-    dir_listing_view, domain_check_view, file_diff_view, file_read_view, shell_view,
-    terminal_info_view, terminal_view, thread_view,
+    HostView, NewThread, SharedThreadView, ShellView, TerminalInfoView, TerminalView, ThreadView,
+    catalog_view, dir_listing_view, domain_check_view, file_diff_view, file_read_view, shell_view,
+    terminal_info_view, terminal_view,
 };
 use crate::{Client, Connection, DeviceKey, Enrollment, Error, Result};
 
@@ -271,13 +271,16 @@ impl Hub {
         out
     }
 
-    pub fn thread(&self, id: &str) -> Option<ThreadView> {
+    /// Shared zero-copy thread view backed by per-item caching (used by native Rust clients).
+    pub fn thread_shared(&self, id: &str) -> Option<SharedThreadView> {
         let h = self.host_of(id).ok()?;
-        let shell = h.client.shell();
         let catalog = h.catalog.lock().unwrap().clone();
         h.client
-            .thread(id)
-            .map(|d| thread_view(d, shell.as_ref(), &h.id, &h.name(), catalog.as_ref()))
+            .thread_shared(id, &h.id, &h.name(), catalog.as_ref())
+    }
+
+    pub fn thread(&self, id: &str) -> Option<ThreadView> {
+        self.thread_shared(id).map(|v| v.to_thread_view())
     }
 
     pub async fn open_thread(&self, id: &str) -> Result<()> {
