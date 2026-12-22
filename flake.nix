@@ -433,6 +433,10 @@
         // agents pkgs
       );
 
+      # Project name carried in channel records so followers refuse another project's record
+      # even if signed by the same key.
+      provable.project = "nix3code";
+
       # provable's checks: `fmt`, `clippy`, `compile`, and one `tests.<binary>` for each test
       # binary, which runs again only when that binary or the recorded sessions change.
       #   nix develop -c provable prove
