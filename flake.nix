@@ -468,7 +468,7 @@
       );
 
       # What a commit must meet before it counts as main: its checks passed on both macOS and
-      # Linux (signed by max-framework's `nix3code-passes` key).
+      # Linux (signed by max-framework's own key).
       #   nix develop -c provable admit --only-judge main
       # What `provable prove --builds` builds, pushes to the binary cache and signs: the server, whose
       # closure holds the pinned agent. The cache and the signing key belong to a machine (the
@@ -513,11 +513,11 @@
         # The gate signs the channel's commit as this authority and co-signs it with the
         # post-quantum ML-DSA-65 authority; followers pin both keys, so only what this gate
         # admitted is followed. Both keys live in the gating Mac's Secure Enclave.
-        channelAuthority = "nix3code-channel";
-        channelCosigner = "nix3code-channel-pq";
+        channelAuthority = "this-machine";
+        channelCosigner = "this-machine-pq";
         channelKeys = import ./nix/channel-keys.nix;
-        # Signed Linux check passes from max-framework (`nix3code-passes`).
-        passAuthority = "nix3code-passes";
+        # Linux's check passes come from max-framework, signed with its own key.
+        passAuthority = "this-machine-pq";
         passKeys = import ./nix/pass-keys.nix;
         # Allow enough time for a cold Linux check run on max-framework.
         wait = 900;

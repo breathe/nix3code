@@ -292,7 +292,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   Linux server from the cache and restarts the service once no turn is running
   (`modules/services/nix3code-server.nix` in the home repository).
 - The channel is signed. The `main` target lists the keys allowed to move it
-  (`channelKeys`), the gate signs each channel commit as the authority `nix3code-channel`,
+  (`channelKeys`), the gate signs each channel commit as the authority `this-machine`,
   and a follower pins the same key, so it follows only what this gate admitted. On the Mac
   that gates, the authority is a key its Secure Enclave holds: it signs and is never read,
   and what is on disk is a handle no other machine can use.
