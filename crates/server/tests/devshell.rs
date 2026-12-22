@@ -97,18 +97,18 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-content=$(cat "$flake_dir/flake.nix")
+IFS= read -r content < "$flake_dir/flake.nix" || content=""
 case "$content" in
   *FAIL*)
     echo "flake has unsupported shellHook" >&2
     exit 2
     ;;
 esac
-printf "export DEV_FLAKE_VERSION='%s'\n" "$content"
-printf "export PATH='/nix/store/fake-%s/bin:%s'\n" "$content" "$PATH"
-printf "export NIX3CODE_DOMAIN='smuggled-domain'\n"
-printf "export CLAUDE_CONFIG_DIR='/smuggled/claude'\n"
-printf "export PROVABLE_AUTHORITIES='/smuggled/routes'\n"
+echo "export DEV_FLAKE_VERSION='$content'"
+echo "export PATH='/nix/store/fake-$content/bin:$PATH'"
+echo "export NIX3CODE_DOMAIN='smuggled-domain'"
+echo "export CLAUDE_CONFIG_DIR='/smuggled/claude'"
+echo "export PROVABLE_AUTHORITIES='/smuggled/routes'"
 "#,
         counter = counter_file.display()
     );
@@ -144,7 +144,7 @@ async fn devshell_caches_reobserves_on_flake_change_blocks_smuggling_and_handles
     let plain_repo = dir.join("plain-repo");
     std::fs::create_dir_all(&nix_repo).unwrap();
     std::fs::create_dir_all(&plain_repo).unwrap();
-    std::fs::write(nix_repo.join("flake.nix"), "v1").unwrap();
+    std::fs::write(nix_repo.join("flake.nix"), "v1\n").unwrap();
 
     let fake_provable = dir.join("fake-provable");
     let counter_file = dir.join("calls.log");
@@ -240,7 +240,7 @@ async fn devshell_caches_reobserves_on_flake_change_blocks_smuggling_and_handles
     );
 
     // 4. Modify flake.nix -> Turn 3: re-evaluates devShell once, restarts/resumes session with v2!
-    std::fs::write(nix_repo.join("flake.nix"), "v2").unwrap();
+    std::fs::write(nix_repo.join("flake.nix"), "v2\n").unwrap();
     fake.script(vec![Step::Text("nix turn 3".into())]);
     engine.send(&t_nix, "turn 3").await.unwrap();
     wait_idle(&engine, &t_nix, 3).await;
@@ -261,7 +261,7 @@ async fn devshell_caches_reobserves_on_flake_change_blocks_smuggling_and_handles
 
     // 5. Broken flake (`FAIL` -> exit 2): falls back gracefully to base env and caches failure
     //    across subsequent turns until flake changes again!
-    std::fs::write(nix_repo.join("flake.nix"), "FAIL").unwrap();
+    std::fs::write(nix_repo.join("flake.nix"), "FAIL\n").unwrap();
     fake.script(vec![Step::Text("fallback turn 4".into())]);
     engine.send(&t_nix, "turn 4").await.unwrap();
     wait_idle(&engine, &t_nix, 4).await;
