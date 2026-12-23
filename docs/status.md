@@ -31,7 +31,7 @@ shrink to nothing.
   isolated per-project `CARGO_TARGET_DIR`) are live.
 
 - **Credential isolation still needed.** Separate provider login storage from tool
-  subprocesses, retire ambient credentials for unassigned projects, and prefer scoped
+  subprocesses, limit same-user reads of host credentials, and prefer scoped
   server operations over delivering long-lived credentials through domain files or
   `request_secret`. The server home mask does not cover the rest of the user's home.
 

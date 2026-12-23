@@ -112,25 +112,22 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   login runs only in directories of its own domain, and a login in no domain only in
   directories in none. Every directory of a thread must agree. This is checked when a
   thread is made and again at every turn, so moving a login or a root takes effect at once.
-- A domain names the credentials its agents are given: **authorities**, in provable's
-  sense (`provable-trust`, which the server uses as a library). The machine says how it has
-  each in one routes file, the one provable reads, named by `PROVABLE_AUTHORITIES` in the
-  login shell's environment and found no other way. A domain's authority is a name and the
-  family of tools it is for (ssh, git, aws, kubernetes, github, gcloud, docker), which
-  decides how it reaches them; a family takes one.
-- An agent of a domain starts with nothing of the login shell's for any family provable
-  knows (variables removed, and each tool pointed away from the home folder), then with the
-  domain's authorities the machine has. One it has not is left out, and the settings say
-  so. An authority is given only if the routes file puts it in the domain of the same name,
-  so one party's credential is never another's, whatever a domain names.
-- There is no "use the machine's own credentials" for a domain. A thread in no domain still
-  runs with the login shell's environment, as before domains: that is how everything not
-  yet moved into a domain keeps working, and it goes when nothing needs it.
-- So an agent in a domain cannot commit until the domain is given a Git configuration (its
-  identity is not a secret, but it is no longer inherited), nor push until it has an SSH key.
-- This keeps one party's credentials out of another's work by default. It is not a wall:
-  every agent runs as the same user and can read that user's files, a bare `ssh` not started
-  by Git reads `~/.ssh`, and curl reads `~/.netrc`. A user per domain is the step after.
+- A domain selects named authorities from the same machine catalogue that Provable uses.
+  `PROVABLE_AUTHORITIES` takes precedence over `authorities` in Provable's machine.json.
+  The server uses `provable-trust` for routes, chain checks, acquisition and environment
+  filtering. Biscuit attenuation remains in nix3code. Sharing the catalogue requires no
+  change to token formats or the location of either implementation.
+- Check the tool family and owning domain against the loaded catalogue before inspecting
+  a credential source. Git, SSH, AWS and Kubernetes take files. GitHub, gcloud and Docker
+  take directories. Sealed and vault routes produce a file. Hardware signers stay on the
+  host. The settings check and session launch apply the same eligibility rules.
+- Agents and terminals start with Provable's known credential families removed or pointed
+  away from personal configuration. An unassigned project receives no authorities. A named
+  domain adds only the credentials it requested and the machine can supply. For example,
+  a project that needs a Git identity can configure it locally or through its domain.
+- These rules govern the initial environment. Shell startup scripts can load other
+  configuration, and tools running as the same user may read credentials outside the
+  protected server home. A bare `ssh` can still consult `~/.ssh`.
 - Which authorities a session was given is logged by name and chain; it is not yet an
   event in the thread's record.
 - `nix3code domains` lists each domain with whether the machine has its authorities;

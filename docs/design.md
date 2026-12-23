@@ -89,6 +89,13 @@ flowchart LR
   `provable-trust` authorities (SSH, Git, GitHub, AWS, GCP, Kubernetes, Docker) into named
   domains (e.g., `oss`, `employer`). A login runs only inside its own domain's directories,
   and child agents receive only that domain's authorities — never ambient shell credentials.
+- **Minimize credential exposure.** Provable's machine routes are the authority catalogue.
+  Each project names what it needs. Prefer a host operation scoped to the resource and
+  revision, with a short lifetime and revocation, over passing a reusable secret to a
+  provider or shell. Check domain ownership and delivery requirements before opening any
+  credential. Hardware keys sign in place. Record authority names and chains without values.
+  Biscuit limits which server operations a caller can request. Those limits and the machine's
+  authority checks must both hold, regardless of which crate implements them.
 - **Attenuated agent tokens.** When an agent needs server capabilities (launching a child
   thread, reading sibling threads, requesting a secret from the user, or invoking typed
   workspace/Provable boundary tools), the server mints a short-lived Biscuit token attenuated

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use nc_protocol::wire::ops;
 use nc_protocol::{Domain, DomainAuthority};
-use provable_trust::{Acquired, Delivery, Given, Routes};
+use provable_trust::{Acquired, Delivery, Form, Given, Routes};
 use serde::Deserialize;
 
 /// The variable an agent can read to know its domain.
@@ -107,41 +107,72 @@ pub fn routes(env: &[(String, String)]) -> Result<Routes, String> {
     }
 }
 
-/// That an authority may be given to a domain's agents: it is for a family of tools, and
-/// the machine has it in the domain of the same name. A route of another party's is never
-/// given, whatever it is called.
-fn belongs(
-    domain: &Domain,
-    authority: &DomainAuthority,
-    routed: Option<&str>,
-) -> Result<(), String> {
-    if delivery(&authority.family).is_none() {
-        return Err(format!("{} is not a family of tools", authority.family));
-    }
-    match routed {
-        Some(d) if d == domain.name => Ok(()),
-        Some(other) => Err(format!(
-            "the authority {} belongs to the domain {other}",
-            authority.name
-        )),
-        None => Err(format!(
-            "the authority {} belongs to no domain on this machine",
-            authority.name
-        )),
-    }
-}
-
-/// One of a domain's authorities as this machine has it, or why it has not.
-pub fn acquire(
+/// Consult only catalogue metadata here. Even checking a route can inspect its
+/// source, and acquiring a sealed or vault route can invoke a hardware helper.
+/// Both operations must use the same immutable routes we authorized.
+fn authorize_delivery(
     routes: &Routes,
     domain: &Domain,
     authority: &DomainAuthority,
-) -> Result<Acquired, String> {
+) -> Result<Delivery, String> {
+    let family = delivery(&authority.family)
+        .ok_or_else(|| format!("{} is not a family of tools", authority.family))?;
+    let route = routes
+        .route(&authority.name)
+        .ok_or_else(|| format!("no route for {}", authority.name))?;
+    match route.domain.as_deref() {
+        Some(d) if d == domain.name => {}
+        Some(other) => {
+            return Err(format!(
+                "the authority {} belongs to the domain {other}",
+                authority.name
+            ));
+        }
+        None => {
+            return Err(format!(
+                "the authority {} belongs to no domain on this machine",
+                authority.name
+            ));
+        }
+    }
+    // Sealed and vault routes always open to a single file. Do not ask a
+    // helper to materialize one for a tool which needs a directory.
+    let directory = matches!(
+        family,
+        Delivery::GITHUB_CONFIG | Delivery::GCLOUD_CONFIG | Delivery::DOCKER_CONFIG
+    );
+    let compatible = match route.form {
+        Form::File if directory => route.source.is_dir(),
+        Form::File => route.source.is_file(),
+        Form::Sealed | Form::Vault => !directory,
+        Form::Hardware => {
+            return Err(format!(
+                "{} is a hardware signer and cannot be delivered to an agent",
+                authority.name
+            ));
+        }
+    };
+    if !compatible {
+        let kind = if directory { "directory" } else { "file" };
+        return Err(format!(
+            "{} needs an accessible {kind} for {}",
+            authority.name, authority.family
+        ));
+    }
+    Ok(family)
+}
+
+/// Provable validates the entire parent chain before opening the source.
+fn acquire(
+    routes: &Routes,
+    domain: &Domain,
+    authority: &DomainAuthority,
+) -> Result<(Acquired, Delivery), String> {
+    let delivery = authorize_delivery(routes, domain, authority)?;
     let acquired = routes
         .acquire(&authority.name)
         .map_err(|refusal| refusal.to_string())?;
-    belongs(domain, authority, acquired.domain.as_deref())?;
-    Ok(acquired)
+    Ok((acquired, delivery))
 }
 
 /// Whether the machine has each of a domain's authorities, and which it has for the domain.
@@ -156,9 +187,8 @@ pub fn check(domain: &Domain, env: &[(String, String)]) -> ops::DomainChecked {
         .map(|a| {
             // Asked without using it: nothing is unsealed and no hardware is asked.
             let had = routes.as_ref().map_err(Clone::clone).and_then(|r| {
-                let had = r.check(&a.name).map_err(|refusal| refusal.to_string())?;
-                belongs(domain, a, had.domain.as_deref())?;
-                Ok(had)
+                authorize_delivery(r, domain, a)?;
+                r.check(&a.name).map_err(|refusal| refusal.to_string())
             });
             ops::AuthorityState {
                 name: a.name.clone(),
@@ -174,7 +204,10 @@ pub fn check(domain: &Domain, env: &[(String, String)]) -> ops::DomainChecked {
     let available = routes
         .map(|r| {
             r.named()
-                .filter(|(_, route)| route.domain.as_deref() == Some(domain.name.as_str()))
+                .filter(|(_, route)| {
+                    route.domain.as_deref() == Some(domain.name.as_str())
+                        && route.form != Form::Hardware
+                })
                 .map(|(name, _)| name.clone())
                 .collect()
         })
@@ -186,10 +219,8 @@ pub fn check(domain: &Domain, env: &[(String, String)]) -> ops::DomainChecked {
 }
 
 /// The environment a thread's agent runs with, and what it was given (one line for each
-/// authority, by name and chain, never its content). A thread in no domain runs with the
-/// login shell's environment, as every thread did before domains. A thread in a domain
-/// loses the shell's credentials and gets the domain's authorities that the machine has;
-/// one it has not is left out and said in `missing`.
+/// authority, by name and chain, never its content). Without a domain, give
+/// no credentials. Unavailable authorities are omitted and reported in `missing`.
 pub struct Environment {
     pub env: Vec<(String, String)>,
     pub given: Vec<String>,
@@ -200,9 +231,13 @@ pub struct Environment {
 }
 
 pub fn environment(domain: Option<&Domain>, shell: &[(String, String)]) -> Environment {
+    let base = shell
+        .iter()
+        .filter(|(k, _)| k != NAME && k != ROUTES)
+        .cloned();
     let Some(domain) = domain else {
         return Environment {
-            env: shell.to_vec(),
+            env: provable_trust::environment(base, &provable_trust::FAMILIES, &[]),
             given: vec![],
             missing: vec![],
             held: vec![],
@@ -224,10 +259,9 @@ pub fn environment(domain: Option<&Domain>, shell: &[(String, String)]) -> Envir
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|r| acquire(r, domain, authority));
-        match (had, delivery(&authority.family)) {
-            (Ok(a), Some(d)) => acquired.push((a, d)),
-            (Err(why), _) => missing.push(format!("{}: {why}", authority.name)),
-            (Ok(_), None) => {}
+        match had {
+            Ok(pair) => acquired.push(pair),
+            Err(why) => missing.push(format!("{}: {why}", authority.name)),
         }
     }
     let given: Vec<Given> = acquired
@@ -237,10 +271,6 @@ pub fn environment(domain: Option<&Domain>, shell: &[(String, String)]) -> Envir
             delivery: *delivery,
         })
         .collect();
-    let base = shell
-        .iter()
-        .filter(|(k, _)| k != NAME && k != ROUTES)
-        .cloned();
     let mut env = provable_trust::environment(base, &provable_trust::FAMILIES, &given);
     env.push((NAME.into(), domain.name.clone()));
     Environment {
@@ -312,10 +342,29 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_in_no_domain_keeps_the_shell_environment() {
-        let (dir, shell) = machine("none");
+    fn no_domain_keeps_tools_but_inherits_no_authorities() {
+        let (dir, mut shell) = machine("none");
+        shell.push((NAME.into(), "spoofed".into()));
+        shell.push(("CARGO_REGISTRY_TOKEN".into(), "fixture".into()));
         let e = environment(None, &shell);
-        assert_eq!(e.env, shell);
+        assert_eq!(get(&e.env, "PATH"), Some("/bin"));
+        assert_eq!(get(&e.env, "EDITOR"), Some("vi"));
+        for key in [
+            ROUTES,
+            NAME,
+            "SSH_AUTH_SOCK",
+            "GH_TOKEN",
+            "AWS_PROFILE",
+            "ANTHROPIC_API_KEY",
+            "CARGO_REGISTRY_TOKEN",
+        ] {
+            assert_eq!(get(&e.env, key), None, "{key}");
+        }
+        assert!(
+            get(&e.env, "GIT_SSH_COMMAND")
+                .unwrap()
+                .contains("IdentityFile=none")
+        );
         assert!(e.given.is_empty() && e.missing.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -346,6 +395,88 @@ mod tests {
         assert!(e.given[0].starts_with("job: job-git-ssh"), "{:?}", e.given);
         assert!(!e.given[0].contains("secret"));
         assert!(e.missing.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delivery_shape_matches_the_tool_before_materialization() {
+        let (dir, shell) = machine("shape");
+        let folder = dir.join("profile");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let catalogue = serde_json::json!({
+            "schema": "provable.routes.v1",
+            "authorities": {
+                "folder": {"domain":"job","form":"file","source":folder},
+                "file": {"domain":"job","form":"file","source":dir.join("job-key")},
+                "sealed": {"domain":"job","form":"sealed","source":dir.join("job-key")},
+                "vault": {"domain":"job","form":"vault","source":dir.join("job-key")},
+            }
+        });
+        std::fs::write(dir.join("routes.json"), catalogue.to_string()).unwrap();
+        for (name, family) in [
+            ("folder", "ssh"),
+            ("file", "github"),
+            ("sealed", "gcloud"),
+            ("vault", "docker"),
+        ] {
+            let job = domain("job", &[(name, family)]);
+            let state = check(&job, &shell).authorities.remove(0);
+            assert!(!state.had);
+            let e = environment(Some(&job), &shell);
+            assert!(e.held.is_empty());
+            assert!(e.missing[0].contains(&state.detail));
+        }
+        let job = domain("job", &[("folder", "github")]);
+        assert!(check(&job, &shell).authorities[0].had);
+        assert_eq!(
+            get(&environment(Some(&job), &shell).env, "GH_CONFIG_DIR"),
+            folder.to_str()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn denied_routes_never_open_a_source_or_invoke_the_helper() {
+        let (dir, shell) = machine("preflight");
+        let marker = dir.join("helper-ran");
+        let helper = dir.join("helper");
+        std::fs::write(&helper, "#!/bin/sh\n: > \"${0%/*}/helper-ran\"\nexit 1\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let source = dir.join("job-key");
+        let catalogue = serde_json::json!({
+            "schema": "provable.routes.v1",
+            "helper": helper,
+            "authorities": {
+                "foreign": {"domain": "oss", "form": "sealed", "source": source},
+                "local": {"domain": "job", "form": "sealed", "source": source},
+                "signer": {"domain": "job", "form": "hardware", "source": source},
+                "absent": {"domain": "oss", "form": "file", "source": dir.join("private-path")},
+            }
+        });
+        std::fs::write(dir.join("routes.json"), catalogue.to_string()).unwrap();
+        let job = domain(
+            "job",
+            &[
+                ("foreign", "ssh"),
+                ("local", "unknown"),
+                ("signer", "git"),
+                ("absent", "aws"),
+                ("missing", "github"),
+            ],
+        );
+        let status = check(&job, &shell);
+        assert_eq!(status.available, ["local"]);
+        assert!(status.authorities.iter().all(|a| !a.had));
+        assert!(!status.authorities[3].detail.contains("private-path"));
+        assert!(!status.authorities[4].detail.contains("foreign"));
+        let e = environment(Some(&job), &shell);
+        assert!(e.given.is_empty() && e.held.is_empty());
+        assert_eq!(e.missing.len(), 5);
+        assert!(e.missing[0].contains("belongs to the domain oss"));
+        assert!(e.missing[1].contains("not a family"));
+        assert!(e.missing[2].contains("hardware signer"));
+        assert!(!marker.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
