@@ -412,6 +412,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                         Some(nc_protocol::Sender::User)
                     };
                     cur.push(Event::MessageQueued {
+                        review: false,
                         thread_id: t.id.clone(),
                         message_id: mid,
                         text: text.clone(),
@@ -463,6 +464,7 @@ fn build_batches(actions: &[Action]) -> (Vec<Vec<Event>>, Vec<String>) {
                 {
                     let mid = t.queued.remove(0);
                     cur.push(Event::MessageUnqueued {
+                        started_turn: None,
                         thread_id: t.id.clone(),
                         message_id: mid,
                     });

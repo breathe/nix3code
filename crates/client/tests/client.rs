@@ -529,3 +529,78 @@ async fn terminal_survives_reconnect_with_gapless_scrollback() {
 
     w.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn review_links_track_only_the_requested_turn_on_live_and_late_clients() {
+    let fake = Fake::default();
+    for _ in 0..2 {
+        fake.script(vec![
+            Step::Tool {
+                name: "Write".into(),
+                input: json!({"file_path":"a.txt"}),
+            },
+            Step::Text("done".into()),
+        ]);
+    }
+    fake.script(vec![Step::Text("received".into())]);
+    let w = World::new("review-links", &fake).await;
+    let e = &w.engine;
+    let p = e.add_project(&w.dir.join("project"), "Project").unwrap();
+    let a = e.add_account("Personal", None).unwrap();
+    let primary = e.create_thread(&p, &a, "Primary", "haiku").unwrap();
+    let peer = e.create_thread(&p, &a, "Peer", "haiku").unwrap();
+    let c = w.enrolled("desktop").await;
+    c.start();
+    until("initial sidebar", || c.shell()).await;
+    c.open_thread(&peer).await.unwrap();
+    c.send(&peer, "unrelated work").await.unwrap();
+    let pending = || {
+        c.thread(&peer)?
+            .requests
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Pending)
+    };
+    let first = until("unrelated approval", pending).await;
+    let receipt = e.queue_review(&primary, &peer, "review", "r1").unwrap();
+    let links = |client: &Client, id: &str| {
+        nc_client::view::shell_view(&client.shell()?, "host", "Mac", None)
+            .threads
+            .into_iter()
+            .find(|r| r.id == id)
+            .map(|r| r.reviews)
+    };
+    let queued = until("queued link", || links(&c, &primary)?.into_iter().next()).await;
+    assert_eq!(queued.label, "Queued · Review by Peer");
+    assert_eq!(queued.message_id, receipt.id);
+    assert_eq!(queued.thread_id, peer);
+    c.respond(&peer, &first.id, true).await.unwrap();
+    let second = until("review approval", || pending().filter(|r| r.id != first.id)).await;
+    let late = w.enrolled("phone").await;
+    late.start();
+    until("late sidebar", || late.shell()).await;
+    for client in [&c, &late] {
+        let out = links(client, &primary).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].label, "Needs approval · Review by Peer");
+        let back = links(client, &peer).unwrap();
+        assert_eq!(back[0].thread_id, primary);
+        assert_eq!(back[0].label, "Needs approval · Review for Primary");
+        assert_eq!(client.shell().unwrap().reviews, e.shell().unwrap().reviews);
+    }
+    c.respond(&peer, &second.id, true).await.unwrap();
+    for client in [&c, &late] {
+        until("review links cleared", || {
+            client.shell().filter(|s| s.reviews.is_empty())
+        })
+        .await;
+    }
+    until("reply processed", || {
+        e.thread(&primary)
+            .ok()??
+            .turns
+            .into_iter()
+            .find(|t| t.status == TurnStatus::Completed)
+    })
+    .await;
+    e.shutdown().await;
+}

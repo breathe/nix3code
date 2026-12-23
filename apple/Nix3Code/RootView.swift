@@ -268,6 +268,19 @@ struct SidebarContentView: View {
             Button("Delete…", role: .destructive) { deleting = row }
                 .disabled(row.state != .idle)
         }
+        ForEach(row.reviews, id: \.messageId) { review in
+            Button { actions.select(review.threadId) } label: {
+                Label(review.label, systemImage: "arrow.turn.down.right")
+                    .font(.caption)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 16)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.accentColor)
+        }
     }
 }
 

@@ -8,11 +8,11 @@ mod fold;
 mod model;
 pub mod wire;
 
-pub use event::{Event, ItemKind, Outcome, Resolution, Sender, ToolCall};
+pub use event::{Event, ItemKind, Outcome, Resolution, ReviewChange, Sender, ToolCall};
 pub use model::{
-    Account, Change, Checkpoint, Domain, DomainAuthority, FileChange, Item, ItemStatus, Project,
-    QueuedMessage, Request, RequestStatus, Shell, Thread, ThreadDetail, ThreadStatus, Turn,
-    TurnStatus, Worktree,
+    Account, Change, Checkpoint, Domain, DomainAuthority, FileChange, Item, ItemStatus,
+    PendingReview, Project, QueuedMessage, Request, RequestStatus, Shell, Thread, ThreadDetail,
+    ThreadStatus, Turn, TurnStatus, Worktree,
 };
 
 /// Streamed text that is not yet in the log: it reaches the log in batches as

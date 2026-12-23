@@ -75,6 +75,7 @@ fn legacy_phase1_events_deserialize_and_fold() {
     ];
 
     let mut shell = Shell {
+        reviews: vec![],
         seq: 0,
         projects: vec![],
         accounts: vec![],
@@ -382,4 +383,26 @@ fn terminal_wire_defaults_statuses_and_forward_compat() {
             ..
         }
     ));
+}
+
+#[test]
+fn legacy_sidebars_and_queues_do_not_invent_reviews() {
+    let shell: Shell = serde_json::from_value(json!({
+        "seq": 1, "threads": [], "projects": [], "accounts": []
+    }))
+    .unwrap();
+    assert!(shell.reviews.is_empty());
+    assert!(
+        serde_json::to_value(shell)
+            .unwrap()
+            .get("reviews")
+            .is_none()
+    );
+    for raw in [
+        json!({"type":"message_queued","thread_id":"peer","message_id":"q","text":"ordinary"}),
+        json!({"type":"message_unqueued","thread_id":"peer","message_id":"q"}),
+    ] {
+        let event: Event = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), raw);
+    }
 }

@@ -430,6 +430,7 @@ fn running_turns_are_counted_without_opening_the_store() {
 fn a_receipt_conflict_rolls_back_the_log_queue_and_reorder() {
     let mut s = store();
     let queue = |id: &str| Event::MessageQueued {
+        review: false,
         thread_id: T.into(),
         message_id: id.into(),
         text: "review".into(),
@@ -472,12 +473,14 @@ fn a_queue_claim_requires_the_original_message_and_commits_with_its_turn() {
     let mut s = store();
     let mut claim = turn("claimed");
     claim.push(Event::MessageUnqueued {
+        started_turn: Some("claimed".into()),
         thread_id: T.into(),
         message_id: "q".into(),
     });
     s.append(
         2,
         &[Event::MessageQueued {
+            review: false,
             thread_id: T.into(),
             message_id: "q".into(),
             text: "edited".into(),
@@ -517,9 +520,10 @@ fn queue_review(s: &mut Store) {
         *provider_session_id = "s-caller".into();
     }
     s.append(1, &[caller]).unwrap();
-    s.append_delivery(
+    s.append_with_send_receipt(
         2,
         &[Event::MessageQueued {
+            review: true,
             thread_id: T.into(),
             message_id: "q".into(),
             text: "write a.txt".into(),
@@ -529,7 +533,6 @@ fn queue_review(s: &mut Store) {
             }),
         }],
         Some("r"),
-        true,
     )
     .unwrap();
 }
@@ -540,9 +543,12 @@ fn review_follows_promotion_and_restart_then_retires() {
     queue_review(&mut s);
     let mut batch = turn("original");
     batch.push(Event::MessageUnqueued {
+        started_turn: Some("original".into()),
         thread_id: T.into(),
         message_id: "q".into(),
     });
+    assert!(s.append(3, &batch[batch.len() - 1..]).is_err());
+    let mut live = s.shell().unwrap();
     s.append(3, &batch).unwrap();
     let end = |id: &str, cause: Option<&str>| Event::TurnEnded {
         thread_id: T.into(),
@@ -555,6 +561,13 @@ fn review_follows_promotion_and_restart_then_retires() {
     s.append(4, &[end("original", Some("server_restart"))])
         .unwrap();
     s.rebuild().unwrap();
+    let sync = |s: &Store, live: &mut nc_protocol::Shell| {
+        for event in s.events_after(live.seq, None, 100).unwrap() {
+            live.apply(&event);
+        }
+        assert_eq!(live.reviews, s.shell().unwrap().reviews);
+    };
+    sync(&s, &mut live);
     let expected = Some(("caller".to_owned(), "q".to_owned()));
     assert_eq!(s.review_recipient(T, "original").unwrap(), expected);
     let mut resumed = turn("next");
@@ -562,9 +575,11 @@ fn review_follows_promotion_and_restart_then_retires() {
         *continues = Some("original".into());
     }
     s.append(5, &resumed).unwrap();
+    sync(&s, &mut live);
     assert_eq!(s.review_recipient(T, "original").unwrap(), None);
     assert_eq!(s.review_recipient(T, "next").unwrap(), expected);
     s.append(6, &[end("next", None)]).unwrap();
+    sync(&s, &mut live);
     s.rebuild().unwrap();
     assert_eq!(s.review_recipient(T, "next").unwrap(), None);
     assert!(s.get_send_receipt("caller", T, "r").unwrap().is_some());
@@ -579,6 +594,7 @@ fn editing_withdrawing_or_archiving_cancels_review() {
             text: "changed".into(),
         },
         Event::MessageUnqueued {
+            started_turn: None,
             thread_id: T.into(),
             message_id: "q".into(),
         },
@@ -598,7 +614,13 @@ fn editing_withdrawing_or_archiving_cancels_review() {
         let mut s = store();
         queue_review(&mut s);
         assert!(s.review_recipient(T, "q").unwrap().is_some());
+        let mut live = s.shell().unwrap();
         s.append(3, &[event]).unwrap();
+        for update in s.events_after(live.seq, None, 10).unwrap() {
+            live.apply(&update);
+        }
+        assert!(live.reviews.is_empty());
+        assert_eq!(live.reviews, s.shell().unwrap().reviews);
         assert!(s.review_recipient(T, "q").unwrap().is_none());
     }
 }

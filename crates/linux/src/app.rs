@@ -1812,6 +1812,15 @@ impl App {
                     button::secondary
                 });
                 threads_col = threads_col.push(btn);
+                for review in &t.reviews {
+                    threads_col = threads_col.push(
+                        button(text(&review.label).size(11))
+                            .style(button::text)
+                            .padding([4, 16])
+                            .width(Length::Fill)
+                            .on_press(Message::SelectThread(review.thread_id.clone())),
+                    );
+                }
             }
         }
 

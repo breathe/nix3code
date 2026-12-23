@@ -419,6 +419,7 @@ impl Engine {
         let message_id = new_id();
         self.inner.append_intake(
             vec![Event::MessageQueued {
+                review: false,
                 thread_id: thread_id.to_owned(),
                 message_id: message_id.clone(),
                 text: text.to_owned(),
@@ -637,6 +638,7 @@ impl Engine {
         self.inner.append_intake(
             vec![
                 Event::MessageQueued {
+                    review: false,
                     thread_id: thread_id.to_owned(),
                     message_id: message_id.clone(),
                     text: text.to_owned(),
@@ -667,6 +669,7 @@ impl Engine {
             return Err(Error::NotFound(format!("queued message {message_id}")));
         }
         self.inner.append(vec![Event::MessageUnqueued {
+            started_turn: None,
             thread_id: thread_id.to_owned(),
             message_id: message_id.to_owned(),
         }])?;
@@ -951,6 +954,7 @@ impl Engine {
         ];
         if let Some(id) = queued_id {
             batch.push(Event::MessageUnqueued {
+                started_turn: Some(turn_id.clone()),
                 thread_id: thread_id.to_owned(),
                 message_id: id.to_owned(),
             });

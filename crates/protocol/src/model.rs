@@ -97,9 +97,21 @@ pub struct Thread {
     pub updated_at: i64,
 }
 
+/// One accepted review. The binding starts as the message ID and follows
+/// the reviewing turn through any restart continuations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReview {
+    pub caller: String,
+    pub reviewer: String,
+    pub message: String,
+    pub binding: String,
+}
+
 /// The sidebar: everything except thread contents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Shell {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<PendingReview>,
     pub seq: u64,
     pub projects: Vec<Project>,
     pub accounts: Vec<Account>,

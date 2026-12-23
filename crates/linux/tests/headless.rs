@@ -50,6 +50,7 @@ fn sample_shell() -> ShellView {
         domains: vec![],
         threads: vec![
             ThreadRow {
+                reviews: vec![],
                 id: "t-main".into(),
                 title: "Build Linux Iced client".into(),
                 info: sample_info(),
@@ -60,6 +61,7 @@ fn sample_shell() -> ShellView {
                 updated_at: 200,
             },
             ThreadRow {
+                reviews: vec![],
                 id: "t-second".into(),
                 title: "Audit Biscuit policy".into(),
                 info: sample_info(),
@@ -851,4 +853,31 @@ fn accounts_modal_renders_device_code_and_paste_code_flows() {
             .is_ok()
     );
     assert!(sim3.find("Add Login").is_err());
+}
+
+#[test]
+fn review_links_open_the_other_thread_in_both_directions() {
+    let mut shell = sample_shell();
+    for (index, target, label) in [
+        (0, "t-second", "Review by Peer"),
+        (1, "t-main", "Review for Primary"),
+    ] {
+        shell.threads[index]
+            .reviews
+            .push(nc_client::view::ReviewLink {
+                message_id: "request".into(),
+                thread_id: target.into(),
+                label: label.into(),
+            });
+    }
+    let mut app = App::from_views(sample_hosts(), Some(shell), None);
+    for (label, target) in [
+        ("Review by Peer", "t-second"),
+        ("Review for Primary", "t-main"),
+    ] {
+        interact(&mut app, Size::new(1280.0, 800.0), |sim| {
+            sim.click(label).expect("open review link");
+        });
+        assert_eq!(app.selected_thread_id.as_deref(), Some(target));
+    }
 }

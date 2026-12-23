@@ -382,6 +382,7 @@ impl Inner {
             }
             return Ok(Some((
                 Event::MessageQueued {
+                    review: false,
                     thread_id: recipient,
                     message_id: new_id(),
                     text,
@@ -423,6 +424,7 @@ impl Inner {
         }
         Ok(Some((
             Event::MessageQueued {
+                review: false,
                 thread_id: parent,
                 message_id: new_id(),
                 text,
@@ -583,6 +585,7 @@ impl Engine {
         }
         let id = new_id();
         let event = Event::MessageQueued {
+            review: true,
             thread_id: target.id.clone(),
             message_id: id.clone(),
             text: message.trim().to_owned(),
@@ -592,7 +595,7 @@ impl Engine {
             }),
         };
         self.inner
-            .append_locked(&mut store, vec![event], Some(request_id), true)?;
+            .append_locked(&mut store, vec![event], Some(request_id))?;
         let _ = self.inner.idle.send(target.id.clone());
         Ok(SendReceipt {
             thread_id: target.id.clone(),

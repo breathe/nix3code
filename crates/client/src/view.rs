@@ -275,8 +275,17 @@ pub enum ThreadState {
     Waiting,
 }
 
+/// A one-shot peer request, shown at both ends until its terminal event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewLink {
+    pub message_id: String,
+    pub thread_id: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadRow {
+    pub reviews: Vec<ReviewLink>,
     pub id: String,
     pub title: String,
     pub info: ThreadInfo,
@@ -850,17 +859,60 @@ pub fn file_diff_view(f: ops::FileDiff) -> FileDiffView {
     }
 }
 
+fn review_links(shell: &nc_protocol::Shell) -> HashMap<&str, Vec<ReviewLink>> {
+    let mut links = HashMap::new();
+    if shell.reviews.is_empty() {
+        return links;
+    }
+    let threads: HashMap<_, _> = shell
+        .threads
+        .iter()
+        .filter(|t| !t.archived)
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    for request in &shell.reviews {
+        let (Some(caller), Some(peer)) = (
+            threads.get(request.caller.as_str()),
+            threads.get(request.reviewer.as_str()),
+        ) else {
+            continue;
+        };
+        let phase = if request.binding == request.message {
+            "Queued"
+        } else if peer.active_turn_id.as_ref() != Some(&request.binding) {
+            "Interrupted"
+        } else if peer.pending_requests > 0 {
+            "Needs approval"
+        } else {
+            "In progress"
+        };
+        for (from, to, direction) in [(caller, peer, "Review by"), (peer, caller, "Review for")] {
+            links
+                .entry(from.id.as_str())
+                .or_insert_with(Vec::new)
+                .push(ReviewLink {
+                    message_id: request.message.clone(),
+                    thread_id: to.id.clone(),
+                    label: format!("{phase} · {direction} {}", to.title),
+                });
+        }
+    }
+    links
+}
+
 pub fn shell_view(
     s: &nc_protocol::Shell,
     host_id: &str,
     host_name: &str,
     catalog: Option<&ops::CatalogReply>,
 ) -> ShellView {
+    let mut links = review_links(s);
     ShellView {
         threads: s
             .threads
             .iter()
             .map(|t| ThreadRow {
+                reviews: links.remove(t.id.as_str()).unwrap_or_default(),
                 id: t.id.clone(),
                 title: t.title.clone(),
                 info: thread_info(t, Some(s), host_id, host_name, catalog),

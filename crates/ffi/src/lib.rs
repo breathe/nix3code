@@ -1040,7 +1040,15 @@ impl From<view::ThreadState> for ThreadState {
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ReviewLink {
+    pub message_id: String,
+    pub thread_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ThreadRow {
+    pub reviews: Vec<ReviewLink>,
     pub id: String,
     pub title: String,
     pub info: ThreadInfo,
@@ -1054,6 +1062,15 @@ pub struct ThreadRow {
 impl From<view::ThreadRow> for ThreadRow {
     fn from(v: view::ThreadRow) -> Self {
         ThreadRow {
+            reviews: v
+                .reviews
+                .into_iter()
+                .map(|r| ReviewLink {
+                    message_id: r.message_id,
+                    thread_id: r.thread_id,
+                    label: r.label,
+                })
+                .collect(),
             id: v.id,
             title: v.title,
             info: v.info.into(),

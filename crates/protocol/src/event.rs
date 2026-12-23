@@ -76,6 +76,9 @@ pub enum Event {
     /// A message sent while a turn was running. It waits, and becomes the next turn's message
     /// once the thread is idle.
     MessageQueued {
+        /// Only a server-accepted request for a one-shot peer reply.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
         thread_id: String,
         message_id: String,
         text: String,
@@ -97,6 +100,9 @@ pub enum Event {
     },
     /// A queued message left the queue: its turn started, or it was withdrawn.
     MessageUnqueued {
+        /// Present on promotion, absent on withdrawal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_turn: Option<String>,
         thread_id: String,
         message_id: String,
     },
@@ -302,6 +308,88 @@ pub enum Resolution {
     Denied,
     /// The agent withdrew it, or its process went away.
     Expired,
+}
+
+/// Shared lifecycle for the receipt table and the live sidebar.
+pub enum ReviewChange<'a> {
+    Requested {
+        caller: &'a str,
+        reviewer: &'a str,
+        message: &'a str,
+    },
+    Bind {
+        reviewer: &'a str,
+        from: &'a str,
+        to: Option<&'a str>,
+    },
+    CancelThread(&'a str),
+}
+
+impl Event {
+    pub fn review_change(&self) -> Option<ReviewChange<'_>> {
+        use ReviewChange::*;
+        Some(match self {
+            Self::MessageQueued {
+                review: true,
+                thread_id,
+                message_id,
+                sender:
+                    Some(Sender::Agent {
+                        thread_id: caller, ..
+                    }),
+                ..
+            } => Requested {
+                caller,
+                reviewer: thread_id,
+                message: message_id,
+            },
+            Self::MessageUnqueued {
+                thread_id,
+                message_id,
+                started_turn,
+            } => Bind {
+                reviewer: thread_id,
+                from: message_id,
+                to: started_turn.as_deref(),
+            },
+            Self::MessageEdited {
+                thread_id,
+                message_id,
+                ..
+            } => Bind {
+                reviewer: thread_id,
+                from: message_id,
+                to: None,
+            },
+            Self::TurnStarted {
+                thread_id,
+                turn_id,
+                continues: Some(prev),
+                ..
+            } => Bind {
+                reviewer: thread_id,
+                from: prev,
+                to: Some(turn_id),
+            },
+            Self::TurnEnded {
+                thread_id,
+                turn_id,
+                cause,
+                ..
+            } if !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown")) => Bind {
+                reviewer: thread_id,
+                from: turn_id,
+                to: None,
+            },
+            Self::ThreadDeleted { thread_id }
+            | Self::ThreadArchived {
+                thread_id,
+                archived: true,
+            }
+            | Self::ThreadModeSet { thread_id, .. } => CancelThread(thread_id),
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(test)]

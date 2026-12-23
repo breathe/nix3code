@@ -174,12 +174,14 @@ fn phase1_v1_database_migrates_rebuilds_and_accepts_modern_events() {
             200,
             &[
                 Event::MessageQueued {
+                    review: false,
                     thread_id: "t1".into(),
                     message_id: "m1".into(),
                     text: "first".into(),
                     sender: None,
                 },
                 Event::MessageQueued {
+                    review: false,
                     thread_id: "t1".into(),
                     message_id: "m2".into(),
                     text: "second".into(),

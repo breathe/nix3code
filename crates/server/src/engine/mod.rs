@@ -748,7 +748,7 @@ impl Inner {
     }
 
     fn append_intake(&self, events: Vec<Event>, request_id: Option<&str>) -> Result<u64> {
-        self.append_locked(&mut self.store.lock().unwrap(), events, request_id, false)
+        self.append_locked(&mut self.store.lock().unwrap(), events, request_id)
     }
 
     fn append_locked(
@@ -756,7 +756,6 @@ impl Inner {
         store: &mut Store,
         mut events: Vec<Event>,
         request_id: Option<&str>,
-        review: bool,
     ) -> Result<u64> {
         let at = now_ms();
         let intake_hop = self.intake_wakeup(&events)?;
@@ -791,7 +790,7 @@ impl Inner {
                 events.push(event);
             }
         }
-        let last = store.append_delivery(at, &events, request_id, review)?;
+        let last = store.append_with_send_receipt(at, &events, request_id)?;
         let first = last + 1 - events.len() as u64;
         if let Some(hop) = intake_hop
             && let Some(target) = events[0].thread_id()

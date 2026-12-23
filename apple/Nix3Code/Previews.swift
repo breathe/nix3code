@@ -59,6 +59,7 @@ enum PreviewFixtures {
 
     static let sidebarThreads: [ThreadRow] = [
         ThreadRow(
+            reviews: [],
             id: "t-waiting",
             title: "Run migration & verify rollback",
             info: macInfo,
@@ -69,9 +70,10 @@ enum PreviewFixtures {
             updatedAt: nowMs - 20_000
         ),
         ThreadRow(
+            reviews: [ReviewLink(messageId: "review-1", threadId: "t-pinned", label: "In progress · Review for Design doc & architecture notes")],
             id: "t-running",
             title: "Refactor multi-host view models",
-            info: linuxInfo,
+            info: macInfo,
             state: .running,
             pendingRequests: 0,
             pinned: false,
@@ -79,6 +81,7 @@ enum PreviewFixtures {
             updatedAt: nowMs - 90_000
         ),
         ThreadRow(
+            reviews: [ReviewLink(messageId: "review-1", threadId: "t-running", label: "In progress · Review by Refactor multi-host view models")],
             id: "t-pinned",
             title: "Design doc & architecture notes",
             info: macInfo,
@@ -89,6 +92,7 @@ enum PreviewFixtures {
             updatedAt: nowMs - 7_200_000
         ),
         ThreadRow(
+            reviews: [],
             id: "t-idle-1",
             title: "Add property-based tests for fold parity",
             info: macInfo,
@@ -99,6 +103,7 @@ enum PreviewFixtures {
             updatedAt: nowMs - 1_800_000
         ),
         ThreadRow(
+            reviews: [],
             id: "t-idle-2",
             title: "Deploy pinned clis offer to max-framework",
             info: linuxInfo,
@@ -109,6 +114,7 @@ enum PreviewFixtures {
             updatedAt: nowMs - 86_400_000
         ),
         ThreadRow(
+            reviews: [],
             id: "t-archived",
             title: "Phase 0 Secure Enclave spike",
             info: macInfo,

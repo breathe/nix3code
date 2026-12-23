@@ -169,23 +169,16 @@ impl Store {
         events: &[Event],
         request_id: Option<&str>,
     ) -> Result<u64> {
-        self.append_delivery(at, events, request_id, false)
-    }
-
-    pub fn append_delivery(
-        &mut self,
-        at: i64,
-        events: &[Event],
-        request_id: Option<&str>,
-        review: bool,
-    ) -> Result<u64> {
+        let review = events
+            .iter()
+            .any(|e| matches!(e, Event::MessageQueued { review: true, .. }));
         if review && (request_id.is_none() || !matches!(events, [Event::MessageQueued { .. }])) {
             return invariant("a review requires a queued receipt");
         }
         let tx = self.conn.transaction()?;
         // A checkpoint may take long enough for a queued prompt to be edited,
         // moved or withdrawn. Claim only the same head that we prepared.
-        if let [
+        let promotion = if let [
             Event::TurnStarted {
                 thread_id, turn_id, ..
             },
@@ -194,6 +187,7 @@ impl Store {
             Event::MessageUnqueued {
                 thread_id: target,
                 message_id,
+                started_turn,
             },
         ] = events
         {
@@ -201,51 +195,40 @@ impl Store {
                 "SELECT id = ?2 AND text = ?3 FROM queued WHERE thread_id = ?1 ORDER BY position, seq LIMIT 1",
                 params![thread_id, message_id, text], |r| r.get::<_,bool>(0)
             ).optional()?;
-            if target != thread_id || current != Some(true) {
+            if target != thread_id
+                || current != Some(true)
+                || started_turn.as_ref() != Some(turn_id)
+            {
                 return invariant("queue head changed before turn start");
             }
-            move_review(&tx, thread_id, message_id, turn_id)?;
-        }
+            Some(events.len() - 1)
+        } else {
+            None
+        };
         let mut seq = 0;
-        for e in events {
+        for (index, e) in events.iter().enumerate() {
+            if matches!(
+                e,
+                Event::MessageUnqueued {
+                    started_turn: Some(_),
+                    ..
+                }
+            ) && promotion != Some(index)
+            {
+                return invariant("a promotion must start its turn in the same batch");
+            }
             tx.execute(
                 "INSERT INTO events (at, thread_id, type, data) VALUES (?1, ?2, ?3, ?4)",
                 params![at, e.thread_id(), e.kind(), serde_json::to_string(e)?],
             )?;
             seq = tx.last_insert_rowid() as u64;
             apply(&tx, seq, at, e)?;
-            // Receipt state is already current during rebuild, so only advance
-            // it on live writes. Promotion moved the binding before unqueue.
-            match e {
-                Event::MessageEdited {
-                    thread_id,
-                    message_id,
-                    ..
+            // Receipts survive rebuilds. Advance them only on live writes.
+            match e.review_change() {
+                Some(nc_protocol::ReviewChange::Bind { reviewer, from, to }) => {
+                    move_review(&tx, reviewer, from, to.unwrap_or_default())?
                 }
-                | Event::MessageUnqueued {
-                    thread_id,
-                    message_id,
-                } => move_review(&tx, thread_id, message_id, "")?,
-                Event::TurnStarted {
-                    thread_id,
-                    turn_id,
-                    continues: Some(prev),
-                    ..
-                } => move_review(&tx, thread_id, prev, turn_id)?,
-                Event::TurnEnded {
-                    thread_id,
-                    turn_id,
-                    cause,
-                    ..
-                } if !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown")) => {
-                    move_review(&tx, thread_id, turn_id, "")?
-                }
-                Event::ThreadDeleted { thread_id }
-                | Event::ThreadArchived {
-                    thread_id,
-                    archived: true,
-                }
-                | Event::ThreadModeSet { thread_id, .. } => {
+                Some(nc_protocol::ReviewChange::CancelThread(thread_id)) => {
                     tx.execute("UPDATE mcp_send_receipts SET review_binding='' WHERE review_binding <> '' AND (caller_thread_id=?1 OR target_thread_id=?1)",[thread_id])?;
                 }
                 _ => {}
@@ -546,7 +529,23 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let threads = self.threads("1 = 1 ORDER BY pinned DESC, updated_at DESC, id", [])?;
+        let reviews = self
+            .conn
+            .prepare(
+                "SELECT caller_thread_id, target_thread_id, delivery_id, review_binding
+             FROM mcp_send_receipts WHERE review_binding <> '' ORDER BY rowid",
+            )?
+            .query_map([], |r| {
+                Ok(nc_protocol::PendingReview {
+                    caller: r.get(0)?,
+                    reviewer: r.get(1)?,
+                    message: r.get(2)?,
+                    binding: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Shell {
+            reviews,
             seq: self.last_seq()?,
             projects,
             accounts,
@@ -987,6 +986,7 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             }
         }
         Event::MessageQueued {
+            review: _,
             thread_id,
             message_id,
             text,
@@ -1031,6 +1031,7 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             }
         }
         Event::MessageUnqueued {
+            started_turn: _,
             thread_id,
             message_id,
         } => {

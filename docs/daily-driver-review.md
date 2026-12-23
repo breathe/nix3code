@@ -119,5 +119,7 @@ and rate limits remain in memory. A notice blocked by a limit is logged and the
 result remains available through `task_status`. The [authenticated MCP test](../crates/server/tests/mcp.rs)
 now covers a requested Plan reply to an Auto caller, denial of unsolicited reverse
 messages and refusal of read-only and send-only tokens. The engine test checks
-that a restarted reviewer returns only the resumed result. The client relationship
-view and live end-to-end trial remain open.
+that a restarted reviewer returns only the resumed result. The [two-client test](../crates/client/tests/client.rs)
+checks the same sidebar links on a live connection and a fresh subscription.
+The [Iced simulator](../crates/linux/tests/headless.rs) exercises navigation
+in both directions. The live end-to-end trial remains open.

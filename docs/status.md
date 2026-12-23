@@ -52,8 +52,10 @@ shrink to nothing.
   commits, and queues an eligible parent notice when the child finishes. Provider
   execution can still be interrupted after intake. Cancellation suppression and hop
   accounting are process-local. One-shot replies from existing reviewers are live
-  through MCP. Clients display the returned agent message but lack a pending-review
-  indicator or a dedicated cancellation control. See the [daily driver review](daily-driver-review.md)
+  through MCP. The native sidebars link both participants while a review is
+  queued, running, waiting for approval or interrupted. Withdrawing a queued
+  request cancels the review. There is no separate control for cancelling
+  the return notice once the turn starts. See the [daily driver review](daily-driver-review.md)
   for the persistent reviewer and recovery scenarios.
 - **Evidence panels & declarative fleets.** Single-host read-only Evidence panels are live
   across `nc-protocol`, `nc-server`, `nc-client`, `nc-ffi`, Iced, and SwiftUI (cached local

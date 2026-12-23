@@ -14,6 +14,30 @@ impl Shell {
             return;
         }
         self.seq = s.seq;
+        use crate::ReviewChange;
+        match s.event.review_change() {
+            Some(ReviewChange::Requested {
+                caller,
+                reviewer,
+                message,
+            }) => self.reviews.push(crate::PendingReview {
+                caller: caller.into(),
+                reviewer: reviewer.into(),
+                message: message.into(),
+                binding: message.into(),
+            }),
+            Some(ReviewChange::Bind { reviewer, from, to }) => self.reviews.retain_mut(|r| {
+                if r.reviewer == reviewer && r.binding == from {
+                    let Some(turn) = to else { return false };
+                    r.binding = turn.into();
+                }
+                true
+            }),
+            Some(ReviewChange::CancelThread(id)) => {
+                self.reviews.retain(|r| r.caller != id && r.reviewer != id)
+            }
+            None => {}
+        }
         match &s.event {
             Event::ProjectAdded {
                 project_id,
