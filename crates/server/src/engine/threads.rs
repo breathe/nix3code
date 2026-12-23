@@ -1044,18 +1044,20 @@ impl Engine {
                         }
                     }
                 };
-                if let Err(reason) = probe_res {
-                    return Err(Error::Invalid(format!(
-                        "OS process confinement is required but unavailable ({reason}). Fix the host sandbox environment or explicitly start `nix3code serve --allow-unconfined` if you accept unconfined agent execution."
-                    )));
+                if let Err(msg) = crate::confinement::verify_policy_for_launch(
+                    &policy,
+                    &probe_res,
+                    cfg!(target_os = "linux"),
+                ) {
+                    return Err(Error::Invalid(msg));
                 }
                 if cfg!(target_os = "linux") {
-                    let missing = policy.missing_linux_paths();
-                    if !missing.is_empty() {
+                    let optional_missing = policy.missing_optional_linux_paths();
+                    if !optional_missing.is_empty() {
                         tracing::debug!(
                             thread = %thread.id,
-                            ?missing,
-                            "linux bwrap confinement: non-existent protected paths cannot be overlaid until created"
+                            ?optional_missing,
+                            "linux bwrap confinement: legitimately absent optional paths skipped"
                         );
                     }
                 }

@@ -65,4 +65,44 @@ mod tests {
         assert!(!antigravity::is_sign_in_required(&nc_agent::Error::Timeout));
         let _ = Path::new("/tmp");
     }
+
+    #[test]
+    fn acp_args_always_pin_gemini_dir_and_app_data_dir() {
+        let cfg = Path::new("/tmp/nix3code/accounts/a1");
+        let add = vec![std::path::PathBuf::from("/tmp/extra")];
+        let stdio_args: Vec<String> = antigravity::acp_args(cfg, &add, false)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            stdio_args,
+            vec![
+                "acp",
+                "--stdio",
+                "--disable-telemetry",
+                "--gemini-dir",
+                "/tmp/nix3code/accounts/a1",
+                "--app-data-dir",
+                antigravity::APP_DATA_DIR_NAME,
+                "--add-dir",
+                "/tmp/extra",
+            ]
+        );
+
+        let login_args: Vec<String> = antigravity::acp_args(cfg, &[], true)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            login_args,
+            vec![
+                "acp",
+                "--login",
+                "--gemini-dir",
+                "/tmp/nix3code/accounts/a1",
+                "--app-data-dir",
+                antigravity::APP_DATA_DIR_NAME,
+            ]
+        );
+    }
 }

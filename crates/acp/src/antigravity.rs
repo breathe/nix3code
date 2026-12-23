@@ -21,6 +21,31 @@ use crate::session::{AcpSession, SessionOptions};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(45);
 const AUTH_METHOD: &str = "oauth-personal";
+/// Subdirectory beneath `--gemini-dir` where `agy acp` stores profile credentials and state.
+/// Note: `agy` joins `--app-data-dir` beneath `--gemini-dir` even when absolute, so keep it relative.
+pub const APP_DATA_DIR_NAME: &str = "antigravity-acp";
+
+/// Build the CLI argument list for `agy acp`, always pinning `--gemini-dir` and
+/// `--app-data-dir` to the isolated account directory so `agy` never falls back to ambient
+/// `$HOME/.gemini`.
+pub fn acp_args(config_dir: &Path, add_dirs: &[PathBuf], login: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![OsString::from("acp")];
+    if login {
+        args.push(OsString::from("--login"));
+    } else {
+        args.push(OsString::from("--stdio"));
+        args.push(OsString::from("--disable-telemetry"));
+    }
+    args.push(OsString::from("--gemini-dir"));
+    args.push(config_dir.as_os_str().to_os_string());
+    args.push(OsString::from("--app-data-dir"));
+    args.push(OsString::from(APP_DATA_DIR_NAME));
+    for dir in add_dirs {
+        args.push(OsString::from("--add-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    args
+}
 
 /// Environment keys stripped before launching `agy` so ambient credentials or user config
 /// cannot leak across isolated account directories.
@@ -114,14 +139,7 @@ impl AntigravityProvider {
             config_dir.is_absolute(),
             "config_dir must be an absolute path"
         );
-        let mut args: Vec<OsString> = ["acp", "--stdio", "--disable-telemetry"]
-            .into_iter()
-            .map(OsString::from)
-            .collect();
-        for dir in add_dirs {
-            args.push(OsString::from("--add-dir"));
-            args.push(dir.as_os_str().to_os_string());
-        }
+        let args = acp_args(config_dir, add_dirs, false);
         let mut cmd = build_command(confinement, &self.agy, &args)?;
         cmd.env_clear()
             .envs(child_env(env, config_dir))
@@ -243,7 +261,7 @@ impl Provider for AntigravityProvider {
     ) -> BoxFuture<'a, Result<LoginHandle>> {
         Box::pin(async move {
             let mut cmd = Command::new(&self.agy);
-            cmd.args(["acp", "--login"])
+            cmd.args(acp_args(config_dir, &[], true))
                 .env_clear()
                 .envs(child_env(env, config_dir))
                 .stdin(Stdio::piped())

@@ -16,15 +16,31 @@ fn env_nonempty<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-fn protect_git_dir(git_dir: &Path, policy: &mut ConfinementPolicy) {
+fn protect_git_dir(git_dir: &Path, is_worktree: bool, policy: &mut ConfinementPolicy) {
     let hooks = git_dir.join("hooks");
     // Ensure `.git/hooks` exists inside the git metadata dir (invisible to `git status`) so
     // Linux `bwrap --ro-bind` can always overlay it read-only even on minimal repos.
     if git_dir.is_dir() && !hooks.exists() {
         let _ = std::fs::create_dir_all(&hooks);
     }
-    policy.deny_write_files.push(git_dir.join("config"));
-    policy.deny_write_files.push(git_dir.join("config.lock"));
+    let config = git_dir.join("config");
+    // Main/common `.git` directories always have a `config` file; linked worktree gitdirs
+    // normally inherit `commondir/config` unless `extensions.worktreeConfig` is enabled.
+    if !is_worktree || config.exists() {
+        policy.deny_write_files.push(config);
+    } else {
+        policy.optional_deny_write_files.push(config);
+    }
+    let worktree_cfg = git_dir.join("config.worktree");
+    if worktree_cfg.exists() {
+        policy.deny_write_files.push(worktree_cfg);
+    } else {
+        policy.optional_deny_write_files.push(worktree_cfg);
+    }
+    // `config.lock` is legitimately absent whenever git is not actively editing config.
+    policy
+        .optional_deny_write_files
+        .push(git_dir.join("config.lock"));
     policy.deny_write_dirs.push(hooks);
     policy.deny_unlink_dirs.push(git_dir.to_path_buf());
 }
@@ -42,21 +58,22 @@ fn gitignore_ignores_provable(dir: &Path) -> bool {
 /// protect its config, hooks, and commondir from agent writes.
 fn protect_workspace(dir: &Path, policy: &mut ConfinementPolicy) {
     let provable_dir = dir.join(".provable");
-    // On Linux, `bwrap --ro-bind` requires an existing mountpoint. If the repo already ignores
-    // `.provable` in `.gitignore` and has a `flake.nix`, pre-create `.provable` cleanly (without
-    // dirtying `git status`) so `bwrap` locks it read-only immediately.
-    if cfg!(target_os = "linux")
-        && !provable_dir.exists()
-        && dir.join("flake.nix").is_file()
-        && gitignore_ignores_provable(dir)
-    {
-        let _ = std::fs::create_dir_all(&provable_dir);
+    // If `.provable` already exists or `.gitignore` ignores `.provable`, require protection:
+    // on Linux, pre-create `.provable` (invisible to `git status`) so `bwrap --ro-bind` always
+    // mounts it read-only; if pre-creation fails, launch fails closed. In non-Provable repos
+    // that do not ignore `.provable`, keep it optional so we never dirty `git status`.
+    if provable_dir.exists() || gitignore_ignores_provable(dir) {
+        if cfg!(target_os = "linux") && !provable_dir.exists() {
+            let _ = std::fs::create_dir_all(&provable_dir);
+        }
+        policy.deny_write_dirs.push(provable_dir);
+    } else {
+        policy.optional_deny_write_dirs.push(provable_dir);
     }
-    policy.deny_write_dirs.push(provable_dir);
 
     let dot_git = dir.join(".git");
     if dot_git.is_dir() {
-        protect_git_dir(&dot_git, policy);
+        protect_git_dir(&dot_git, false, policy);
     } else if dot_git.is_file() {
         // Git worktree pointer file (`gitdir: /path/to/repo/.git/worktrees/<name>`).
         policy.deny_write_files.push(dot_git.clone());
@@ -71,7 +88,7 @@ fn protect_workspace(dir: &Path, policy: &mut ConfinementPolicy) {
             } else {
                 dir.join(raw)
             };
-            protect_git_dir(&wt_git, policy);
+            protect_git_dir(&wt_git, true, policy);
 
             let commondir_file = wt_git.join("commondir");
             if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
@@ -82,11 +99,41 @@ fn protect_workspace(dir: &Path, policy: &mut ConfinementPolicy) {
                     } else {
                         wt_git.join(common_raw)
                     };
-                    protect_git_dir(&common, policy);
+                    protect_git_dir(&common, false, policy);
                 }
             }
         }
     }
+}
+
+/// Ensure a host-level protected directory (outside any git repo) exists on Linux so
+/// `bwrap --ro-bind` can always overlay it, and mark it required.
+fn protect_host_dir(dir: PathBuf, policy: &mut ConfinementPolicy) {
+    if cfg!(target_os = "linux") && !dir.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    policy.deny_write_dirs.push(dir);
+}
+
+/// Verify that a confinement policy can be enforced before launching an agent process.
+/// Fails closed if either the OS sandbox probe failed or (when `enforce_linux_paths` is true)
+/// any required protected path is missing on disk.
+pub fn verify_policy_for_launch(
+    policy: &ConfinementPolicy,
+    probe_res: &Result<(), String>,
+    enforce_linux_paths: bool,
+) -> Result<(), String> {
+    if let Err(reason) = probe_res {
+        return Err(format!(
+            "OS process confinement is required but unavailable ({reason}). Fix the host sandbox environment or explicitly start `nix3code serve --allow-unconfined` if you accept unconfined agent execution."
+        ));
+    }
+    if enforce_linux_paths && let Err(reason) = policy.validate_linux_paths() {
+        return Err(format!(
+            "OS process confinement cannot protect required paths on Linux ({reason}). Create or fix permissions on the missing paths, or explicitly start `nix3code serve --allow-unconfined` if you accept unconfined agent execution."
+        ));
+    }
+    Ok(())
 }
 
 /// Build the per-session OS confinement policy and isolated `CARGO_TARGET_DIR` for a thread.
@@ -119,17 +166,12 @@ pub fn build_session_policy(
         protect_workspace(dir, &mut policy);
     }
 
-    // 2. Protect Provable's cache dir (unsigned local pass store) and config dir (machine.json).
+    // 2. Protect Provable's cache dir (unsigned local pass store), config dir (machine.json),
+    //    and nix3code's declarative config dir (`~/.config/nix3code/{server,client}.json`).
     if let Ok(status_file) = crate::evidence::locate_status_file(host_env)
         && let Some(cache_dir) = status_file.parent()
     {
-        if cfg!(target_os = "linux")
-            && !cache_dir.exists()
-            && cache_dir.parent().is_some_and(Path::is_dir)
-        {
-            let _ = std::fs::create_dir_all(cache_dir);
-        }
-        policy.deny_write_dirs.push(cache_dir.to_path_buf());
+        protect_host_dir(cache_dir.to_path_buf(), &mut policy);
     }
     if let Some(cfg_dir) = env_nonempty(host_env, "XDG_CONFIG_HOME")
         .map(|d| PathBuf::from(d).join("provable"))
@@ -137,22 +179,15 @@ pub fn build_session_policy(
             env_nonempty(host_env, "HOME").map(|h| PathBuf::from(h).join(".config/provable"))
         })
     {
-        if cfg!(target_os = "linux")
-            && !cfg_dir.exists()
-            && cfg_dir.parent().is_some_and(Path::is_dir)
-        {
-            let _ = std::fs::create_dir_all(&cfg_dir);
-        }
-        policy.deny_write_dirs.push(cfg_dir);
+        protect_host_dir(cfg_dir, &mut policy);
     }
-    // Protect declarative nix3code config directory (`~/.config/nix3code/{server,client}.json`).
     if let Some(nc_cfg_dir) = env_nonempty(host_env, "XDG_CONFIG_HOME")
         .map(|d| PathBuf::from(d).join("nix3code"))
         .or_else(|| {
             env_nonempty(host_env, "HOME").map(|h| PathBuf::from(h).join(".config/nix3code"))
         })
     {
-        policy.deny_write_dirs.push(nc_cfg_dir);
+        protect_host_dir(nc_cfg_dir, &mut policy);
     }
 
     // 3. Protect nix3code server state (`state.sqlite`, `root.key`, sibling accounts), re-allowing
@@ -196,12 +231,15 @@ mod tests {
         std::fs::create_dir_all(common_git.join("hooks")).unwrap();
         std::fs::create_dir_all(wt_git.join("hooks")).unwrap();
         std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(common_git.join("config"), "[core]\n").unwrap();
         std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
         std::fs::write(
             wt_dir.join(".git"),
             format!("gitdir: {}\n", wt_git.display()),
         )
         .unwrap();
+        std::fs::write(main_repo.join(".gitignore"), ".provable\n").unwrap();
+        std::fs::write(wt_dir.join(".gitignore"), ".provable\n").unwrap();
 
         let env = vec![("HOME".into(), tmp.0.to_string_lossy().into_owned())];
         let (policy, cargo_target) = build_session_policy(
@@ -222,7 +260,11 @@ mod tests {
                 .contains(&main_repo.join(".provable"))
         );
         assert!(policy.deny_write_files.contains(&wt_dir.join(".git")));
-        assert!(policy.deny_write_files.contains(&wt_git.join("config")));
+        assert!(
+            policy
+                .optional_deny_write_files
+                .contains(&wt_git.join("config"))
+        );
         assert!(policy.deny_write_dirs.contains(&wt_git.join("hooks")));
         assert!(policy.deny_write_files.contains(&common_git.join("config")));
         assert!(policy.deny_write_dirs.contains(&common_git.join("hooks")));
@@ -236,10 +278,67 @@ mod tests {
                 .deny_write_dirs
                 .contains(&tmp.0.join(".config/provable"))
         );
+        assert!(
+            policy
+                .deny_write_dirs
+                .contains(&tmp.0.join(".config/nix3code"))
+        );
         assert!(policy.deny_write_dirs.contains(&server_home));
         assert!(policy.allow_write_dirs.contains(&acct));
         assert!(policy.allow_write_dirs.contains(&cargo_target));
         assert!(cargo_target.is_dir());
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            policy.validate_linux_paths().is_ok(),
+            "linux policy should pre-create and satisfy all required paths: {:?}",
+            policy.missing_required_linux_paths()
+        );
+    }
+
+    #[test]
+    fn verify_policy_for_launch_refuses_missing_required_linux_paths_and_allows_non_provable_repo()
+    {
+        let tmp = Scratch::new();
+        let plain_repo = tmp.0.join("plain-repo");
+        let git_dir = plain_repo.join(".git");
+        let server_home = tmp.0.join("nix3code-home");
+        let acct = server_home.join("accounts/acct1");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(tmp.0.join(".cache/provable")).unwrap();
+        std::fs::create_dir_all(tmp.0.join(".config/provable")).unwrap();
+        std::fs::create_dir_all(tmp.0.join(".config/nix3code")).unwrap();
+
+        let env = vec![("HOME".into(), tmp.0.to_string_lossy().into_owned())];
+        let (policy, _) = build_session_policy(
+            &server_home,
+            "proj1",
+            &plain_repo,
+            &plain_repo,
+            &[],
+            &acct,
+            &env,
+            None,
+        );
+        // Non-Provable repo has `.provable` in optional (legitimately absent, doesn't dirty git).
+        assert!(
+            policy
+                .optional_deny_write_dirs
+                .contains(&plain_repo.join(".provable"))
+        );
+        assert!(
+            verify_policy_for_launch(&policy, &Ok(()), true).is_ok(),
+            "legitimately absent optional paths must not refuse launch"
+        );
+
+        // Removing a required protected file (`.git/config`) must fail closed with diagnostics.
+        std::fs::remove_file(git_dir.join("config")).unwrap();
+        let err = verify_policy_for_launch(&policy, &Ok(()), true)
+            .expect_err("missing required .git/config must fail closed on Linux");
+        assert!(err.contains("cannot protect required paths on Linux"));
+        assert!(err.contains(&git_dir.join("config").display().to_string()));
+        assert!(err.contains("--allow-unconfined"));
     }
 
     #[tokio::test]
@@ -278,5 +377,39 @@ mod tests {
         );
         assert!(msg.contains("simulated probe failure"));
         assert!(msg.contains("--allow-unconfined"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn engine_send_refuses_launch_when_required_linux_protected_path_is_missing() {
+        let tmp = Scratch::new();
+        let repo = tmp.0.join("broken-git-repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        // Deliberately omit `.git/config` so a required git protected path is missing on Linux.
+        let cfg = crate::Config {
+            home: tmp.0.join("home"),
+            claude: PathBuf::from("/usr/bin/false"),
+            git: PathBuf::from("git"),
+            env: vec![("HOME".into(), tmp.0.to_string_lossy().into_owned())],
+            permission_mode: "default".into(),
+            interrupt_grace: std::time::Duration::from_secs(1),
+        };
+        let engine = crate::Engine::open(cfg, std::sync::Arc::new(crate::ProcessLauncher)).unwrap();
+        engine.set_confinement_mode(crate::ConfinementMode::Required);
+        *engine.inner.confinement_probe.lock().unwrap() = Some(Ok(()));
+
+        let acct = engine.add_account("work", None).unwrap();
+        let proj = engine.add_project(&repo, "broken-git-repo").unwrap();
+        let thread = engine.create_thread(&proj, &acct, "test", "haiku").unwrap();
+        let err = engine.send(&thread, "hello").await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cannot protect required paths on Linux"),
+            "expected fail-closed Linux path refusal, got: {msg}"
+        );
+        assert!(
+            msg.contains(".git/config"),
+            "missing path diagnostic: {msg}"
+        );
     }
 }

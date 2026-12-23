@@ -25,13 +25,24 @@ use tokio::process::Command;
 /// Paths protected from agent writes and subtrees explicitly re-allowed for one session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfinementPolicy {
-    /// Directory subtrees denied for any write/create/unlink/rename.
+    /// Required directory subtrees denied for any write/create/unlink/rename.
+    /// On Linux `bwrap`, every required path must exist on disk so it can be overlaid
+    /// read-only; missing required paths fail closed and refuse launch.
     pub deny_write_dirs: Vec<PathBuf>,
-    /// Specific files denied for any write/create/unlink/rename.
+    /// Required specific files denied for any write/create/unlink/rename.
+    /// On Linux `bwrap`, missing required files fail closed and refuse launch.
     pub deny_write_files: Vec<PathBuf>,
     /// Directories whose own entry may not be unlinked/renamed (e.g. `.git`), while still
     /// allowing normal file creation inside them (`.git/index.lock`, `.git/refs/...`).
+    /// On Linux `bwrap`, each required directory must exist so it can be pinned as a mountpoint.
     pub deny_unlink_dirs: Vec<PathBuf>,
+    /// Legitimately optional directory subtrees (e.g. `.provable` in a non-Provable repo that
+    /// does not ignore `.provable`). Always enforced by macOS Seatbelt; overlaid on Linux
+    /// `bwrap` whenever present on disk, and allowed to be absent without refusing launch.
+    pub optional_deny_write_dirs: Vec<PathBuf>,
+    /// Legitimately optional files (e.g. `.git/config.lock`, unused worktree `config`).
+    /// Always enforced by macOS Seatbelt; overlaid on Linux `bwrap` whenever present on disk.
+    pub optional_deny_write_files: Vec<PathBuf>,
     /// Explicit writable subtrees inside a denied parent (session `config_dir` and isolated
     /// `CARGO_TARGET_DIR`).
     pub allow_write_dirs: Vec<PathBuf>,
@@ -101,17 +112,32 @@ impl ConfinementPolicy {
         self.deny_write_dirs.is_empty()
             && self.deny_write_files.is_empty()
             && self.deny_unlink_dirs.is_empty()
+            && self.optional_deny_write_dirs.is_empty()
+            && self.optional_deny_write_files.is_empty()
     }
 
     /// Generate a macOS Seatbelt SBPL profile enforcing this policy.
     /// Seatbelt applies last-match-wins precedence: `(allow default)` first, then explicit
-    /// `(deny file-write* ...)` rules, then `(allow file-write* ...)` for this session's own
-    /// `config_dir` and isolated `CARGO_TARGET_DIR`.
+    /// `(deny file-write* ...)` rules (covering both required and optional paths), then
+    /// `(allow file-write* ...)` for this session's own `config_dir` and isolated
+    /// `CARGO_TARGET_DIR`.
     pub fn seatbelt_profile(&self) -> String {
         let mut s = String::from("(version 1)\n(allow default)\n");
 
-        let deny_dirs = expand_paths(&self.deny_write_dirs);
-        let deny_files = expand_paths(&self.deny_write_files);
+        let all_deny_dirs: Vec<PathBuf> = self
+            .deny_write_dirs
+            .iter()
+            .chain(self.optional_deny_write_dirs.iter())
+            .cloned()
+            .collect();
+        let all_deny_files: Vec<PathBuf> = self
+            .deny_write_files
+            .iter()
+            .chain(self.optional_deny_write_files.iter())
+            .cloned()
+            .collect();
+        let deny_dirs = expand_paths(&all_deny_dirs);
+        let deny_files = expand_paths(&all_deny_files);
         if !deny_dirs.is_empty() || !deny_files.is_empty() {
             s.push_str("(deny file-write*\n");
             for d in &deny_dirs {
@@ -183,6 +209,8 @@ impl ConfinementPolicy {
             .deny_write_dirs
             .iter()
             .chain(self.deny_write_files.iter())
+            .chain(self.optional_deny_write_dirs.iter())
+            .chain(self.optional_deny_write_files.iter())
         {
             if p.exists() {
                 ro_paths.insert(p.clone());
@@ -218,15 +246,58 @@ impl ConfinementPolicy {
         out
     }
 
-    /// Protected paths that do not exist on disk yet and therefore cannot be overlaid with
-    /// `bwrap --ro-bind` on Linux.
-    pub fn missing_linux_paths(&self) -> Vec<PathBuf> {
-        self.deny_write_dirs
+    /// Required protected paths that do not exist on disk and therefore cannot be overlaid
+    /// or pinned by Linux `bwrap`. Any non-empty result must fail closed.
+    pub fn missing_required_linux_paths(&self) -> Vec<PathBuf> {
+        let mut missing = BTreeSet::new();
+        for p in self
+            .deny_write_dirs
             .iter()
             .chain(self.deny_write_files.iter())
-            .filter(|p| !p.exists())
-            .cloned()
-            .collect()
+        {
+            if !p.exists() {
+                missing.insert(p.clone());
+            }
+        }
+        for p in &self.deny_unlink_dirs {
+            if !p.is_dir() {
+                missing.insert(p.clone());
+            }
+        }
+        missing.into_iter().collect()
+    }
+
+    /// Legitimately optional protected paths that do not exist on disk yet and are skipped
+    /// by Linux `bwrap` (while still enforced by macOS Seatbelt).
+    pub fn missing_optional_linux_paths(&self) -> Vec<PathBuf> {
+        let mut missing = BTreeSet::new();
+        for p in self
+            .optional_deny_write_dirs
+            .iter()
+            .chain(self.optional_deny_write_files.iter())
+        {
+            if !p.exists() {
+                missing.insert(p.clone());
+            }
+        }
+        missing.into_iter().collect()
+    }
+
+    /// Validate that every required protected path exists on disk so Linux `bwrap` can
+    /// enforce it without silently dropping protection.
+    pub fn validate_linux_paths(&self) -> Result<(), String> {
+        let missing = self.missing_required_linux_paths();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let list = missing
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(format!(
+            "linux-bwrap: required protected path(s) do not exist and cannot be mounted read-only: {list}"
+        ))
     }
 
     /// Locate a usable `bwrap` binary on Linux.
@@ -366,6 +437,8 @@ impl ConfinementPolicy {
 
         #[cfg(target_os = "linux")]
         {
+            self.validate_linux_paths()
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::NotFound, msg))?;
             let bwrap = self.resolve_bwrap().ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -438,6 +511,8 @@ mod tests {
             ],
             deny_write_files: vec![PathBuf::from("/tmp/repo \"q\"/.git/config")],
             deny_unlink_dirs: vec![PathBuf::from("/tmp/repo/.git")],
+            optional_deny_write_dirs: vec![PathBuf::from("/tmp/other/.provable")],
+            optional_deny_write_files: vec![PathBuf::from("/tmp/repo/.git/config.lock")],
             allow_write_dirs: vec![PathBuf::from("/home/u/.nix3code/accounts/a1")],
             bwrap: None,
         };
@@ -449,6 +524,8 @@ mod tests {
         assert!(deny_pos < unlink_pos);
         assert!(unlink_pos < allow_pos);
         assert!(profile.contains("\\\"q\\\"/.git/config"));
+        assert!(profile.contains("(subpath \"/tmp/other/.provable\")"));
+        assert!(profile.contains("(literal \"/tmp/repo/.git/config.lock\")"));
         assert!(profile.contains("(subpath \"/home/u/.nix3code/accounts/a1\")"));
     }
 
@@ -467,14 +544,18 @@ mod tests {
 
         let policy = ConfinementPolicy {
             deny_write_dirs: vec![prov.clone(), home.clone()],
-            deny_write_files: vec![git_cfg.clone(), tmp.0.join("repo/.provable-missing")],
+            deny_write_files: vec![git_cfg.clone()],
             deny_unlink_dirs: vec![git_dir.clone()],
+            optional_deny_write_dirs: vec![tmp.0.join("other/.provable")],
+            optional_deny_write_files: vec![git_dir.join("config.lock")],
             allow_write_dirs: vec![acct.clone()],
             bwrap: Some(PathBuf::from("/usr/bin/bwrap")),
         };
+        assert!(policy.validate_linux_paths().is_ok());
+        assert_eq!(policy.missing_required_linux_paths(), Vec::<PathBuf>::new());
         assert_eq!(
-            policy.missing_linux_paths(),
-            vec![tmp.0.join("repo/.provable-missing")]
+            policy.missing_optional_linux_paths(),
+            vec![tmp.0.join("other/.provable"), git_dir.join("config.lock")]
         );
         let args = policy.bwrap_args(Path::new("/bin/sh"), &[OsString::from("-c")]);
         let strs: Vec<String> = args
@@ -495,6 +576,41 @@ mod tests {
         );
         assert!(last_bind_idx < sep_idx);
         assert_eq!(strs[sep_idx + 1], "/bin/sh");
+    }
+
+    #[test]
+    fn validate_linux_paths_fails_closed_on_missing_required_and_allows_absent_optional() {
+        let tmp = Scratch::new("validate-linux");
+        let missing_dir = tmp.0.join("missing-provable");
+        let missing_file = tmp.0.join("missing-config");
+        let missing_unlink = tmp.0.join("missing-git");
+        let absent_opt = tmp.0.join("repo/.git/config.lock");
+
+        let policy = ConfinementPolicy {
+            deny_write_dirs: vec![missing_dir.clone()],
+            deny_write_files: vec![missing_file.clone()],
+            deny_unlink_dirs: vec![missing_unlink.clone()],
+            optional_deny_write_dirs: vec![],
+            optional_deny_write_files: vec![absent_opt.clone()],
+            allow_write_dirs: vec![],
+            bwrap: Some(PathBuf::from("/usr/bin/bwrap")),
+        };
+        let err = policy
+            .validate_linux_paths()
+            .expect_err("missing required paths must fail closed");
+        assert!(err.contains(&missing_dir.display().to_string()));
+        assert!(err.contains(&missing_file.display().to_string()));
+        assert!(err.contains(&missing_unlink.display().to_string()));
+        assert!(!err.contains(&absent_opt.display().to_string()));
+
+        #[cfg(target_os = "linux")]
+        {
+            let cmd_err = policy
+                .command(Path::new("/bin/sh"), &[])
+                .expect_err("Linux command() must refuse missing required paths");
+            assert_eq!(cmd_err.kind(), std::io::ErrorKind::NotFound);
+            assert!(cmd_err.to_string().contains("required protected path"));
+        }
     }
 
     #[tokio::test]
@@ -525,13 +641,14 @@ mod tests {
         let policy = ConfinementPolicy {
             deny_write_dirs: vec![
                 provable_dir.clone(),
-                repo.join(".provable-future"),
                 hooks.clone(),
                 cache_dir.clone(),
                 home.clone(),
             ],
-            deny_write_files: vec![git_config.clone(), git_dir.join("config.lock")],
+            deny_write_files: vec![git_config.clone()],
             deny_unlink_dirs: vec![git_dir.clone()],
+            optional_deny_write_dirs: vec![repo.join(".provable-future")],
+            optional_deny_write_files: vec![git_dir.join("config.lock")],
             allow_write_dirs: vec![acct.clone(), target.clone()],
             bwrap: None,
         };
