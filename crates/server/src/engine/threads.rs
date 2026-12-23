@@ -532,6 +532,17 @@ impl Engine {
         Ok(())
     }
 
+    fn attachment_dir(&self, thread_id: &str) -> Result<PathBuf> {
+        let dir = self.inner.cfg.home.join("attachments").join(thread_id);
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(dir)
+    }
+
     fn compose_with_attachments(
         &self,
         thread_id: &str,
@@ -549,13 +560,7 @@ impl Engine {
         if self.thread(thread_id)?.is_none() {
             return Err(Error::NotFound(format!("thread {thread_id}")));
         }
-        let dir = self.inner.cfg.home.join("attachments").join(thread_id);
-        std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
+        let dir = self.attachment_dir(thread_id)?;
         let mut lines = Vec::with_capacity(attachments.len());
         for att in attachments {
             let bytes = B64_STD
@@ -1011,7 +1016,7 @@ impl Engine {
         let add_dirs: Vec<PathBuf> = thread.add_dirs.iter().map(PathBuf::from).collect();
         let account_config_dir = PathBuf::from(&account.config_dir);
         let bwrap = self.inner.bwrap.lock().unwrap().clone();
-        let (policy, cargo_target_dir) = crate::confinement::build_session_policy(
+        let (mut policy, cargo_target_dir) = crate::confinement::build_session_policy(
             &self.inner.cfg.home,
             &project.id,
             Path::new(&project.path),
@@ -1030,9 +1035,47 @@ impl Engine {
                 cargo_target_dir.to_string_lossy().into_owned(),
             ));
         }
+        let mcp_guard =
+            {
+                let factory = self.inner.mcp_factory.lock().unwrap().clone();
+                match factory {
+                    Some(f) => Some(f.mint_for_thread(&thread.id).map_err(|e| {
+                        Error::Provider(format!("mint MCP bridge credentials: {e}"))
+                    })?),
+                    None => None,
+                }
+            };
+        let mcp_servers = mcp_guard
+            .as_ref()
+            .map(|g| vec![g.server.clone()])
+            .unwrap_or_default();
         let confinement_mode = *self.inner.confinement_mode.lock().unwrap();
         let confinement = match confinement_mode {
             super::ConfinementMode::Required => {
+                // Mount the directory even on turn one: later attachments must become
+                // visible without restarting the provider.
+                policy.read_only.push(self.attachment_dir(&thread.id)?);
+                for server in &mcp_servers {
+                    for (key, path) in &server.env {
+                        if key == crate::mcp::BRIDGE_CREDS_ENV {
+                            policy.read_only.push(PathBuf::from(path));
+                        }
+                    }
+                }
+                let home = self.inner.cfg.home.canonicalize()?;
+                let active = account_config_dir.canonicalize()?;
+                for other in &shell.accounts {
+                    let path = Path::new(&other.config_dir);
+                    if path.try_exists()? {
+                        let path = path.canonicalize()?;
+                        if path != active
+                            && !path.starts_with(&home)
+                            && !policy.private_dirs.contains(&path)
+                        {
+                            policy.private_dirs.push(path);
+                        }
+                    }
+                }
                 let probe_res = {
                     let mut slot = self.inner.confinement_probe.lock().unwrap();
                     match slot.as_ref() {
@@ -1070,20 +1113,6 @@ impl Engine {
         } else {
             thread.permission_mode.clone()
         };
-        let mcp_guard =
-            {
-                let factory = self.inner.mcp_factory.lock().unwrap().clone();
-                match factory {
-                    Some(f) => Some(f.mint_for_thread(&thread.id).map_err(|e| {
-                        Error::Provider(format!("mint MCP bridge credentials: {e}"))
-                    })?),
-                    None => None,
-                }
-            };
-        let mcp_servers = mcp_guard
-            .as_ref()
-            .map(|g| vec![g.server.clone()])
-            .unwrap_or_default();
         let mut req = StartRequest {
             cwd,
             add_dirs,

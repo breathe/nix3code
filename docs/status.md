@@ -30,6 +30,11 @@ shrink to nothing.
   `.git/hooks`, and server state out of agent write reach while preserving full Unix tools and
   isolated per-project `CARGO_TARGET_DIR`) are live.
 
+- **Credential isolation still needed.** Separate provider login storage from tool
+  subprocesses, retire ambient credentials for unassigned projects, and prefer scoped
+  server operations over delivering long-lived credentials through domain files or
+  `request_secret`. The server home mask does not cover the rest of the user's home.
+
 ## Daily-driver capabilities
 
 - **Composer extras.** `@`-mention file search, `/` slash commands, and composer file/image

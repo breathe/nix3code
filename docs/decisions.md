@@ -361,7 +361,9 @@ for required behaviour (`apps/server/src/orchestration-v2/`, mainly `ClaudeAdapt
   ACP v1 JSON-RPC 2.0 over stdio (`initialize`, `authenticate`, `session/new`, `session/resume`,
   `session/set_mode`, `session/set_config_option`, `session/prompt`, `session/cancel`, `session/update`,
   `session/request_permission`). `AntigravityProvider` drives the pinned `agy` CLI (`1.6.1`)
-  and isolates each login's credentials by setting `GEMINI_HOME=<account_dir>`,
+  and pins both `--gemini-dir` and `--app-data-dir` for login, authentication checks and sessions.
+  An empty profile still authenticated on a signed-in host with those flags alone. Each login
+  now has its own `HOME` and `GEMINI_HOME` with the host's XDG user directories unset,
   `AGY_ACP_FORCE_FILE_STORAGE=1`, `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TMPDIR=<account_dir>/tmp`,
   and `SSH_CONNECTION` (required by `agy` 1.5+ so it writes to `GEMINI_HOME` rather than sharing
   one OS keychain entry across logins). Sign-in uses `agy acp --login`, matching Claude's
@@ -390,7 +392,25 @@ for required behaviour (`apps/server/src/orchestration-v2/`, mainly `ClaudeAdapt
   the Linux Nix package wraps the binary with `LD_LIBRARY_PATH` covering `wayland`, `libxkbcommon`,
   `vulkan-loader`, `libGL`, and `/run/opengl-driver/lib`.
 
+## Apple release signing
+
+Provable builds both device apps using Xcode automatic signing and the same locally
+configured Apple Development team in `~/.nix3code/team`. Both copied bundles must pass
+strict signature verification with that team. The iOS provisioning profile must match too.
+The device's Secure Enclave key and the server's Biscuit root are separate from app signing.
+
 ## Process confinement & future consolidation with Provable
+
+- **Server state is private by default.** Confined provider sessions can read the CLI bundle,
+  shims, their own bridge credentials and thread attachments. Only their provider account,
+  project build directory and managed worktree are writable inside the server home. Git
+  metadata and Provable protections still take precedence inside that worktree.
+- **Keep reusable secrets outside tool output.** Prefer a scoped host operation or an
+  expiring grant when a project needs authenticated work. The provider and its subprocesses
+  share access to the selected login directory. An MCP `request_secret` reply is visible
+  to the agent, even though the server keeps the exchange in memory. Do not use it for
+  long-lived keys. Domain environment filtering alone cannot prevent reads of unrelated
+  files elsewhere in the user's home.
 
 - **Fail-closed production confinement.** `nix3code serve` defaults to `ConfinementMode::Required`
   and never silently downgrades to unconfined execution at probe time or command construction.

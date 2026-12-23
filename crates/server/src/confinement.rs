@@ -192,7 +192,29 @@ pub fn build_session_policy(
 
     // 3. Protect nix3code server state (`state.sqlite`, `root.key`, sibling accounts), re-allowing
     //    only this session's account config dir and isolated Cargo target directory.
-    policy.deny_write_dirs.push(server_home.to_path_buf());
+    policy.private_dirs.push(server_home.to_path_buf());
+    for name in ["shims", "clis"] {
+        let path = server_home.join(name);
+        if path.exists() {
+            policy.read_only.push(path);
+        }
+    }
+    // A project may be a subdirectory inside worktrees/<repo>/<name>.
+    let worktrees = server_home.join("worktrees");
+    if let Ok(relative) = cwd.strip_prefix(&worktrees) {
+        let mut parts = relative.components();
+        if let (
+            Some(std::path::Component::Normal(repo)),
+            Some(std::path::Component::Normal(name)),
+        ) = (parts.next(), parts.next())
+        {
+            let root = worktrees.join(repo).join(name);
+            if root != cwd {
+                protect_workspace(&root, &mut policy);
+            }
+            policy.allow_write_dirs.push(root);
+        }
+    }
     policy
         .allow_write_dirs
         .push(account_config_dir.to_path_buf());
@@ -225,7 +247,7 @@ mod tests {
         let main_repo = tmp.0.join("main-repo");
         let common_git = main_repo.join(".git");
         let wt_git = common_git.join("worktrees/wt1");
-        let wt_dir = tmp.0.join("worktrees/wt1");
+        let wt_dir = tmp.0.join("nix3code-home/worktrees/repo/wt1");
         let server_home = tmp.0.join("nix3code-home");
         let acct = server_home.join("accounts/acct1");
         std::fs::create_dir_all(common_git.join("hooks")).unwrap();
@@ -246,13 +268,14 @@ mod tests {
             &server_home,
             "proj1",
             &main_repo,
-            &wt_dir,
+            &wt_dir.join("subproject"),
             &[],
             &acct,
             &env,
             None,
         );
 
+        assert!(policy.allow_write_dirs.contains(&wt_dir));
         assert!(policy.deny_write_dirs.contains(&wt_dir.join(".provable")));
         assert!(
             policy
@@ -283,7 +306,7 @@ mod tests {
                 .deny_write_dirs
                 .contains(&tmp.0.join(".config/nix3code"))
         );
-        assert!(policy.deny_write_dirs.contains(&server_home));
+        assert!(policy.private_dirs.contains(&server_home));
         assert!(policy.allow_write_dirs.contains(&acct));
         assert!(policy.allow_write_dirs.contains(&cargo_target));
         assert!(cargo_target.is_dir());

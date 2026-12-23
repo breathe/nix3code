@@ -50,6 +50,11 @@ pub fn acp_args(config_dir: &Path, add_dirs: &[PathBuf], login: bool) -> Vec<OsS
 /// Environment keys stripped before launching `agy` so ambient credentials or user config
 /// cannot leak across isolated account directories.
 const STRIPPED_ENV: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -86,6 +91,7 @@ pub fn child_env(base: &[(String, String)], config_dir: &Path) -> Vec<(String, S
     let tmp = config_dir.join("tmp");
     let _ = std::fs::create_dir_all(&tmp);
     let _ = std::fs::create_dir_all(config_dir);
+    out.push(("HOME".into(), config_dir.to_string_lossy().into_owned()));
     out.push((
         "GEMINI_HOME".into(),
         config_dir.to_string_lossy().into_owned(),

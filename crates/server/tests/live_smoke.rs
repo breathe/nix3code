@@ -313,10 +313,7 @@ async fn live_codex_and_agy_confinement_and_account_isolation() {
         &env,
         None,
     );
-    let agy_args: Vec<OsString> = ["acp", "--stdio", "--disable-telemetry"]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
+    let agy_args = nc_acp::antigravity::acp_args(&agy_acct, &[], false);
     let mut agy_cmd = build_command(Some(&agy_policy), &agy_bin, &agy_args).unwrap();
     agy_cmd
         .env_clear()

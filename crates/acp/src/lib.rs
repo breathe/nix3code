@@ -29,6 +29,8 @@ mod tests {
     fn child_env_strips_ambient_google_credentials_and_isolates_profile() {
         let base = vec![
             ("PATH".into(), "/usr/bin".into()),
+            ("HOME".into(), "/Users/me".into()),
+            ("XDG_CONFIG_HOME".into(), "/Users/me/.config".into()),
             ("GEMINI_API_KEY".into(), "leaked".into()),
             (
                 "GOOGLE_APPLICATION_CREDENTIALS".into(),
@@ -42,6 +44,8 @@ mod tests {
         assert_eq!(get("PATH"), Some("/usr/bin"));
         assert_eq!(get("GEMINI_API_KEY"), None);
         assert_eq!(get("GOOGLE_APPLICATION_CREDENTIALS"), None);
+        assert_eq!(get("HOME"), Some(dir.to_string_lossy().as_ref()));
+        assert_eq!(get("XDG_CONFIG_HOME"), None);
         assert_eq!(get("GEMINI_HOME"), Some(dir.to_string_lossy().as_ref()));
         assert_eq!(get("AGY_ACP_FORCE_FILE_STORAGE"), Some("1"));
         assert_eq!(get("AGY_CLI_DISABLE_AUTO_UPDATE"), Some("true"));
