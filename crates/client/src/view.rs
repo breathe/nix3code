@@ -1358,6 +1358,395 @@ pub fn parse_slash_command(input: &str) -> Option<SlashAction> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceLevel {
+    Ok,
+    Attention,
+    Failing,
+    Unknown,
+}
+
+impl EvidenceLevel {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "ok" => Self::Ok,
+            "attention" => Self::Attention,
+            "failing" => Self::Failing,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Attention => "attention",
+            Self::Failing => "failing",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The five distinct states from `provable.change.v2` (never collapse `not_seen` and `unread`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceState {
+    Done,
+    Waiting,
+    Held,
+    NotSeen,
+    Unread,
+    Unknown,
+}
+
+impl EvidenceState {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "done" => Self::Done,
+            "waiting" => Self::Waiting,
+            "held" => Self::Held,
+            "not_seen" => Self::NotSeen,
+            "unread" => Self::Unread,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn label(self, raw: &str) -> String {
+        match self {
+            Self::Done => "done".into(),
+            Self::Waiting => "waiting".into(),
+            Self::Held => "held".into(),
+            Self::NotSeen => "not seen".into(),
+            Self::Unread => "unread".into(),
+            Self::Unknown if raw.is_empty() => "unknown".into(),
+            Self::Unknown => raw.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceReasonView {
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentView {
+    pub name: String,
+    pub repository: Option<String>,
+    pub target: String,
+    pub commit: String,
+    pub short_commit: String,
+    pub in_place: bool,
+    pub wanted: Option<String>,
+    pub waiting_why: Option<String>,
+    pub waiting_since: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetView {
+    pub target: String,
+    pub level: EvidenceLevel,
+    pub commit: String,
+    pub short_commit: String,
+    pub at: String,
+    pub behind: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeView {
+    pub input: String,
+    pub level: EvidenceLevel,
+    pub commit: String,
+    pub short_commit: String,
+    pub ended: String,
+    pub at: String,
+    pub said: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoOverviewView {
+    pub folder: String,
+    pub name: String,
+    pub level: EvidenceLevel,
+    pub updated_at: String,
+    pub checks_ok: u32,
+    pub checks_attention: u32,
+    pub checks_failing: u32,
+    pub running_count: u32,
+    pub default_target: String,
+    pub targets: Vec<TargetView>,
+    pub takes: Vec<TakeView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceOverviewView {
+    pub host_id: String,
+    pub host_name: String,
+    pub schema: String,
+    pub at: String,
+    pub level: EvidenceLevel,
+    pub reasons: Vec<EvidenceReasonView>,
+    pub held: Vec<String>,
+    pub waiting: Vec<String>,
+    pub deploying: Vec<DeploymentView>,
+    pub repositories: Vec<RepoOverviewView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagePartView {
+    pub who: String,
+    pub state: EvidenceState,
+    pub state_label: String,
+    pub at: Option<String>,
+    pub said: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageView {
+    pub stage: String,
+    pub state: EvidenceState,
+    pub state_label: String,
+    pub said: String,
+    pub parts: Vec<StagePartView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeDetailView {
+    pub host_id: String,
+    pub schema: String,
+    pub folder: String,
+    pub target: String,
+    pub commit: String,
+    pub short_commit: String,
+    pub subject: String,
+    pub stands: EvidenceState,
+    pub stands_label: String,
+    pub stages: Vec<StageView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelEvidenceView {
+    pub at: Option<String>,
+    pub names: Option<String>,
+    pub signed: bool,
+    pub signed_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequirementView {
+    pub name: String,
+    pub met: bool,
+    pub said: String,
+    pub confined: Option<bool>,
+    pub signed_by: Option<String>,
+    pub run: Option<String>,
+    pub newest_failed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceDetailView {
+    pub host_id: String,
+    pub schema: String,
+    pub folder: String,
+    pub target: String,
+    pub commit: String,
+    pub short_commit: String,
+    pub complete: bool,
+    pub admitted: bool,
+    pub admission: Option<String>,
+    pub admission_commit: Option<String>,
+    pub require_confined: bool,
+    pub gaps: Vec<String>,
+    pub channel: Option<ChannelEvidenceView>,
+    pub requirements: Vec<RequirementView>,
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
+fn short_key(key: &str) -> String {
+    const MAX: usize = 40;
+    if key.chars().count() <= MAX {
+        key.to_owned()
+    } else {
+        let prefix: String = key.chars().take(MAX).collect();
+        format!("{prefix}…")
+    }
+}
+
+pub fn evidence_overview_view(
+    host_id: &str,
+    host_name: &str,
+    raw: nc_protocol::wire::ops::EvidenceOverview,
+) -> EvidenceOverviewView {
+    EvidenceOverviewView {
+        host_id: host_id.to_owned(),
+        host_name: host_name.to_owned(),
+        schema: raw.schema,
+        at: raw.at,
+        level: EvidenceLevel::parse(&raw.level),
+        reasons: raw
+            .reasons
+            .into_iter()
+            .map(|r| EvidenceReasonView {
+                kind: r.kind,
+                text: r.text,
+            })
+            .collect(),
+        held: raw.held,
+        waiting: raw.waiting,
+        deploying: raw
+            .deploying
+            .into_iter()
+            .map(|d| DeploymentView {
+                short_commit: short_sha(&d.commit),
+                name: d.name,
+                repository: d.repository,
+                target: d.target,
+                commit: d.commit,
+                in_place: d.in_place,
+                wanted: d.wanted.map(|w| short_sha(&w)),
+                waiting_why: d.waiting_why,
+                waiting_since: d.waiting_since,
+            })
+            .collect(),
+        repositories: raw
+            .repositories
+            .into_iter()
+            .map(|r| {
+                let default_target = r
+                    .targets
+                    .first()
+                    .map(|t| t.target.clone())
+                    .unwrap_or_else(|| "main".into());
+                RepoOverviewView {
+                    folder: r.folder,
+                    name: r.name,
+                    level: EvidenceLevel::parse(&r.level),
+                    updated_at: r.updated_at,
+                    checks_ok: r.checks_ok,
+                    checks_attention: r.checks_attention,
+                    checks_failing: r.checks_failing,
+                    running_count: r.running_count,
+                    default_target,
+                    targets: r
+                        .targets
+                        .into_iter()
+                        .map(|t| TargetView {
+                            short_commit: short_sha(&t.commit),
+                            target: t.target,
+                            level: EvidenceLevel::parse(&t.level),
+                            commit: t.commit,
+                            at: t.at,
+                            behind: t.behind,
+                        })
+                        .collect(),
+                    takes: r
+                        .takes
+                        .into_iter()
+                        .map(|t| TakeView {
+                            short_commit: short_sha(&t.commit),
+                            input: t.input,
+                            level: EvidenceLevel::parse(&t.level),
+                            commit: t.commit,
+                            ended: t.ended,
+                            at: t.at,
+                            said: t.said,
+                        })
+                        .collect(),
+                }
+            })
+            .collect(),
+    }
+}
+
+pub fn change_detail_view(
+    host_id: &str,
+    raw: nc_protocol::wire::ops::ChangeDetail,
+) -> ChangeDetailView {
+    let stands = EvidenceState::parse(&raw.stands);
+    let stands_label = stands.label(&raw.stands);
+    ChangeDetailView {
+        host_id: host_id.to_owned(),
+        schema: raw.schema,
+        folder: raw.folder,
+        target: raw.target,
+        short_commit: short_sha(&raw.commit),
+        commit: raw.commit,
+        subject: raw.subject,
+        stands,
+        stands_label,
+        stages: raw
+            .stages
+            .into_iter()
+            .map(|s| {
+                let state = EvidenceState::parse(&s.state);
+                let state_label = state.label(&s.state);
+                StageView {
+                    stage: s.stage,
+                    state,
+                    state_label,
+                    said: s.said,
+                    parts: s
+                        .parts
+                        .into_iter()
+                        .map(|p| {
+                            let ps = EvidenceState::parse(&p.state);
+                            let ps_label = ps.label(&p.state);
+                            StagePartView {
+                                who: p.who,
+                                state: ps,
+                                state_label: ps_label,
+                                at: p.at,
+                                said: p.said,
+                            }
+                        })
+                        .collect(),
+                }
+            })
+            .collect(),
+    }
+}
+
+pub fn evidence_detail_view(
+    host_id: &str,
+    raw: nc_protocol::wire::ops::EvidenceDetail,
+) -> EvidenceDetailView {
+    EvidenceDetailView {
+        host_id: host_id.to_owned(),
+        schema: raw.schema,
+        folder: raw.folder,
+        target: raw.target,
+        short_commit: short_sha(&raw.commit),
+        commit: raw.commit,
+        complete: raw.complete,
+        admitted: raw.admitted,
+        admission: raw.admission,
+        admission_commit: raw.admission_commit.map(|c| short_sha(&c)),
+        require_confined: raw.require_confined,
+        gaps: raw.gaps,
+        channel: raw.channel.map(|ch| ChannelEvidenceView {
+            at: ch.at,
+            names: ch.names.map(|n| short_sha(&n)),
+            signed: ch.signed,
+            signed_by: ch.signed_by.iter().map(|k| short_key(k)).collect(),
+        }),
+        requirements: raw
+            .requirements
+            .into_iter()
+            .map(|r| RequirementView {
+                name: r.name,
+                met: r.met,
+                said: r.said,
+                confined: r.confined,
+                signed_by: r.signed_by.as_deref().map(short_key),
+                run: r.run,
+                newest_failed: r.newest_failed,
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

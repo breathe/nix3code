@@ -547,3 +547,153 @@ fn guardian_override_button_and_composer_attachments_work() {
     );
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn evidence_panel_renders_overview_hold_banner_five_states_and_judgement() {
+    use nc_client::view::{
+        ChangeDetailView, ChannelEvidenceView, DeploymentView, EvidenceDetailView, EvidenceLevel,
+        EvidenceOverviewView, EvidenceState, RepoOverviewView, RequirementView, StagePartView,
+        StageView,
+    };
+
+    let mut app = App::from_views(sample_hosts(), Some(sample_shell()), None);
+    let _ = app.update(Message::ToggleEvidencePanel);
+    assert!(app.evidence_open);
+
+    // Populate offline overview with a machine hold and one repo.
+    app.evidence_overview = Some(EvidenceOverviewView {
+        host_id: "h1".into(),
+        host_name: "max-framework".into(),
+        schema: "provable.status.v4".into(),
+        at: "2026-12-23T01:02:00Z".into(),
+        level: EvidenceLevel::Attention,
+        reasons: vec![],
+        held: vec!["macmon".into()],
+        waiting: vec![],
+        deploying: vec![DeploymentView {
+            name: "nix3code-server".into(),
+            repository: Some("/repos/nix-code".into()),
+            target: "main".into(),
+            commit: "c84ac2efa1de".into(),
+            short_commit: "c84ac2efa1de".into(),
+            in_place: true,
+            wanted: None,
+            waiting_why: None,
+            waiting_since: None,
+        }],
+        repositories: vec![RepoOverviewView {
+            folder: "/repos/nix-code".into(),
+            name: "nix-code".into(),
+            level: EvidenceLevel::Ok,
+            updated_at: "2026-12-23T01:02:00Z".into(),
+            checks_ok: 48,
+            checks_attention: 0,
+            checks_failing: 0,
+            running_count: 0,
+            default_target: "main".into(),
+            targets: vec![],
+            takes: vec![],
+        }],
+    });
+
+    // Populate on-demand Change panel with all 5 distinct states + verbatim `said` prose.
+    app.evidence_change = Some(ChangeDetailView {
+        host_id: "h1".into(),
+        schema: "provable.change.v2".into(),
+        folder: "/repos/nix-code".into(),
+        target: "main".into(),
+        commit: "c84ac2efa1de".into(),
+        short_commit: "c84ac2efa1de".into(),
+        subject: "Evidence panels".into(),
+        stands: EvidenceState::Waiting,
+        stands_label: "waiting".into(),
+        stages: vec![StageView {
+            stage: "prove".into(),
+            state: EvidenceState::Waiting,
+            state_label: "waiting".into(),
+            said: "waiting on remote pass".into(),
+            parts: vec![
+                StagePartView {
+                    who: "mac".into(),
+                    state: EvidenceState::Done,
+                    state_label: "done".into(),
+                    at: Some("2026-12-23T01:01:00Z".into()),
+                    said: "48 passed".into(),
+                },
+                StagePartView {
+                    who: "linux".into(),
+                    state: EvidenceState::Waiting,
+                    state_label: "waiting".into(),
+                    at: None,
+                    said: "building".into(),
+                },
+                StagePartView {
+                    who: "bench".into(),
+                    state: EvidenceState::Held,
+                    state_label: "held".into(),
+                    at: None,
+                    said: "macmon active".into(),
+                },
+                StagePartView {
+                    who: "mirror".into(),
+                    state: EvidenceState::NotSeen,
+                    state_label: "not seen".into(),
+                    at: None,
+                    said: "asked and has no record".into(),
+                },
+                StagePartView {
+                    who: "offline".into(),
+                    state: EvidenceState::Unread,
+                    state_label: "unread".into(),
+                    at: None,
+                    said: "could not ask".into(),
+                },
+            ],
+        }],
+    });
+
+    // Populate Judgement & Evidence Chain view.
+    app.evidence_detail = Some(EvidenceDetailView {
+        host_id: "h1".into(),
+        schema: "provable.evidence.v1".into(),
+        folder: "/repos/nix-code".into(),
+        target: "main".into(),
+        commit: "c84ac2efa1de".into(),
+        short_commit: "c84ac2efa1de".into(),
+        complete: true,
+        admitted: true,
+        admission: Some("record.json".into()),
+        admission_commit: Some("2ced26ed3683".into()),
+        require_confined: true,
+        gaps: vec![],
+        channel: Some(ChannelEvidenceView {
+            at: Some("2026-12-23T01:02:41Z".into()),
+            names: Some("c84ac2efa1de".into()),
+            signed: true,
+            signed_by: vec!["ed25519 AAA".into(), "mldsa65 BBB".into()],
+        }),
+        requirements: vec![RequirementView {
+            name: "x86_64-linux:cargo-test".into(),
+            met: true,
+            said: "signed pass from max-framework".into(),
+            confined: Some(true),
+            signed_by: Some("mldsa65 g0WV…".into()),
+            run: Some("run-1".into()),
+            newest_failed: Some(false),
+        }],
+    });
+
+    // Verify all 5 states have distinct colors (especially not_seen vs unread).
+    assert_ne!(
+        nc_linux::evidence::state_color(EvidenceState::NotSeen),
+        nc_linux::evidence::state_color(EvidenceState::Unread)
+    );
+
+    let mut sim = Simulator::with_size(Settings::default(), Size::new(1280.0, 960.0), app.view());
+    assert!(sim.find("Provable Evidence").is_ok());
+    assert!(sim.find("nix3code-server").is_ok());
+    assert!(sim.find("asked and has no record").is_ok());
+    assert!(sim.find("could not ask").is_ok());
+    assert!(sim.find("Judgement & Evidence Chain").is_ok());
+    assert!(sim.find("x86_64-linux:cargo-test").is_ok());
+}

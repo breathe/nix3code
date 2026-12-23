@@ -628,4 +628,180 @@ pub mod ops {
     pub struct TerminalClose {
         pub terminal_id: String,
     }
+
+    /// Read this host's cached Provable status (`provable.status.v4`, zero network).
+    /// → [`EvidenceOverview`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+    pub struct EvidenceOverviewGet {}
+
+    /// Fetch on-demand change progress (`provable show change --json`, `provable.change.v2`).
+    /// Refused while the host holds an exclusive machine lock (`machine.held` non-empty).
+    /// → [`ChangeDetail`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct EvidenceChangeGet {
+        pub folder: String,
+        #[serde(default)]
+        pub target: Option<String>,
+    }
+
+    /// Fetch on-demand judgement & evidence chain (`provable show evidence --json`,
+    /// `provable.evidence.v1`). Refused while the host holds an exclusive machine lock.
+    /// → [`EvidenceDetail`]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct EvidenceDetailGet {
+        pub folder: String,
+        pub target: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EvidenceReason {
+        pub kind: String,
+        pub text: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DeploymentRow {
+        pub name: String,
+        #[serde(default)]
+        pub repository: Option<String>,
+        pub target: String,
+        pub commit: String,
+        pub in_place: bool,
+        #[serde(default)]
+        pub wanted: Option<String>,
+        #[serde(default)]
+        pub waiting_why: Option<String>,
+        #[serde(default)]
+        pub waiting_since: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TargetRow {
+        pub target: String,
+        pub level: String,
+        pub commit: String,
+        pub at: String,
+        #[serde(default)]
+        pub behind: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TakeRow {
+        pub input: String,
+        pub level: String,
+        pub commit: String,
+        pub ended: String,
+        pub at: String,
+        pub said: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RepoOverviewRow {
+        pub folder: String,
+        pub name: String,
+        pub level: String,
+        pub updated_at: String,
+        pub checks_ok: u32,
+        pub checks_attention: u32,
+        pub checks_failing: u32,
+        pub running_count: u32,
+        #[serde(default)]
+        pub targets: Vec<TargetRow>,
+        #[serde(default)]
+        pub takes: Vec<TakeRow>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EvidenceOverview {
+        pub schema: String,
+        pub at: String,
+        pub level: String,
+        #[serde(default)]
+        pub reasons: Vec<EvidenceReason>,
+        #[serde(default)]
+        pub held: Vec<String>,
+        #[serde(default)]
+        pub waiting: Vec<String>,
+        #[serde(default)]
+        pub deploying: Vec<DeploymentRow>,
+        #[serde(default)]
+        pub repositories: Vec<RepoOverviewRow>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct StagePartRow {
+        pub who: String,
+        pub state: String,
+        #[serde(default)]
+        pub at: Option<String>,
+        pub said: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct StageRow {
+        pub stage: String,
+        pub state: String,
+        pub said: String,
+        #[serde(default)]
+        pub parts: Vec<StagePartRow>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ChangeDetail {
+        pub schema: String,
+        pub folder: String,
+        pub target: String,
+        pub commit: String,
+        pub subject: String,
+        pub stands: String,
+        #[serde(default)]
+        pub stages: Vec<StageRow>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ChannelEvidence {
+        #[serde(default)]
+        pub at: Option<String>,
+        #[serde(default)]
+        pub names: Option<String>,
+        pub signed: bool,
+        #[serde(default)]
+        pub signed_by: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RequirementRow {
+        pub name: String,
+        pub met: bool,
+        pub said: String,
+        #[serde(default)]
+        pub confined: Option<bool>,
+        #[serde(default)]
+        pub signed_by: Option<String>,
+        #[serde(default)]
+        pub run: Option<String>,
+        #[serde(default)]
+        pub newest_failed: Option<bool>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EvidenceDetail {
+        pub schema: String,
+        pub folder: String,
+        pub target: String,
+        pub commit: String,
+        pub complete: bool,
+        pub admitted: bool,
+        #[serde(default)]
+        pub admission: Option<String>,
+        #[serde(default)]
+        pub admission_commit: Option<String>,
+        pub require_confined: bool,
+        #[serde(default)]
+        pub gaps: Vec<String>,
+        #[serde(default)]
+        pub channel: Option<ChannelEvidence>,
+        #[serde(default)]
+        pub requirements: Vec<RequirementRow>,
+    }
 }

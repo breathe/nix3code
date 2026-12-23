@@ -14,11 +14,13 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Element, Font, Length, Subscription, Task, keyboard};
 use nc_client::view::{
-    ConnectionState, FileDiffView, HostView, NewThread, SharedThreadView, ShellView, SlashAction,
-    TerminalInfoView, TerminalView, ThreadState, parse_slash_command, slash_commands,
+    ChangeDetailView, ConnectionState, EvidenceDetailView, EvidenceOverviewView, FileDiffView,
+    HostView, NewThread, SharedThreadView, ShellView, SlashAction, TerminalInfoView, TerminalView,
+    ThreadState, parse_slash_command, slash_commands,
 };
 use nc_client::{Hub, HubChange, PendingEnrollment};
 
+use crate::evidence::view_evidence_panel;
 use crate::measure::MeasureHeight;
 use crate::render::{view_item_card, view_pending_requests, view_queued_strip, view_turn_footer};
 use crate::selection::{DocPos, TimelineSelection, format_item_for_copy};
@@ -153,6 +155,24 @@ pub enum Message {
     // Global keyboard/modifier shortcut hooks
     KeyPressed(keyboard::Key, keyboard::Modifiers),
     ModifiersChanged(keyboard::Modifiers),
+
+    // Single-host Provable Evidence panel
+    ToggleEvidencePanel,
+    SelectEvidenceHost(String),
+    RefreshEvidenceOverview,
+    EvidenceOverviewLoaded(Result<EvidenceOverviewView, String>),
+    LoadEvidenceChange {
+        host_id: String,
+        folder: String,
+        target: Option<String>,
+    },
+    EvidenceChangeLoaded(Result<ChangeDetailView, String>),
+    LoadEvidenceDetail {
+        host_id: String,
+        folder: String,
+        target: String,
+    },
+    EvidenceDetailLoaded(Result<EvidenceDetailView, String>),
 }
 
 pub struct App {
@@ -193,6 +213,13 @@ pub struct App {
     pub terminal_input: String,
 
     pub modal: Modal,
+    pub evidence_open: bool,
+    pub evidence_host_id: Option<String>,
+    pub evidence_overview: Option<EvidenceOverviewView>,
+    pub evidence_change: Option<ChangeDetailView>,
+    pub evidence_detail: Option<EvidenceDetailView>,
+    pub evidence_loading: bool,
+    pub evidence_error: Option<String>,
     scroll_id: iced::widget::Id,
 }
 
@@ -259,6 +286,13 @@ impl App {
             active_terminal: None,
             terminal_input: String::new(),
             modal: Modal::None,
+            evidence_open: false,
+            evidence_host_id: None,
+            evidence_overview: None,
+            evidence_change: None,
+            evidence_detail: None,
+            evidence_loading: false,
+            evidence_error: None,
             scroll_id: iced::widget::Id::new("timeline-scroll"),
         }
     }
@@ -424,6 +458,7 @@ impl App {
                 Task::none()
             }
             Message::SelectThread(id) => {
+                self.evidence_open = false;
                 let prev = self.selected_thread_id.replace(id.clone());
                 self.expanded_items.clear();
                 self.turn_diffs.clear();
@@ -1128,6 +1163,130 @@ impl App {
                 }
                 Task::none()
             }
+
+            // Single-host Provable Evidence panel
+            Message::ToggleEvidencePanel => {
+                self.evidence_open = !self.evidence_open;
+                if self.evidence_open {
+                    if self.evidence_host_id.is_none() {
+                        self.evidence_host_id = self
+                            .thread
+                            .as_ref()
+                            .map(|t| t.info.host_id.clone())
+                            .or_else(|| self.hosts.first().map(|h| h.id.clone()));
+                    }
+                    if self.evidence_overview.is_none() && self.hub.is_some() {
+                        return self.update(Message::RefreshEvidenceOverview);
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectEvidenceHost(host_id) => {
+                self.evidence_host_id = Some(host_id);
+                self.evidence_overview = None;
+                self.evidence_change = None;
+                self.evidence_detail = None;
+                self.evidence_error = None;
+                if self.hub.is_some() {
+                    return self.update(Message::RefreshEvidenceOverview);
+                }
+                Task::none()
+            }
+            Message::RefreshEvidenceOverview => {
+                let Some(host_id) = self
+                    .evidence_host_id
+                    .clone()
+                    .or_else(|| self.hosts.first().map(|h| h.id.clone()))
+                else {
+                    self.evidence_error = Some("No host connected.".into());
+                    return Task::none();
+                };
+                self.evidence_host_id = Some(host_id.clone());
+                let Some(hub) = self.hub.clone() else {
+                    return Task::none();
+                };
+                self.evidence_loading = true;
+                self.evidence_error = None;
+                Task::perform(
+                    async move {
+                        hub.evidence_overview(&host_id)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::EvidenceOverviewLoaded,
+                )
+            }
+            Message::EvidenceOverviewLoaded(res) => {
+                self.evidence_loading = false;
+                match res {
+                    Ok(ov) => {
+                        self.evidence_overview = Some(ov);
+                        self.evidence_error = None;
+                    }
+                    Err(e) => self.evidence_error = Some(e),
+                }
+                Task::none()
+            }
+            Message::LoadEvidenceChange {
+                host_id,
+                folder,
+                target,
+            } => {
+                let Some(hub) = self.hub.clone() else {
+                    return Task::none();
+                };
+                self.evidence_loading = true;
+                self.evidence_error = None;
+                Task::perform(
+                    async move {
+                        hub.evidence_change(&host_id, &folder, target.as_deref())
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::EvidenceChangeLoaded,
+                )
+            }
+            Message::EvidenceChangeLoaded(res) => {
+                self.evidence_loading = false;
+                match res {
+                    Ok(ch) => {
+                        self.evidence_change = Some(ch);
+                        self.evidence_error = None;
+                    }
+                    Err(e) => self.evidence_error = Some(e),
+                }
+                Task::none()
+            }
+            Message::LoadEvidenceDetail {
+                host_id,
+                folder,
+                target,
+            } => {
+                let Some(hub) = self.hub.clone() else {
+                    return Task::none();
+                };
+                self.evidence_loading = true;
+                self.evidence_error = None;
+                Task::perform(
+                    async move {
+                        hub.evidence_detail(&host_id, &folder, &target)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::EvidenceDetailLoaded,
+                )
+            }
+            Message::EvidenceDetailLoaded(res) => {
+                self.evidence_loading = false;
+                match res {
+                    Ok(ev) => {
+                        self.evidence_detail = Some(ev);
+                        self.evidence_error = None;
+                    }
+                    Err(e) => self.evidence_error = Some(e),
+                }
+                Task::none()
+            }
         }
     }
 
@@ -1151,16 +1310,24 @@ impl App {
     fn view_sidebar(&self) -> Element<'_, Message> {
         let top_bar = row![
             text("nix3code")
-                .size(16)
+                .size(15)
                 .color(Color::from_rgb(0.92, 0.95, 1.0)),
-            button(text("+ Host").size(11))
+            button(text("+ Host").size(10))
                 .on_press(Message::OpenEnrollModal)
-                .padding([3, 7]),
-            button(text("+ Thread").size(11))
+                .padding([3, 6]),
+            button(text("+ Thread").size(10))
                 .on_press(Message::OpenNewThreadModal)
-                .padding([3, 7]),
+                .padding([3, 6]),
+            button(text("Evidence").size(10))
+                .on_press(Message::ToggleEvidencePanel)
+                .padding([3, 6])
+                .style(if self.evidence_open {
+                    button::primary
+                } else {
+                    button::secondary
+                }),
         ]
-        .spacing(6)
+        .spacing(4)
         .align_y(iced::Alignment::Center);
 
         let mut hosts_col = Column::new().spacing(4);
@@ -1286,6 +1453,19 @@ impl App {
                     ..Default::default()
                 }),
             );
+        }
+
+        if self.evidence_open {
+            col = col.push(view_evidence_panel(
+                &self.hosts,
+                self.evidence_host_id.as_deref(),
+                self.evidence_overview.as_ref(),
+                self.evidence_change.as_ref(),
+                self.evidence_detail.as_ref(),
+                self.evidence_loading,
+                self.evidence_error.as_deref(),
+            ));
+            return col.width(Length::Fill).height(Length::Fill).into();
         }
 
         let Some(thread) = &self.thread else {

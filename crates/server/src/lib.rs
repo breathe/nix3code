@@ -4,6 +4,7 @@
 pub mod devshell;
 pub mod domain;
 pub mod engine;
+pub mod evidence;
 pub mod git;
 pub mod listener;
 pub mod mcp;

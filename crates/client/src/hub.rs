@@ -670,6 +670,40 @@ impl Hub {
         let c = self.host_of_terminal(terminal_id)?.client.clone();
         c.close_terminal(terminal_id).await
     }
+
+    /// Read one host's cached Provable status (`provable.status.v4`, zero network).
+    pub async fn evidence_overview(
+        &self,
+        host_id: &str,
+    ) -> Result<crate::view::EvidenceOverviewView> {
+        let h = self.host(host_id)?;
+        let raw = h.client.evidence_overview().await?;
+        Ok(crate::view::evidence_overview_view(&h.id, &h.name(), raw))
+    }
+
+    /// Fetch on-demand change progress (`provable show change --json`, `provable.change.v2`).
+    pub async fn evidence_change(
+        &self,
+        host_id: &str,
+        folder: &str,
+        target: Option<&str>,
+    ) -> Result<crate::view::ChangeDetailView> {
+        let h = self.host(host_id)?;
+        let raw = h.client.evidence_change(folder, target).await?;
+        Ok(crate::view::change_detail_view(&h.id, raw))
+    }
+
+    /// Fetch on-demand judgement & evidence chain (`provable show evidence --json`, `provable.evidence.v1`).
+    pub async fn evidence_detail(
+        &self,
+        host_id: &str,
+        folder: &str,
+        target: &str,
+    ) -> Result<crate::view::EvidenceDetailView> {
+        let h = self.host(host_id)?;
+        let raw = h.client.evidence_detail(folder, target).await?;
+        Ok(crate::view::evidence_detail_view(&h.id, raw))
+    }
 }
 
 /// An enrollment with one host waiting for owner approval.

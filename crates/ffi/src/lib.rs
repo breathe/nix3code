@@ -513,6 +513,44 @@ impl Core {
         let hub = self.hub.clone();
         Ok(on_runtime(async move { hub.close_terminal(&terminal_id).await }).await?)
     }
+
+    pub async fn evidence_overview(&self, host_id: String) -> Result<EvidenceOverviewView> {
+        let hub = self.hub.clone();
+        Ok(
+            on_runtime(async move { hub.evidence_overview(&host_id).await })
+                .await?
+                .into(),
+        )
+    }
+
+    pub async fn evidence_change(
+        &self,
+        host_id: String,
+        folder: String,
+        target: Option<String>,
+    ) -> Result<ChangeDetailView> {
+        let hub = self.hub.clone();
+        Ok(on_runtime(async move {
+            hub.evidence_change(&host_id, &folder, target.as_deref())
+                .await
+        })
+        .await?
+        .into())
+    }
+
+    pub async fn evidence_detail(
+        &self,
+        host_id: String,
+        folder: String,
+        target: String,
+    ) -> Result<EvidenceDetailView> {
+        let hub = self.hub.clone();
+        Ok(
+            on_runtime(async move { hub.evidence_detail(&host_id, &folder, &target).await })
+                .await?
+                .into(),
+        )
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -1559,6 +1597,360 @@ impl From<view::TerminalView> for TerminalView {
             info: v.info.into(),
             text: v.text,
             raw_b64: v.raw_b64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum EvidenceLevel {
+    Ok,
+    Attention,
+    Failing,
+    Unknown,
+}
+
+impl From<view::EvidenceLevel> for EvidenceLevel {
+    fn from(v: view::EvidenceLevel) -> Self {
+        match v {
+            view::EvidenceLevel::Ok => EvidenceLevel::Ok,
+            view::EvidenceLevel::Attention => EvidenceLevel::Attention,
+            view::EvidenceLevel::Failing => EvidenceLevel::Failing,
+            view::EvidenceLevel::Unknown => EvidenceLevel::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum EvidenceState {
+    Done,
+    Waiting,
+    Held,
+    NotSeen,
+    Unread,
+    Unknown,
+}
+
+impl From<view::EvidenceState> for EvidenceState {
+    fn from(v: view::EvidenceState) -> Self {
+        match v {
+            view::EvidenceState::Done => EvidenceState::Done,
+            view::EvidenceState::Waiting => EvidenceState::Waiting,
+            view::EvidenceState::Held => EvidenceState::Held,
+            view::EvidenceState::NotSeen => EvidenceState::NotSeen,
+            view::EvidenceState::Unread => EvidenceState::Unread,
+            view::EvidenceState::Unknown => EvidenceState::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EvidenceReasonView {
+    pub kind: String,
+    pub text: String,
+}
+
+impl From<view::EvidenceReasonView> for EvidenceReasonView {
+    fn from(v: view::EvidenceReasonView) -> Self {
+        Self {
+            kind: v.kind,
+            text: v.text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeploymentView {
+    pub name: String,
+    pub repository: Option<String>,
+    pub target: String,
+    pub commit: String,
+    pub short_commit: String,
+    pub in_place: bool,
+    pub wanted: Option<String>,
+    pub waiting_why: Option<String>,
+    pub waiting_since: Option<String>,
+}
+
+impl From<view::DeploymentView> for DeploymentView {
+    fn from(v: view::DeploymentView) -> Self {
+        Self {
+            name: v.name,
+            repository: v.repository,
+            target: v.target,
+            commit: v.commit,
+            short_commit: v.short_commit,
+            in_place: v.in_place,
+            wanted: v.wanted,
+            waiting_why: v.waiting_why,
+            waiting_since: v.waiting_since,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TargetView {
+    pub target: String,
+    pub level: EvidenceLevel,
+    pub commit: String,
+    pub short_commit: String,
+    pub at: String,
+    pub behind: Vec<String>,
+}
+
+impl From<view::TargetView> for TargetView {
+    fn from(v: view::TargetView) -> Self {
+        Self {
+            target: v.target,
+            level: v.level.into(),
+            commit: v.commit,
+            short_commit: v.short_commit,
+            at: v.at,
+            behind: v.behind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TakeView {
+    pub input: String,
+    pub level: EvidenceLevel,
+    pub commit: String,
+    pub short_commit: String,
+    pub ended: String,
+    pub at: String,
+    pub said: String,
+}
+
+impl From<view::TakeView> for TakeView {
+    fn from(v: view::TakeView) -> Self {
+        Self {
+            input: v.input,
+            level: v.level.into(),
+            commit: v.commit,
+            short_commit: v.short_commit,
+            ended: v.ended,
+            at: v.at,
+            said: v.said,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RepoOverviewView {
+    pub folder: String,
+    pub name: String,
+    pub level: EvidenceLevel,
+    pub updated_at: String,
+    pub checks_ok: u32,
+    pub checks_attention: u32,
+    pub checks_failing: u32,
+    pub running_count: u32,
+    pub default_target: String,
+    pub targets: Vec<TargetView>,
+    pub takes: Vec<TakeView>,
+}
+
+impl From<view::RepoOverviewView> for RepoOverviewView {
+    fn from(v: view::RepoOverviewView) -> Self {
+        Self {
+            folder: v.folder,
+            name: v.name,
+            level: v.level.into(),
+            updated_at: v.updated_at,
+            checks_ok: v.checks_ok,
+            checks_attention: v.checks_attention,
+            checks_failing: v.checks_failing,
+            running_count: v.running_count,
+            default_target: v.default_target,
+            targets: v.targets.into_iter().map(Into::into).collect(),
+            takes: v.takes.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EvidenceOverviewView {
+    pub host_id: String,
+    pub host_name: String,
+    pub schema: String,
+    pub at: String,
+    pub level: EvidenceLevel,
+    pub reasons: Vec<EvidenceReasonView>,
+    pub held: Vec<String>,
+    pub waiting: Vec<String>,
+    pub deploying: Vec<DeploymentView>,
+    pub repositories: Vec<RepoOverviewView>,
+}
+
+impl From<view::EvidenceOverviewView> for EvidenceOverviewView {
+    fn from(v: view::EvidenceOverviewView) -> Self {
+        Self {
+            host_id: v.host_id,
+            host_name: v.host_name,
+            schema: v.schema,
+            at: v.at,
+            level: v.level.into(),
+            reasons: v.reasons.into_iter().map(Into::into).collect(),
+            held: v.held,
+            waiting: v.waiting,
+            deploying: v.deploying.into_iter().map(Into::into).collect(),
+            repositories: v.repositories.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StagePartView {
+    pub who: String,
+    pub state: EvidenceState,
+    pub state_label: String,
+    pub at: Option<String>,
+    pub said: String,
+}
+
+impl From<view::StagePartView> for StagePartView {
+    fn from(v: view::StagePartView) -> Self {
+        Self {
+            who: v.who,
+            state: v.state.into(),
+            state_label: v.state_label,
+            at: v.at,
+            said: v.said,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StageView {
+    pub stage: String,
+    pub state: EvidenceState,
+    pub state_label: String,
+    pub said: String,
+    pub parts: Vec<StagePartView>,
+}
+
+impl From<view::StageView> for StageView {
+    fn from(v: view::StageView) -> Self {
+        Self {
+            stage: v.stage,
+            state: v.state.into(),
+            state_label: v.state_label,
+            said: v.said,
+            parts: v.parts.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ChangeDetailView {
+    pub host_id: String,
+    pub schema: String,
+    pub folder: String,
+    pub target: String,
+    pub commit: String,
+    pub short_commit: String,
+    pub subject: String,
+    pub stands: EvidenceState,
+    pub stands_label: String,
+    pub stages: Vec<StageView>,
+}
+
+impl From<view::ChangeDetailView> for ChangeDetailView {
+    fn from(v: view::ChangeDetailView) -> Self {
+        Self {
+            host_id: v.host_id,
+            schema: v.schema,
+            folder: v.folder,
+            target: v.target,
+            commit: v.commit,
+            short_commit: v.short_commit,
+            subject: v.subject,
+            stands: v.stands.into(),
+            stands_label: v.stands_label,
+            stages: v.stages.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ChannelEvidenceView {
+    pub at: Option<String>,
+    pub names: Option<String>,
+    pub signed: bool,
+    pub signed_by: Vec<String>,
+}
+
+impl From<view::ChannelEvidenceView> for ChannelEvidenceView {
+    fn from(v: view::ChannelEvidenceView) -> Self {
+        Self {
+            at: v.at,
+            names: v.names,
+            signed: v.signed,
+            signed_by: v.signed_by,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RequirementView {
+    pub name: String,
+    pub met: bool,
+    pub said: String,
+    pub confined: Option<bool>,
+    pub signed_by: Option<String>,
+    pub run: Option<String>,
+    pub newest_failed: Option<bool>,
+}
+
+impl From<view::RequirementView> for RequirementView {
+    fn from(v: view::RequirementView) -> Self {
+        Self {
+            name: v.name,
+            met: v.met,
+            said: v.said,
+            confined: v.confined,
+            signed_by: v.signed_by,
+            run: v.run,
+            newest_failed: v.newest_failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EvidenceDetailView {
+    pub host_id: String,
+    pub schema: String,
+    pub folder: String,
+    pub target: String,
+    pub commit: String,
+    pub short_commit: String,
+    pub complete: bool,
+    pub admitted: bool,
+    pub admission: Option<String>,
+    pub admission_commit: Option<String>,
+    pub require_confined: bool,
+    pub gaps: Vec<String>,
+    pub channel: Option<ChannelEvidenceView>,
+    pub requirements: Vec<RequirementView>,
+}
+
+impl From<view::EvidenceDetailView> for EvidenceDetailView {
+    fn from(v: view::EvidenceDetailView) -> Self {
+        Self {
+            host_id: v.host_id,
+            schema: v.schema,
+            folder: v.folder,
+            target: v.target,
+            commit: v.commit,
+            short_commit: v.short_commit,
+            complete: v.complete,
+            admitted: v.admitted,
+            admission: v.admission,
+            admission_commit: v.admission_commit,
+            require_confined: v.require_confined,
+            gaps: v.gaps,
+            channel: v.channel.map(Into::into),
+            requirements: v.requirements.into_iter().map(Into::into).collect(),
         }
     }
 }

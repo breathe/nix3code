@@ -36,7 +36,7 @@ const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// Host environment keys allowed when executing host-side `provable` commands.
 /// Excludes `DYLD_*`, `LD_*`, `GIT_*`, `SSH_*`, and anything from the agent's devShell.
-const HOST_PROVABLE_ENV_KEYS: &[&str] = &[
+pub(crate) const HOST_PROVABLE_ENV_KEYS: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
@@ -295,7 +295,7 @@ fn collect_worktree_nix_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) 
     }
 }
 
-fn validate_target_name(target: &str) -> Result<()> {
+pub(crate) fn validate_target_name(target: &str) -> Result<()> {
     if target.is_empty()
         || target.starts_with('-')
         || target.contains("..")

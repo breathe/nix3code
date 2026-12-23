@@ -24,6 +24,7 @@ struct MainView: View {
 
     @State private var showingHosts = false
     @State private var showingSettings = false
+    @State private var showingEvidence = false
 
     var body: some View {
         @Bindable var model = model
@@ -34,6 +35,14 @@ struct MainView: View {
             EnrollView(adding: true).panelSize(width: 520, height: 420)
         }
         .sheet(isPresented: $showingSettings) { SettingsView() }
+        .sheet(isPresented: $showingEvidence) { EvidenceView() }
+    }
+
+    private var evidenceButton: some View {
+        Button { showingEvidence = true } label: { Label("Evidence", systemImage: "checkmark.shield") }
+            .help("Provable Evidence")
+            .disabled(model.hosts.isEmpty)
+            .accessibilityIdentifier("evidence")
     }
 
     private var settings: some View {
@@ -50,6 +59,7 @@ struct MainView: View {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280)
                 .toolbar {
+                    evidenceButton
                     settings
                     newThread
                 }
@@ -72,6 +82,7 @@ struct MainView: View {
                     ToolbarItem(placement: .navigation) {
                         Button { showingHosts = true } label: { Label("Hosts", systemImage: "server.rack") }
                     }
+                    ToolbarItem(placement: .navigation) { evidenceButton }
                     ToolbarItem(placement: .navigation) { settings }
                     ToolbarItem(placement: .primaryAction) { newThread }
                 }

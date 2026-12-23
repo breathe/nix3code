@@ -818,6 +818,18 @@ async fn run(
             subs.terminals.remove(&a.terminal_id);
             ok(())
         }
+        "evidence.overview" => {
+            let _: ops::EvidenceOverviewGet = args(&cmd.body)?;
+            ok(e.evidence_overview()?)
+        }
+        "evidence.change" => {
+            let a: ops::EvidenceChangeGet = args(&cmd.body)?;
+            ok(e.evidence_change(&a.folder, a.target.as_deref()).await?)
+        }
+        "evidence.detail" => {
+            let a: ops::EvidenceDetailGet = args(&cmd.body)?;
+            ok(e.evidence_detail(&a.folder, &a.target).await?)
+        }
         other => Err(Fail(ErrorCode::BadRequest, format!("unknown op {other}"))),
     }
 }

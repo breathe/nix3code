@@ -855,6 +855,37 @@ impl Client {
         res
     }
 
+    /// Read this host's cached Provable status (`provable.status.v4`, zero network).
+    pub async fn evidence_overview(&self) -> Result<ops::EvidenceOverview> {
+        decode(self.call("evidence.overview", json!({})).await?)
+    }
+
+    /// Fetch on-demand change progress (`provable show change --json`, `provable.change.v2`).
+    pub async fn evidence_change(
+        &self,
+        folder: &str,
+        target: Option<&str>,
+    ) -> Result<ops::ChangeDetail> {
+        decode(
+            self.call(
+                "evidence.change",
+                json!({ "folder": folder, "target": target }),
+            )
+            .await?,
+        )
+    }
+
+    /// Fetch on-demand judgement & evidence chain (`provable show evidence --json`, `provable.evidence.v1`).
+    pub async fn evidence_detail(&self, folder: &str, target: &str) -> Result<ops::EvidenceDetail> {
+        decode(
+            self.call(
+                "evidence.detail",
+                json!({ "folder": folder, "target": target }),
+            )
+            .await?,
+        )
+    }
+
     async fn created(&self, op: &str, body: Value) -> Result<String> {
         let c: ops::Created = decode(self.call(op, body).await?)?;
         Ok(c.id)

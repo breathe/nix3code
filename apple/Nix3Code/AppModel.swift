@@ -409,6 +409,21 @@ final class AppModel {
         }
     }
 
+    func evidenceOverview(host: String) async -> Result<EvidenceOverviewView, Failure> {
+        guard let core else { return .failure(Failure(message: "The app has no device key.")) }
+        do { return .success(try await core.evidenceOverview(hostId: host)) } catch { return .failure(Failure(message: "\(error)")) }
+    }
+
+    func evidenceChange(host: String, folder: String, target: String?) async -> Result<ChangeDetailView, Failure> {
+        guard let core else { return .failure(Failure(message: "The app has no device key.")) }
+        do { return .success(try await core.evidenceChange(hostId: host, folder: folder, target: target)) } catch { return .failure(Failure(message: "\(error)")) }
+    }
+
+    func evidenceDetail(host: String, folder: String, target: String) async -> Result<EvidenceDetailView, Failure> {
+        guard let core else { return .failure(Failure(message: "The app has no device key.")) }
+        do { return .success(try await core.evidenceDetail(hostId: host, folder: folder, target: target)) } catch { return .failure(Failure(message: "\(error)")) }
+    }
+
     private func run(_ action: () async throws -> Void) async {
         do { try await action() } catch { self.error = "\(error)" }
     }

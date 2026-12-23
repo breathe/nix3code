@@ -386,6 +386,8 @@ pub(super) struct Inner {
     pub(super) devshell: crate::devshell::DevShellResolver,
     /// DevShell declaration fingerprint active on each thread's live provider session.
     pub(super) session_devshell_fp: Mutex<HashMap<String, Option<String>>>,
+    /// Optional test override for the host Provable `status.json` path.
+    pub(crate) status_path_override: Mutex<Option<PathBuf>>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -443,6 +445,7 @@ impl Engine {
                 suppressed_wakeups: Mutex::default(),
                 devshell: crate::devshell::DevShellResolver::default(),
                 session_devshell_fp: Mutex::default(),
+                status_path_override: Mutex::default(),
             }),
         };
         // The queue runner: when a thread goes idle, its oldest queued message starts a turn.

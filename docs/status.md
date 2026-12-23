@@ -42,12 +42,14 @@ shrink to nothing.
   `delegate_task` with reactive completion wakeup, `task_status`, `task_cancel`,
   `thread_set_title`, and in-memory `request_secret`. Still missing: HTML/browser previews,
   scheduled tasks, and usage meters.
-- **Evidence panels & declarative fleets.** Ordered after MCP orchestration: (1) read-only
-  single-host overview watching `provable` `status.json` (`provable.status.v4`), (2) on-demand
-  row expansion via `show change` (`provable.change.v2`) and `show evidence`
-  (`provable.evidence.v1`) respecting machine holds and displaying judgements/timestamps, and
-  (3) declarative fleet specs (inventory from `nixos-home`, topology in `nix3code`, peer edges
-  only from agent-unwritable or user-signed config) with a non-bulk fleet approval bar.
+- **Evidence panels & declarative fleets.** Single-host read-only Evidence panels are live
+  across `nc-protocol`, `nc-server`, `nc-client`, `nc-ffi`, Iced, and SwiftUI (cached local
+  `provable.status.v4` host overview with zero network, on-demand `provable.change.v2` and
+  `provable.evidence.v1` row expansion respecting `machine.held` locks, strict schema checks,
+  five distinct states, verbatim `said` prose, and channel `signed_by` judgements). Still
+  missing (Stage 3): declarative fleet specs (inventory from `nixos-home`, topology in
+  `nix3code`, peer edges only from agent-unwritable or user-signed config) with a non-bulk
+  fleet approval bar.
 
 ## Packaging & delivery
 
