@@ -157,7 +157,38 @@ impl Store {
 
     /// Append events written at `at` (unix ms). Returns the seq of the last one.
     pub fn append(&mut self, at: i64, events: &[Event]) -> Result<u64> {
+        self.append_with_send_receipt(at, events, None)
+    }
+
+    /// A receipt acknowledges durable intake, not provider execution. Derive
+    /// sender, destination and delivery ID from the events that actually won.
+    pub fn append_with_send_receipt(
+        &mut self,
+        at: i64,
+        events: &[Event],
+        request_id: Option<&str>,
+    ) -> Result<u64> {
         let tx = self.conn.transaction()?;
+        // A checkpoint may take long enough for a queued prompt to be edited,
+        // moved or withdrawn. Claim only the same head that we prepared.
+        if let [
+            Event::TurnStarted { thread_id, .. },
+            Event::ItemStarted { text, .. },
+            ..,
+            Event::MessageUnqueued {
+                thread_id: target,
+                message_id,
+            },
+        ] = events
+        {
+            let current = tx.query_row(
+                "SELECT id = ?2 AND text = ?3 FROM queued WHERE thread_id = ?1 ORDER BY position, seq LIMIT 1",
+                params![thread_id, message_id, text], |r| r.get::<_,bool>(0)
+            ).optional()?;
+            if target != thread_id || current != Some(true) {
+                return invariant("queue head changed before turn start");
+            }
+        }
         let mut seq = 0;
         for e in events {
             tx.execute(
@@ -166,6 +197,56 @@ impl Store {
             )?;
             seq = tx.last_insert_rowid() as u64;
             apply(&tx, seq, at, e)?;
+        }
+        if let Some(request_id) = request_id {
+            use nc_protocol::Sender;
+            let (caller, target, id, delivery) = match events {
+                [
+                    Event::MessageQueued {
+                        thread_id,
+                        message_id,
+                        sender:
+                            Some(Sender::Agent {
+                                thread_id: caller, ..
+                            }),
+                        ..
+                    },
+                    rest @ ..,
+                ] => {
+                    let kind = match rest {
+                        [] => "queued",
+                        [
+                            Event::MessageReordered {
+                                thread_id: t,
+                                message_id: m,
+                                index: 0,
+                            },
+                        ] if t == thread_id && m == message_id => "steered",
+                        _ => return invariant("invalid thread_send queue batch"),
+                    };
+                    (caller, thread_id, message_id, kind)
+                }
+                [
+                    Event::TurnStarted {
+                        thread_id,
+                        turn_id,
+                        sender:
+                            Some(Sender::Agent {
+                                thread_id: caller, ..
+                            }),
+                        ..
+                    },
+                    ..,
+                ] => (caller, thread_id, turn_id, "started"),
+                _ => return invariant("thread_send requires a server-stamped agent delivery"),
+            };
+            // Never ignore a conflict: a losing writer must roll back its events too.
+            tx.execute(
+                "INSERT INTO mcp_send_receipts
+                 (caller_thread_id,target_thread_id,client_request_id,delivery_id,delivery,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![caller,target,request_id,id,delivery,at],
+            )?;
         }
         tx.commit()?;
         Ok(seq)
@@ -202,33 +283,6 @@ impl Store {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?)
-    }
-
-    /// Persist a `thread_send` idempotency receipt so retries across restarts return the
-    /// original receipt without delivering duplicate messages.
-    pub fn put_send_receipt(
-        &self,
-        caller_thread_id: &str,
-        target_thread_id: &str,
-        client_request_id: &str,
-        delivery_id: &str,
-        delivery: &str,
-        created_at: i64,
-    ) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO mcp_send_receipts \
-             (caller_thread_id, target_thread_id, client_request_id, delivery_id, delivery, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                caller_thread_id,
-                target_thread_id,
-                client_request_id,
-                delivery_id,
-                delivery,
-                created_at
-            ],
-        )?;
-        Ok(())
     }
 
     /// Insert a new revocable capability grant.
@@ -446,6 +500,17 @@ impl Store {
             domains,
             threads,
         })
+    }
+
+    /// Read only the information needed to enqueue a linked child's result.
+    /// Called under the engine's writer lock immediately before committing TurnEnded.
+    pub fn completion_parent(&self, child_id: &str, turn_id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT parent.id FROM threads child JOIN threads parent ON parent.id = child.parent_thread_id
+             WHERE child.id = ?1 AND child.active_turn_id = ?2 AND parent.archived = 0
+             AND NOT EXISTS (SELECT 1 FROM queued WHERE thread_id = child.id)",
+            params![child_id, turn_id], |row| row.get(0),
+        ).optional()?)
     }
 
     pub fn thread(&self, id: &str) -> Result<Option<ThreadDetail>> {

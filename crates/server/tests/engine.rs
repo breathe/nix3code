@@ -568,13 +568,7 @@ async fn messages_sent_during_a_turn_queue_and_run_in_order() {
     for n in ["first", "second", "fourth"] {
         until(&mut rx, n, turn_ended).await;
     }
-    // The last message leaves the queue just after its turn starts; let that land.
-    for _ in 0..100 {
-        if e.thread(&t).unwrap().unwrap().queued.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // A queued turn consumes its message before the provider is contacted.
     let d = e.thread(&t).unwrap().unwrap();
     assert!(d.queued.is_empty());
     assert_eq!(d.thread.status, ThreadStatus::Idle);
@@ -988,4 +982,115 @@ async fn modes_queue_edit_reorder_steer_and_fs_tools() {
         .read_file(&w.project.join("blob.bin"), None, None)
         .unwrap();
     assert!(bin.binary);
+}
+
+#[tokio::test]
+async fn busy_parent_recovers_one_result_when_server_stops_at_child_completion() {
+    let w = World::new("completion-recovery");
+    let fake = Fake::default();
+    fake.script(vec![Step::Hang("primary busy".into())]);
+    fake.script(vec![Step::Text("review result".into())]);
+    let e = w.engine(&fake);
+    let parent = w.thread(&e);
+    let mut rx = e.subscribe();
+    e.send(&parent, "implement").await.unwrap();
+    until(&mut rx, "primary started", |ev| {
+        matches!(ev, Event::ItemTextAppended { .. })
+    })
+    .await;
+    let (child, turn) = e
+        .delegate_child_thread(&parent, "review", Some("Reviewer"), false, Some("plan"))
+        .await
+        .unwrap();
+    until(
+        &mut rx,
+        "review ended",
+        |ev| matches!(ev,Event::TurnEnded{turn_id,..} if turn_id==&turn),
+    )
+    .await;
+    // No waiting for the checkpointer or a second delivery task.
+    let detail = e.thread(&parent).unwrap().unwrap();
+    assert_eq!(detail.queued.len(), 1);
+    let notice = &detail.queued[0];
+    assert!(notice.text.contains("review result"));
+    assert!(
+        matches!(&notice.sender,Some(nc_protocol::Sender::Agent{thread_id,..}) if thread_id==&child)
+    );
+    drop(rx);
+    drop(e);
+
+    let resumed = Fake::default();
+    resumed.script(vec![Step::Text("continued".into())]);
+    resumed.script(vec![Step::Text("review processed".into())]);
+    let e = w.engine(&resumed);
+    let mut rx = e.subscribe();
+    e.recover().await.unwrap();
+    for _ in 0..2 {
+        until(
+            &mut rx,
+            "parent finished",
+            |ev| matches!(ev, Event::TurnEnded{thread_id,cause:None,..} if thread_id==&parent),
+        )
+        .await;
+    }
+    let detail = e.thread(&parent).unwrap().unwrap();
+    assert!(detail.queued.is_empty());
+    assert_eq!(
+        resumed
+            .prompts()
+            .iter()
+            .filter(|p| p.contains("review result"))
+            .count(),
+        1
+    );
+    assert_eq!(detail.turns.last().unwrap().sender, notice.sender);
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn child_at_restart_limit_reports_one_interruption_to_parent() {
+    let w = World::new("child-crash-limit");
+    let fake = Fake::default();
+    for _ in 0..4 {
+        fake.script(vec![Step::Hang("working".into())]);
+    }
+    fake.script(vec![Step::Text("acknowledged".into())]);
+    let e = w.engine(&fake);
+    let parent = w.thread(&e);
+    let (child, _) = e
+        .delegate_child_thread(&parent, "review", None, false, None)
+        .await
+        .unwrap();
+    drop(e);
+    for _ in 0..3 {
+        let e = w.engine(&fake);
+        e.recover().await.unwrap();
+        assert!(e.thread(&parent).unwrap().unwrap().turns.is_empty());
+        assert!(
+            e.thread(&child)
+                .unwrap()
+                .unwrap()
+                .thread
+                .active_turn_id
+                .is_some()
+        );
+    }
+    let e = w.engine(&fake);
+    let mut rx = e.subscribe();
+    e.recover().await.unwrap();
+    until(
+        &mut rx,
+        "interruption delivered",
+        |ev| matches!(ev,Event::TurnEnded{thread_id,..} if thread_id==&parent),
+    )
+    .await;
+    assert_eq!(e.thread(&child).unwrap().unwrap().turns.len(), 4);
+    assert_eq!(e.thread(&parent).unwrap().unwrap().turns.len(), 1);
+    assert!(
+        fake.prompts()
+            .last()
+            .unwrap()
+            .contains("Too many server restarts")
+    );
+    e.shutdown().await;
 }

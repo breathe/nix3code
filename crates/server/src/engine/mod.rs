@@ -355,6 +355,13 @@ type InFlightSendMap = HashMap<
     tokio::sync::watch::Receiver<Option<std::result::Result<agent_tools::SendReceipt, String>>>,
 >;
 
+struct Ended {
+    thread_id: String,
+    turn_id: String,
+    wake: bool,
+    parent: Option<(String, u8)>,
+}
+
 pub(super) struct Inner {
     pub(super) cfg: Config,
     pub(super) providers: Vec<Arc<dyn Provider>>,
@@ -382,16 +389,16 @@ pub(super) struct Inner {
     pub(super) git: crate::git::Git,
     /// Each running turn's snapshot from when it started, by turn.
     pub(super) before: Mutex<HashMap<String, String>>,
-    /// Turns that ended: (thread, turn, whether the queue should then run). Each is
+    /// Ended turns carry a queue wake flag and an optional parent to wake. Each is
     /// snapshotted before the thread's next queued message starts.
-    pub(super) ended: mpsc::UnboundedSender<(String, String, bool)>,
+    ended: mpsc::UnboundedSender<Ended>,
     /// In-flight `thread_send` deduplication keyed by `(caller_thread_id, target_thread_id, client_request_id)`.
     pub(super) in_flight_sends: Arc<Mutex<InFlightSendMap>>,
     /// Consecutive agent-to-agent wakeup hop depth per thread (resets to 0 on a human user turn).
     pub(super) turn_hops: Mutex<HashMap<String, u8>>,
     /// Rolling-window timestamps (unix ms) of agent-initiated wakeups delivered to each thread.
     pub(super) wakeup_budget: Mutex<HashMap<String, Vec<i64>>>,
-    /// Child threads explicitly cancelled by their parent (suppresses redundant wakeup).
+    /// Child turns explicitly cancelled by their parent (suppresses redundant wakeup).
     pub(super) suppressed_wakeups: Mutex<HashSet<String>>,
     /// Host-side Nix devShell resolver and cache (`provable shell-env`).
     pub(super) devshell: crate::devshell::DevShellResolver,
@@ -441,7 +448,7 @@ impl Engine {
         let store = Store::open(&cfg.home.join("state.sqlite"))?;
         write_shims(&cfg.home)?;
         let (idle, mut went_idle) = mpsc::unbounded_channel::<String>();
-        let (ended, mut turns_ended) = mpsc::unbounded_channel::<(String, String, bool)>();
+        let (ended, mut turns_ended) = mpsc::unbounded_channel::<Ended>();
         let git = crate::git::Git::new(cfg.git.clone(), cfg.home.join("tmp"));
         let engine = Engine {
             inner: Arc::new(Inner {
@@ -485,7 +492,13 @@ impl Engine {
         // The checkpointer: what each turn changed, captured once it ended, then the queue.
         let weak = Arc::downgrade(&engine.inner);
         tokio::spawn(async move {
-            while let Some((thread_id, turn_id, wake)) = turns_ended.recv().await {
+            while let Some(Ended {
+                thread_id,
+                turn_id,
+                wake,
+                parent,
+            }) = turns_ended.recv().await
+            {
                 let Some(inner) = weak.upgrade() else { break };
                 tokio::spawn(async move {
                     let captured = inner.clone();
@@ -496,9 +509,9 @@ impl Engine {
                     if wake {
                         let _ = inner.idle.send(thread_id.clone());
                     }
-                    Engine { inner }
-                        .notify_parent_of_child_completion(&thread_id, &turn_id)
-                        .await;
+                    if let Some((parent, _)) = parent {
+                        let _ = inner.idle.send(parent);
+                    }
                 });
             }
         });
@@ -557,18 +570,24 @@ impl Engine {
             let Some(turn_id) = thread.active_turn_id.clone() else {
                 continue;
             };
+            // Decide before closing the turn so the last interruption and
+            // its parent notice commit together when the crash cap is reached.
+            let mut detail = self
+                .thread(&thread.id)?
+                .ok_or_else(|| Error::NotFound(thread.id.clone()))?;
+            if let Some(last) = detail.turns.last_mut() {
+                last.cause = Some(cause.into());
+            }
+            let resume = continuation_allowed(&detail, now_ms());
             self.inner.append(vec![Event::TurnEnded {
                 thread_id: thread.id.clone(),
                 turn_id: turn_id.clone(),
                 outcome: Outcome::Interrupted,
-                cause: Some(cause.into()),
-                error: None,
+                cause: Some(if resume { cause } else { "restart_limit" }.into()),
+                error: (!resume).then(|| "Too many server restarts to continue".into()),
                 cost_usd: None,
             }])?;
-            let detail = self
-                .thread(&thread.id)?
-                .ok_or_else(|| Error::NotFound(thread.id.clone()))?;
-            if continuation_allowed(&detail, now_ms()) {
+            if resume {
                 tracing::info!(thread = %thread.id, turn = %turn_id, "continuing a turn cut short by the restart");
                 if let Err(e) = self
                     .start_turn(&thread.id, CONTINUE_PROMPT, Some(turn_id))
@@ -725,28 +744,62 @@ impl Inner {
 
     /// Append and publish, in log order.
     pub(super) fn append(&self, events: Vec<Event>) -> Result<u64> {
+        self.append_intake(events, None)
+    }
+
+    fn append_intake(&self, mut events: Vec<Event>, request_id: Option<&str>) -> Result<u64> {
         let at = now_ms();
         let mut store = self.store.lock().unwrap();
-        let last = store.append(at, &events)?;
-        let first = last + 1 - events.len() as u64;
-        for event in &events {
-            // A turn ended by a restart is followed by its continuation; `recover` wakes the
-            // queue itself once that is settled.
-            if let Event::TurnEnded {
+        let intake_hop = self.intake_wakeup(&events)?;
+        let mut ended = Vec::new();
+        for i in 0..events.len() {
+            let Event::TurnEnded {
                 thread_id,
                 turn_id,
                 cause,
                 ..
-            } = event
-            {
-                let prefix = format!("{turn_id}/");
-                self.secret_waiters
-                    .lock()
-                    .unwrap()
-                    .retain(|id, _| !id.starts_with(&prefix));
-                let wake = !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown"));
-                let _ = self.ended.send((thread_id.clone(), turn_id.clone(), wake));
+            } = &events[i]
+            else {
+                continue;
+            };
+            // Recovery starts a continuation and drains queues itself. Do not
+            // report that interruption as the child's final result.
+            let wake = !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown"));
+            let notice = if wake {
+                self.completion_notice(&store, &events[i])?
+            } else {
+                None
+            };
+            ended.push(Ended {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                wake,
+                parent: notice
+                    .as_ref()
+                    .and_then(|(event, hop)| event.thread_id().map(|id| (id.to_owned(), *hop))),
+            });
+            if let Some((event, _)) = notice {
+                events.push(event);
             }
+        }
+        let last = store.append_with_send_receipt(at, &events, request_id)?;
+        let first = last + 1 - events.len() as u64;
+        if let Some(hop) = intake_hop
+            && let Some(target) = events[0].thread_id()
+        {
+            self.record_wakeup(target, hop);
+        }
+        for end in ended {
+            self.suppressed_wakeups.lock().unwrap().remove(&end.turn_id);
+            if let Some((parent, hop)) = &end.parent {
+                self.record_wakeup(parent, *hop);
+            }
+            let prefix = format!("{}/", end.turn_id);
+            self.secret_waiters
+                .lock()
+                .unwrap()
+                .retain(|id, _| !id.starts_with(&prefix));
+            let _ = self.ended.send(end);
         }
         for (i, event) in events.into_iter().enumerate() {
             let _ = self.pushes.send(Push::Event(Stored {

@@ -504,7 +504,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "thread_send",
-            "description": "Send a server-stamped peer message to another thread within the same domain, directory reach, and permission bounds.",
+            "description": "Send a server-stamped peer message to another thread within the same domain, directory reach, and permission bounds. Reuse client_request_id for retries. The receipt confirms durable intake, not provider execution. Check thread_read for the outcome.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

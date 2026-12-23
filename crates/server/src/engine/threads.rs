@@ -378,34 +378,35 @@ impl Engine {
             .lock()
             .unwrap()
             .insert(thread_id.to_owned(), 0);
-        self.send_from(thread_id, &combined, None)
+        self.send_from(thread_id, &combined, None, None)
             .await
             .map(|(id, _)| id)
     }
 
-    /// Like [`Engine::send`], with server-stamped sender provenance. Returns `(id, started_now)`.
+    /// Like [`Engine::send`], with server-stamped sender provenance. Returns the accepted ID and delivery kind.
     pub(super) async fn send_from(
         &self,
         thread_id: &str,
         text: &str,
         sender: Option<Sender>,
-    ) -> Result<(String, bool)> {
+        request_id: Option<&str>,
+    ) -> Result<(String, &'static str)> {
         let detail = self
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
         if detail.thread.active_turn_id.is_none() && detail.queued.is_empty() {
             match self
-                .start_turn_from(thread_id, text, None, sender.clone())
+                .start_turn_from(thread_id, text, None, sender.clone(), request_id, None)
                 .await
             {
                 // A turn began in between: queue behind it.
                 Err(Error::Busy(_)) => {}
-                Ok(turn_id) => return Ok((turn_id, true)),
+                Ok(turn_id) => return Ok((turn_id, "started")),
                 Err(e) => return Err(e),
             }
         }
-        let message_id = self.queue_from(thread_id, text, sender)?;
-        Ok((message_id, false))
+        let message_id = self.queue_from(thread_id, text, sender, request_id)?;
+        Ok((message_id, "queued"))
     }
 
     pub(super) fn queue_from(
@@ -413,14 +414,18 @@ impl Engine {
         thread_id: &str,
         text: &str,
         sender: Option<Sender>,
+        request_id: Option<&str>,
     ) -> Result<String> {
         let message_id = new_id();
-        self.inner.append(vec![Event::MessageQueued {
-            thread_id: thread_id.to_owned(),
-            message_id: message_id.clone(),
-            text: text.to_owned(),
-            sender,
-        }])?;
+        self.inner.append_intake(
+            vec![Event::MessageQueued {
+                thread_id: thread_id.to_owned(),
+                message_id: message_id.clone(),
+                text: text.to_owned(),
+                sender,
+            }],
+            request_id,
+        )?;
         // The turn may have ended while this was being queued.
         let _ = self.inner.idle.send(thread_id.to_owned());
         Ok(message_id)
@@ -481,7 +486,7 @@ impl Engine {
             .lock()
             .unwrap()
             .insert(thread_id.to_owned(), 0);
-        self.steer_from(thread_id, &combined, None)
+        self.steer_from(thread_id, &combined, None, None)
             .await
             .map(|(id, _)| id)
     }
@@ -616,7 +621,8 @@ impl Engine {
         thread_id: &str,
         text: &str,
         sender: Option<Sender>,
-    ) -> Result<(String, bool)> {
+        request_id: Option<&str>,
+    ) -> Result<(String, &'static str)> {
         let text = text.trim();
         if text.is_empty() {
             return Err(Error::Invalid("steering message cannot be empty".into()));
@@ -625,28 +631,31 @@ impl Engine {
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
         if detail.thread.active_turn_id.is_none() && detail.queued.is_empty() {
-            return self.send_from(thread_id, text, sender).await;
+            return self.send_from(thread_id, text, sender, request_id).await;
         }
         let message_id = new_id();
-        self.inner.append(vec![
-            Event::MessageQueued {
-                thread_id: thread_id.to_owned(),
-                message_id: message_id.clone(),
-                text: text.to_owned(),
-                sender,
-            },
-            Event::MessageReordered {
-                thread_id: thread_id.to_owned(),
-                message_id: message_id.clone(),
-                index: 0,
-            },
-        ])?;
+        self.inner.append_intake(
+            vec![
+                Event::MessageQueued {
+                    thread_id: thread_id.to_owned(),
+                    message_id: message_id.clone(),
+                    text: text.to_owned(),
+                    sender,
+                },
+                Event::MessageReordered {
+                    thread_id: thread_id.to_owned(),
+                    message_id: message_id.clone(),
+                    index: 0,
+                },
+            ],
+            request_id,
+        )?;
         if detail.thread.active_turn_id.is_some() {
             let _ = self.interrupt(thread_id).await;
         } else {
             let _ = self.inner.idle.send(thread_id.to_owned());
         }
-        Ok((message_id, false))
+        Ok((message_id, "steered"))
     }
 
     /// Withdraw a queued message before its turn starts.
@@ -678,17 +687,29 @@ impl Engine {
         if detail.thread.active_turn_id.is_some() {
             return;
         }
-        // A turn that fails to start still shows the message, so it has left the queue.
-        if let Err(Error::Busy(_)) = self
-            .start_turn_from(thread_id, &next.text, None, next.sender.clone())
+        // Starting a turn consumes its queue entry in the same commit, before
+        // contacting the provider. A restart sees either queued or started.
+        if let Err(e) = self
+            .start_turn_from(
+                thread_id,
+                &next.text,
+                None,
+                next.sender.clone(),
+                None,
+                Some(&next.id),
+            )
             .await
         {
-            return;
+            // Re-read an edited or reordered queue, without spinning on a
+            // persistent storage failure or a provider that failed to launch.
+            if let Ok(Some(latest)) = self.thread(thread_id)
+                && latest.thread.active_turn_id.is_none()
+                && latest.queued.first().is_some_and(|head| head != next)
+            {
+                let _ = self.inner.idle.send(thread_id.to_owned());
+            }
+            tracing::warn!(thread = thread_id, error = %e, "queued turn did not start");
         }
-        let _ = self.inner.append(vec![Event::MessageUnqueued {
-            thread_id: thread_id.to_owned(),
-            message_id: next.id.clone(),
-        }]);
     }
 
     pub async fn interrupt(&self, thread_id: &str) -> Result<()> {
@@ -854,7 +875,8 @@ impl Engine {
         text: &str,
         continues: Option<String>,
     ) -> Result<String> {
-        self.start_turn_from(thread_id, text, continues, None).await
+        self.start_turn_from(thread_id, text, continues, None, None, None)
+            .await
     }
 
     pub(super) async fn start_turn_from(
@@ -863,6 +885,8 @@ impl Engine {
         text: &str,
         continues: Option<String>,
         sender: Option<Sender>,
+        request_id: Option<&str>,
+        queued_id: Option<&str>,
     ) -> Result<String> {
         let detail = self
             .thread(thread_id)?
@@ -900,7 +924,7 @@ impl Engine {
             }
         }
         let user_item = format!("{turn_id}/user");
-        self.inner.append(vec![
+        let mut batch = vec![
             Event::TurnStarted {
                 thread_id: thread_id.to_owned(),
                 turn_id: turn_id.clone(),
@@ -924,7 +948,22 @@ impl Engine {
                 tool_input: None,
                 aborted: false,
             },
-        ])?;
+        ];
+        if let Some(id) = queued_id {
+            batch.push(Event::MessageUnqueued {
+                thread_id: thread_id.to_owned(),
+                message_id: id.to_owned(),
+            });
+        }
+        if let Err(e) = self.inner.append_intake(batch, request_id) {
+            self.inner.before.lock().unwrap().remove(&turn_id);
+            if matches!(e, Error::Store(nc_store::Error::Invariant(_)))
+                && self.inner.active_turn(thread_id).is_some()
+            {
+                return Err(Error::Busy(thread_id.to_owned()));
+            }
+            return Err(e);
+        }
         let wire_text = format_prompt_for_provider(text, sender.as_ref());
         let sent = async {
             let session = self.ensure_session(&detail).await?;

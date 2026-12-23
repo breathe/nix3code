@@ -4,7 +4,7 @@
 //! and in-memory interactive secret requests (never persisted to SQLite).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+
 use std::time::Duration;
 
 use nc_protocol::{Event, ItemKind, Resolution, Sender, Shell, Thread, ThreadDetail, TurnStatus};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use super::{Engine, Error, Result, new_id, now_ms};
+use super::{Engine, Error, Inner, Result, new_id, now_ms};
 
 /// Maximum consecutive agent-to-agent hops (delegations / peer sends / wakeups) without an
 /// intervening human user turn. Prevents infinite ping-pong wakeup loops.
@@ -204,11 +204,10 @@ fn last_assistant_summary_for_turn(
     Some(out)
 }
 
-impl Engine {
+impl Inner {
     /// Enforce hop-depth and per-target rolling-window budget for an agent-initiated send/wakeup.
-    fn reserve_wakeup_budget(&self, caller_thread_id: &str, target_thread_id: &str) -> Result<u8> {
+    fn check_wakeup_budget(&self, caller_thread_id: &str, target_thread_id: &str) -> Result<u8> {
         let caller_hop = self
-            .inner
             .turn_hops
             .lock()
             .unwrap()
@@ -222,7 +221,7 @@ impl Engine {
             )));
         }
         let now = now_ms();
-        let mut budget = self.inner.wakeup_budget.lock().unwrap();
+        let mut budget = self.wakeup_budget.lock().unwrap();
         let entry = budget.entry(target_thread_id.to_owned()).or_default();
         entry.retain(|&ts| now - ts <= WAKEUP_WINDOW_MS);
         if entry.len() >= MAX_WAKEUPS_PER_WINDOW {
@@ -230,16 +229,119 @@ impl Engine {
                 "agent wakeup budget ({MAX_WAKEUPS_PER_WINDOW} per 5m) exceeded for thread {target_thread_id}"
             )));
         }
-        entry.push(now);
-        drop(budget);
-        self.inner
-            .turn_hops
-            .lock()
-            .unwrap()
-            .insert(target_thread_id.to_owned(), next_hop);
         Ok(next_hop)
     }
 
+    // The store lock serializes this check and the post-commit accounting.
+    // Promotion of a queued message has already been charged at intake.
+    pub(super) fn intake_wakeup(&self, events: &[Event]) -> Result<Option<u8>> {
+        match events {
+            [
+                Event::MessageQueued {
+                    thread_id,
+                    sender:
+                        Some(Sender::Agent {
+                            thread_id: caller, ..
+                        }),
+                    ..
+                },
+                ..,
+            ]
+            | [
+                Event::TurnStarted {
+                    thread_id,
+                    sender:
+                        Some(Sender::Agent {
+                            thread_id: caller, ..
+                        }),
+                    ..
+                },
+                ..,
+            ] if !matches!(events.last(), Some(Event::MessageUnqueued { .. })) => {
+                self.check_wakeup_budget(caller, thread_id).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn record_wakeup(&self, target: &str, hop: u8) {
+        self.wakeup_budget
+            .lock()
+            .unwrap()
+            .entry(target.to_owned())
+            .or_default()
+            .push(now_ms());
+        self.turn_hops
+            .lock()
+            .unwrap()
+            .insert(target.to_owned(), hop);
+    }
+
+    /// Construct the parent's queue event while the engine holds its store
+    /// lock. The pump has flushed assistant text before reporting TurnEnded.
+    /// The same commit ends the child and records the result for recovery.
+    pub(super) fn completion_notice(
+        &self,
+        store: &nc_store::Store,
+        event: &Event,
+    ) -> Result<Option<(Event, u8)>> {
+        let Event::TurnEnded {
+            thread_id,
+            turn_id,
+            outcome,
+            error,
+            ..
+        } = event
+        else {
+            return Ok(None);
+        };
+        if self.suppressed_wakeups.lock().unwrap().contains(turn_id) {
+            return Ok(None);
+        }
+        let Some(parent) = store.completion_parent(thread_id, turn_id)? else {
+            return Ok(None);
+        };
+        let Some(child) = store.thread(thread_id)? else {
+            return Ok(None);
+        };
+        let hop = match self.check_wakeup_budget(thread_id, &parent) {
+            Ok(hop) => hop,
+            Err(e) => {
+                tracing::warn!(child = %thread_id, parent = %parent, error = %e, "skipping child completion wakeup (budget/hop cap)");
+                return Ok(None);
+            }
+        };
+        let status = match outcome {
+            nc_protocol::Outcome::Completed => "completed",
+            nc_protocol::Outcome::Interrupted => "interrupted",
+            nc_protocol::Outcome::Failed => "failed",
+        };
+        let mut text = format!(
+            "Delegated child thread \"{}\" ({thread_id}) {status}.",
+            child.thread.title
+        );
+        if let Some(err) = error {
+            text.push_str(&format!("\nError: {err}"));
+        }
+        if let Some(summary) = last_assistant_summary_for_turn(&child, Some(turn_id), 1500) {
+            text.push_str(&format!("\n\nSummary:\n{summary}"));
+        }
+        Ok(Some((
+            Event::MessageQueued {
+                thread_id: parent,
+                message_id: new_id(),
+                text,
+                sender: Some(Sender::Agent {
+                    thread_id: thread_id.clone(),
+                    title: child.thread.title,
+                }),
+            },
+            hop,
+        )))
+    }
+}
+
+impl Engine {
     /// List threads strictly within the caller thread's authorization domain.
     pub fn list_threads_in_domain(
         &self,
@@ -445,23 +547,17 @@ impl Engine {
         }
 
         let result = self
-            .execute_thread_send(caller_thread_id, target_thread_id, message, mode)
+            .execute_thread_send(
+                caller_thread_id,
+                target_thread_id,
+                message,
+                mode,
+                req_key.as_ref().map(|k| k.2.as_str()),
+            )
             .await;
 
         match result {
             Ok(receipt) => {
-                if let Some(ref key) = req_key
-                    && let Err(e) = self.inner.store.lock().unwrap().put_send_receipt(
-                        &key.0,
-                        &key.1,
-                        &key.2,
-                        &receipt.id,
-                        &receipt.delivery,
-                        now_ms(),
-                    )
-                {
-                    tracing::warn!(error = %e, "failed to persist mcp_send_receipt");
-                }
                 if let Some(guard) = inflight_guard {
                     guard.finish(Ok(receipt.clone()));
                 }
@@ -482,6 +578,7 @@ impl Engine {
         target_thread_id: &str,
         message: &str,
         mode: &str,
+        request_id: Option<&str>,
     ) -> Result<SendReceipt> {
         let shell = self.shell()?;
         let caller = shell
@@ -517,8 +614,6 @@ impl Engine {
             &target.permission_mode,
         )?;
 
-        self.reserve_wakeup_budget(caller_thread_id, target_thread_id)?;
-
         let sender = Some(Sender::Agent {
             thread_id: caller.id.clone(),
             title: caller.title.clone(),
@@ -526,38 +621,27 @@ impl Engine {
 
         let (id, delivery) = match mode {
             "queue" => (
-                self.queue_from(target_thread_id, message, sender)?,
-                "queued".to_owned(),
+                self.queue_from(target_thread_id, message, sender, request_id)?,
+                "queued",
             ),
             "steer" => {
-                let (id, started) = self.steer_from(target_thread_id, message, sender).await?;
-                (id, if started { "started" } else { "steered" }.to_owned())
+                self.steer_from(target_thread_id, message, sender, request_id)
+                    .await?
             }
-            // "auto": start immediately if idle and queue empty; steer if running; queue otherwise.
+            _ if target.active_turn_id.is_some() => {
+                self.steer_from(target_thread_id, message, sender, request_id)
+                    .await?
+            }
             _ => {
-                let target_detail = self
-                    .thread(target_thread_id)?
-                    .ok_or_else(|| Error::NotFound(format!("thread {target_thread_id}")))?;
-                if target_detail.thread.active_turn_id.is_none() && target_detail.queued.is_empty()
-                {
-                    let (id, started) = self.send_from(target_thread_id, message, sender).await?;
-                    (id, if started { "started" } else { "queued" }.to_owned())
-                } else if target_detail.thread.active_turn_id.is_some() {
-                    let (id, started) = self.steer_from(target_thread_id, message, sender).await?;
-                    (id, if started { "started" } else { "steered" }.to_owned())
-                } else {
-                    (
-                        self.queue_from(target_thread_id, message, sender)?,
-                        "queued".to_owned(),
-                    )
-                }
+                self.send_from(target_thread_id, message, sender, request_id)
+                    .await?
             }
         };
 
         Ok(SendReceipt {
             thread_id: target_thread_id.to_owned(),
             id,
-            delivery,
+            delivery: delivery.into(),
             deduplicated: false,
         })
     }
@@ -721,17 +805,11 @@ impl Engine {
             Some(parent_thread_id),
         )?;
 
-        self.inner
-            .turn_hops
-            .lock()
-            .unwrap()
-            .insert(child_id.clone(), parent_hop.saturating_add(1));
-
         let sender = Some(Sender::Agent {
             thread_id: parent.id.clone(),
             title: parent.title.clone(),
         });
-        let (turn_id, _) = self.send_from(&child_id, req.task, sender).await?;
+        let (turn_id, _) = self.send_from(&child_id, req.task, sender, None).await?;
         Ok((child_id, turn_id))
     }
 
@@ -776,98 +854,16 @@ impl Engine {
         for q in &detail.queued {
             let _ = self.unqueue(child_thread_id, &q.id);
         }
-        if detail.thread.active_turn_id.is_some() {
+        if let Some(turn_id) = detail.thread.active_turn_id {
             self.inner
                 .suppressed_wakeups
                 .lock()
                 .unwrap()
-                .insert(child_thread_id.to_owned());
+                .insert(turn_id);
             self.interrupt(child_thread_id).await?;
             Ok(true)
         } else {
             Ok(!detail.queued.is_empty())
-        }
-    }
-
-    /// Reactive completion wakeup: when a delegated child thread finishes its turn and has no
-    /// more queued messages, deliver a server-stamped completion notice to its parent thread,
-    /// bounded by hop depth and rolling-window wakeup budget.
-    pub(super) async fn notify_parent_of_child_completion(
-        &self,
-        child_thread_id: &str,
-        finished_turn_id: &str,
-    ) {
-        if self.inner.shutting_down.load(Ordering::SeqCst) {
-            return;
-        }
-        if self
-            .inner
-            .suppressed_wakeups
-            .lock()
-            .unwrap()
-            .remove(child_thread_id)
-        {
-            return;
-        }
-        let Ok(Some(detail)) = self.thread(child_thread_id) else {
-            return;
-        };
-        let Some(parent_id) = detail.thread.parent_thread_id.clone() else {
-            return;
-        };
-        // Only wake the parent once the child is idle with no queued work left.
-        if detail.thread.active_turn_id.is_some() || !detail.queued.is_empty() {
-            return;
-        }
-        let Some(turn) = detail.turns.iter().find(|t| t.id == finished_turn_id) else {
-            return;
-        };
-        let Ok(Some(parent_detail)) = self.thread(&parent_id) else {
-            return;
-        };
-        if parent_detail.thread.archived {
-            return;
-        }
-        if let Err(e) = self.reserve_wakeup_budget(child_thread_id, &parent_id) {
-            tracing::warn!(
-                child = %child_thread_id,
-                parent = %parent_id,
-                error = %e,
-                "skipping child completion wakeup (budget/hop cap)"
-            );
-            return;
-        }
-        let outcome = match turn.status {
-            TurnStatus::Completed => "completed",
-            TurnStatus::Interrupted => "interrupted",
-            TurnStatus::Failed => "failed",
-            TurnStatus::Running => "running",
-        };
-        let mut msg = format!(
-            "Delegated child thread \"{}\" ({}) {}.",
-            detail.thread.title, detail.thread.id, outcome
-        );
-        if let Some(err) = &turn.error {
-            msg.push_str(&format!("\nError: {err}"));
-        }
-        if let Some(summary) =
-            last_assistant_summary_for_turn(&detail, Some(finished_turn_id), 1500)
-        {
-            msg.push_str(&format!("\n\nSummary:\n{summary}"));
-        }
-        let sender = Some(Sender::Agent {
-            thread_id: detail.thread.id.clone(),
-            title: detail.thread.title.clone(),
-        });
-        // Deliver cleanly via send_from: starts parent if idle, queues if parent is busy
-        // (never interrupts/steers an active parent turn).
-        if let Err(e) = self.send_from(&parent_id, &msg, sender).await {
-            tracing::warn!(
-                child = %child_thread_id,
-                parent = %parent_id,
-                error = %e,
-                "failed to deliver child completion wakeup to parent"
-            );
         }
     }
 

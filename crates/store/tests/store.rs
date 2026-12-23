@@ -425,3 +425,82 @@ fn running_turns_are_counted_without_opening_the_store() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_receipt_conflict_rolls_back_the_log_queue_and_reorder() {
+    let mut s = store();
+    let queue = |id: &str| Event::MessageQueued {
+        thread_id: T.into(),
+        message_id: id.into(),
+        text: "review".into(),
+        sender: Some(nc_protocol::Sender::Agent {
+            thread_id: "caller".into(),
+            title: "Primary".into(),
+        }),
+    };
+    let steer = |id: &str| Event::MessageReordered {
+        thread_id: T.into(),
+        message_id: id.into(),
+        index: 0,
+    };
+    let last = s
+        .append_with_send_receipt(2, &[queue("one")], Some("request"))
+        .unwrap();
+    // Simulate a second writer after both missed the original receipt.
+    assert!(matches!(
+        s.append_with_send_receipt(3, &[queue("two"), steer("two")], Some("request")),
+        Err(Error::Sqlite(_))
+    ));
+    assert_eq!(s.last_seq().unwrap(), last);
+    assert_eq!(s.thread(T).unwrap().unwrap().queued.len(), 1);
+    s.append_with_send_receipt(4, &[queue("two"), steer("two")], Some("second"))
+        .unwrap();
+    s.rebuild().unwrap();
+    assert_eq!(s.thread(T).unwrap().unwrap().queued[0].id, "two");
+    assert_eq!(
+        s.get_send_receipt("caller", T, "request").unwrap(),
+        Some(("one".into(), "queued".into()))
+    );
+    assert_eq!(
+        s.get_send_receipt("caller", T, "second").unwrap(),
+        Some(("two".into(), "steered".into()))
+    );
+}
+
+#[test]
+fn a_queue_claim_requires_the_original_message_and_commits_with_its_turn() {
+    let mut s = store();
+    let mut claim = turn("claimed");
+    claim.push(Event::MessageUnqueued {
+        thread_id: T.into(),
+        message_id: "q".into(),
+    });
+    s.append(
+        2,
+        &[Event::MessageQueued {
+            thread_id: T.into(),
+            message_id: "q".into(),
+            text: "edited".into(),
+            sender: None,
+        }],
+    )
+    .unwrap();
+    assert!(s.append(3, &claim).is_err());
+    let detail = s.thread(T).unwrap().unwrap();
+    assert!(detail.turns.is_empty());
+    assert_eq!(detail.queued[0].text, "edited");
+    s.append(
+        4,
+        &[Event::MessageEdited {
+            thread_id: T.into(),
+            message_id: "q".into(),
+            text: "write a.txt".into(),
+        }],
+    )
+    .unwrap();
+    s.append(5, &claim).unwrap();
+    s.rebuild().unwrap();
+    let detail = s.thread(T).unwrap().unwrap();
+    assert_eq!(detail.turns.len(), 1);
+    assert!(detail.queued.is_empty());
+}

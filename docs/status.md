@@ -45,9 +45,14 @@ shrink to nothing.
   `thread_search`, compact `thread_read` (`messages` / `activity` / `raw`), `thread_send`
   (`auto` / `queue` / `steer`, `client_request_id` idempotency, domain/reach subset +
   fail-closed cross-provider mode bounds, hop/budget caps), linked cross-provider
-  `delegate_task` with reactive completion wakeup, `task_status`, `task_cancel`,
+  `delegate_task` with durable completion wakeup, `task_status`, `task_cancel`,
   `thread_set_title`, and in-memory `request_secret`. Still missing: HTML/browser previews,
   scheduled tasks, and usage meters.
+  The server commits send receipts with intake, removes a queued message when its turn
+  commits, and queues an eligible parent notice when the child finishes. Provider
+  execution can still be interrupted after intake. Cancellation suppression and hop
+  accounting are process-local. See the [daily driver review](daily-driver-review.md)
+  for the persistent reviewer and recovery scenarios.
 - **Evidence panels & declarative fleets.** Single-host read-only Evidence panels are live
   across `nc-protocol`, `nc-server`, `nc-client`, `nc-ffi`, Iced, and SwiftUI (cached local
   `provable.status.v4` host overview with zero network, on-demand `provable.change.v2` and
