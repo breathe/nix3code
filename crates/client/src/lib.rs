@@ -3,6 +3,7 @@
 //! events and streamed text into them, and tells the app when a view changed. Apps render
 //! what [`Client::shell`] and [`Client::thread`] return and call the command methods.
 
+pub mod config_file;
 mod conn;
 pub mod diff;
 pub mod hub;

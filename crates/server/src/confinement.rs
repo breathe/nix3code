@@ -145,6 +145,15 @@ pub fn build_session_policy(
         }
         policy.deny_write_dirs.push(cfg_dir);
     }
+    // Protect declarative nix3code config directory (`~/.config/nix3code/{server,client}.json`).
+    if let Some(nc_cfg_dir) = env_nonempty(host_env, "XDG_CONFIG_HOME")
+        .map(|d| PathBuf::from(d).join("nix3code"))
+        .or_else(|| {
+            env_nonempty(host_env, "HOME").map(|h| PathBuf::from(h).join(".config/nix3code"))
+        })
+    {
+        policy.deny_write_dirs.push(nc_cfg_dir);
+    }
 
     // 3. Protect nix3code server state (`state.sqlite`, `root.key`, sibling accounts), re-allowing
     //    only this session's account config dir and isolated Cargo target directory.

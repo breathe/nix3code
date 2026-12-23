@@ -14,9 +14,9 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Element, Font, Length, Subscription, Task, keyboard};
 use nc_client::view::{
-    ConnectionState, EvidenceOverviewPanel, EvidenceSectionPanel, FileDiffView, HostView,
-    LoginChallenge, NewThread, SharedThreadView, ShellView, SlashAction, TerminalInfoView,
-    TerminalView, ThreadState, parse_slash_command, slash_commands,
+    ConnectionState, DeclaredHostsView, EvidenceOverviewPanel, EvidenceSectionPanel, FileDiffView,
+    HostView, LoginChallenge, NewThread, SharedThreadView, ShellView, SlashAction,
+    TerminalInfoView, TerminalView, ThreadState, parse_slash_command, slash_commands,
 };
 use nc_client::{Hub, HubChange, PendingEnrollment};
 
@@ -147,6 +147,7 @@ pub enum Message {
 
     // Modals (Enroll Host / New Thread)
     OpenEnrollModal,
+    EnrollDeclaredHost(String),
     EnrollAddressChanged(String),
     EnrollLabelChanged(String),
     SubmitEnroll,
@@ -216,6 +217,7 @@ pub struct App {
     pending_enrollment: Arc<Mutex<Option<PendingEnrollment>>>,
 
     pub hosts: Vec<HostView>,
+    pub declared_hosts: DeclaredHostsView,
     pub shell: Option<ShellView>,
     pub selected_thread_id: Option<String>,
     pub thread: Option<SharedThreadView>,
@@ -272,6 +274,7 @@ impl App {
             .and_then(|s| s.threads.iter().find(|t| !t.archived))
             .map(|t| t.id.clone());
         let mut app = Self::from_views(hosts, shell, None);
+        app.declared_hosts = hub.declared_hosts();
         app.hub = Some(hub);
         let task = match first_thread {
             Some(id) => app.update(Message::SelectThread(id)),
@@ -298,6 +301,7 @@ impl App {
             hub: None,
             pending_enrollment: Arc::new(Mutex::new(None)),
             hosts,
+            declared_hosts: DeclaredHostsView::default(),
             shell,
             selected_thread_id,
             thread,
@@ -1026,6 +1030,15 @@ impl App {
                 };
                 Task::none()
             }
+            Message::EnrollDeclaredHost(address) => {
+                self.modal = Modal::EnrollHost {
+                    address,
+                    label: hostname_fallback(),
+                    code: None,
+                    status: Some("Starting enrollment…".into()),
+                };
+                self.update(Message::SubmitEnroll)
+            }
             Message::EnrollAddressChanged(v) => {
                 if let Modal::EnrollHost { address, .. } = &mut self.modal {
                     *address = v;
@@ -1650,21 +1663,26 @@ impl App {
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
-        let top_bar = column![
-            row![
-                text("nix3code")
-                    .size(15)
-                    .color(Color::from_rgb(0.92, 0.95, 1.0))
-                    .width(Length::Fill),
+        let mut header_row = Row::new().spacing(4).align_y(iced::Alignment::Center).push(
+            text("nix3code")
+                .size(15)
+                .color(Color::from_rgb(0.92, 0.95, 1.0))
+                .width(Length::Fill),
+        );
+        if !self.declared_hosts.managed {
+            header_row = header_row.push(
                 button(text("+ Host").size(10))
                     .on_press(Message::OpenEnrollModal)
                     .padding([3, 6]),
-                button(text("+ Thread").size(10))
-                    .on_press(Message::OpenNewThreadModal)
-                    .padding([3, 6]),
-            ]
-            .spacing(4)
-            .align_y(iced::Alignment::Center),
+            );
+        }
+        header_row = header_row.push(
+            button(text("+ Thread").size(10))
+                .on_press(Message::OpenNewThreadModal)
+                .padding([3, 6]),
+        );
+        let top_bar = column![
+            header_row,
             row![
                 button(text("Logins").size(10))
                     .on_press(Message::OpenAccountsModal)
@@ -1713,6 +1731,28 @@ impl App {
                 host_row = host_row.push(text(label).size(9).color(color));
             }
             hosts_col = hosts_col.push(host_row);
+        }
+        let enrolled_addrs: HashSet<&str> = self.hosts.iter().map(|h| h.address.as_str()).collect();
+        for dh in &self.declared_hosts.hosts {
+            if !enrolled_addrs.contains(dh.address.as_str()) {
+                hosts_col = hosts_col.push(
+                    row![
+                        text("○").size(10).color(Color::from_rgb(0.55, 0.58, 0.64)),
+                        text(&dh.name)
+                            .size(12)
+                            .color(Color::from_rgb(0.68, 0.72, 0.80))
+                            .width(Length::Fill),
+                        button(text("Enroll").size(10))
+                            .on_press(Message::EnrollDeclaredHost(dh.address.clone()))
+                            .padding([2, 6]),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                );
+            }
+        }
+        if let Some(err) = &self.declared_hosts.error {
+            hosts_col = hosts_col.push(text(err).size(10).color(Color::from_rgb(0.96, 0.48, 0.48)));
         }
 
         let filter_row = row![
@@ -2271,53 +2311,67 @@ impl App {
                     }
                 }
 
-                // Add fresh isolated login form
-                let providers: Vec<(String, String)> = self
+                let managed = self
                     .hosts
                     .iter()
                     .find(|h| h.id == *host_id)
                     .and_then(|h| h.catalog.as_ref())
-                    .map(|c| {
-                        c.providers
-                            .iter()
-                            .map(|p| (p.kind.clone(), p.name.clone()))
-                            .collect()
-                    })
-                    .filter(|v: &Vec<_>| !v.is_empty())
-                    .unwrap_or_else(|| {
-                        vec![
-                            ("claude".into(), "Claude".into()),
-                            ("antigravity".into(), "Antigravity".into()),
-                            ("codex".into(), "Codex".into()),
+                    .is_some_and(|c| c.managed);
+                if managed {
+                    col = col.push(
+                        text("Managed declaratively by Nix (read-only)")
+                            .size(11)
+                            .color(Color::from_rgb(0.62, 0.68, 0.78)),
+                    );
+                } else {
+                    // Add fresh isolated login form (only shown on unmanaged hosts)
+                    let providers: Vec<(String, String)> = self
+                        .hosts
+                        .iter()
+                        .find(|h| h.id == *host_id)
+                        .and_then(|h| h.catalog.as_ref())
+                        .map(|c| {
+                            c.providers
+                                .iter()
+                                .map(|p| (p.kind.clone(), p.name.clone()))
+                                .collect()
+                        })
+                        .filter(|v: &Vec<_>| !v.is_empty())
+                        .unwrap_or_else(|| {
+                            vec![
+                                ("claude".into(), "Claude".into()),
+                                ("antigravity".into(), "Antigravity".into()),
+                                ("codex".into(), "Codex".into()),
+                            ]
+                        });
+                    let mut prov_row = Row::new().spacing(6);
+                    for (kind, name) in providers {
+                        let active = kind == *provider;
+                        prov_row = prov_row.push(
+                            button(text(name).size(11))
+                                .on_press(Message::AccountsProviderChanged(kind))
+                                .padding([3, 8])
+                                .style(if active {
+                                    button::primary
+                                } else {
+                                    button::secondary
+                                }),
+                        );
+                    }
+                    col = col.push(prov_row).push(
+                        row![
+                            text_input("Login name (e.g. personal, work)", label)
+                                .on_input(Message::AccountsLabelChanged)
+                                .on_submit(Message::SubmitAddAccount)
+                                .size(12)
+                                .width(Length::Fill),
+                            button(text("Add Login").size(12))
+                                .on_press(Message::SubmitAddAccount)
+                                .padding([4, 10]),
                         ]
-                    });
-                let mut prov_row = Row::new().spacing(6);
-                for (kind, name) in providers {
-                    let active = kind == *provider;
-                    prov_row = prov_row.push(
-                        button(text(name).size(11))
-                            .on_press(Message::AccountsProviderChanged(kind))
-                            .padding([3, 8])
-                            .style(if active {
-                                button::primary
-                            } else {
-                                button::secondary
-                            }),
+                        .spacing(6),
                     );
                 }
-                col = col.push(prov_row).push(
-                    row![
-                        text_input("Login name (e.g. personal, work)", label)
-                            .on_input(Message::AccountsLabelChanged)
-                            .on_submit(Message::SubmitAddAccount)
-                            .size(12)
-                            .width(Length::Fill),
-                        button(text("Add Login").size(12))
-                            .on_press(Message::SubmitAddAccount)
-                            .padding([4, 10]),
-                    ]
-                    .spacing(6),
-                );
 
                 // Interactive sign-in step (supports both paste-code and Codex device-code flows)
                 if let Some(ch) = challenge {

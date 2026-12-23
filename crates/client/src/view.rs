@@ -128,7 +128,24 @@ pub struct CatalogView {
     /// Active OS confinement boundary on this host (`"macos-seatbelt"`, `"linux-bwrap"`,
     /// or `"unconfined"`).
     pub confinement: String,
+    /// True when domains and accounts are managed declaratively via `nix3code.server.v1`.
+    pub managed: bool,
     pub providers: Vec<ProviderView>,
+}
+
+/// One server declared in `~/.config/nix3code/client.json` (`nix3code.client.v1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredHost {
+    pub name: String,
+    pub address: String,
+}
+
+/// Declarative client host configuration loaded on startup.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeclaredHostsView {
+    pub managed: bool,
+    pub hosts: Vec<DeclaredHost>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -700,6 +717,7 @@ pub fn catalog_view(c: &ops::CatalogReply) -> CatalogView {
     CatalogView {
         host: c.host.clone(),
         confinement: c.confinement.clone(),
+        managed: c.managed,
         providers: c
             .providers
             .iter()

@@ -602,6 +602,12 @@ async fn run(
             })
         }
         "account.add" => {
+            if e.is_managed() {
+                return Err(Fail(
+                    ErrorCode::BadRequest,
+                    "logins are managed declaratively by nix3code.server.v1; edit your Nix configuration instead".into(),
+                ));
+            }
             let a: ops::AccountAdd = args(&cmd.body)?;
             let id = e.add_account_for(
                 &a.provider,
@@ -614,11 +620,23 @@ async fn run(
             ok(ops::Created { id })
         }
         "account.assign" => {
+            if e.is_managed() {
+                return Err(Fail(
+                    ErrorCode::BadRequest,
+                    "domain assignments are managed declaratively by nix3code.server.v1; edit your Nix configuration instead".into(),
+                ));
+            }
             let a: ops::AccountAssign = args(&cmd.body)?;
             e.assign_account(&a.account_id, a.domain_id.as_deref())?;
             ok(())
         }
         "domain.set" => {
+            if e.is_managed() {
+                return Err(Fail(
+                    ErrorCode::BadRequest,
+                    "domains are managed declaratively by nix3code.server.v1; edit your Nix configuration instead".into(),
+                ));
+            }
             let a: ops::DomainSet = args(&cmd.body)?;
             ok(ops::Created {
                 id: e.set_domain(a.domain_id.as_deref(), &a.name, &a.roots, &a.authorities)?,

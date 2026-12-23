@@ -411,3 +411,21 @@ for required behaviour (`apps/server/src/orchestration-v2/`, mainly `ClaudeAdapt
   primitives (Seatbelt SBPL escaping and `/private` canonicalization, `bwrap` arg builders,
   availability probes and diagnostics, enforcement tests, and `provable.machine.v1` path
   discovery in `provable-trust`) without merging the two products' confinement policies.
+
+## Declarative read-only configuration (`server.v1` / `client.v1`)
+
+- **Configuration lives in Nix, runtime state lives in `~/.nix3code`.**
+  `nix3code serve` loads `~/.config/nix3code/server.json` (or `--config` / `NIX3CODE_CONFIG`,
+  schema `nix3code.server.v1`) on startup and reconciles declared domains, isolated provider
+  account slots, and projects idempotently. When loaded, `CatalogReply.managed` is `true` and
+  `domain.set`, `account.add`, and `account.assign` are refused at the server; Settings in
+  SwiftUI and Iced render read-only while keeping runtime actions (**Sign in** OAuth / device
+  code and **Check**).
+- **Declared client hosts.** Clients read `~/.config/nix3code/client.json` (or
+  `NIX3CODE_CLIENT_CONFIG`, schema `nix3code.client.v1`) listing the host names and tailnet
+  addresses. When present (`DeclaredHostsView.managed == true`), desktop clients hide manual
+  host entry and offer one-click **Enroll** for unpaired declared hosts; iOS keeps manual
+  enrollment when no `client.json` is present.
+- **Tamper-resistant.** `~/.config/nix3code` (or `$XDG_CONFIG_HOME/nix3code`) is added to
+  agent confinement `deny_write_dirs`, alongside `~/.config/provable`, so agents cannot alter
+  declared domains, accounts, or host lists.
