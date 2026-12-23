@@ -675,10 +675,10 @@ impl Hub {
     pub async fn evidence_overview(
         &self,
         host_id: &str,
-    ) -> Result<crate::view::EvidenceOverviewView> {
+    ) -> Result<crate::view::EvidenceOverviewPanel> {
         let h = self.host(host_id)?;
         let raw = h.client.evidence_overview().await?;
-        Ok(crate::view::evidence_overview_view(&h.id, &h.name(), raw))
+        Ok(crate::view::evidence_overview_panel(&h.id, &h.name(), raw))
     }
 
     /// Fetch on-demand change progress (`provable show change --json`, `provable.change.v2`).
@@ -687,10 +687,10 @@ impl Hub {
         host_id: &str,
         folder: &str,
         target: Option<&str>,
-    ) -> Result<crate::view::ChangeDetailView> {
+    ) -> Result<crate::view::EvidenceSectionPanel> {
         let h = self.host(host_id)?;
         let raw = h.client.evidence_change(folder, target).await?;
-        Ok(crate::view::change_detail_view(&h.id, raw))
+        Ok(crate::view::change_detail_panel(&h.id, raw))
     }
 
     /// Fetch on-demand judgement & evidence chain (`provable show evidence --json`, `provable.evidence.v1`).
@@ -699,10 +699,10 @@ impl Hub {
         host_id: &str,
         folder: &str,
         target: &str,
-    ) -> Result<crate::view::EvidenceDetailView> {
+    ) -> Result<crate::view::EvidenceSectionPanel> {
         let h = self.host(host_id)?;
         let raw = h.client.evidence_detail(folder, target).await?;
-        Ok(crate::view::evidence_detail_view(&h.id, raw))
+        Ok(crate::view::evidence_detail_panel(&h.id, raw))
     }
 }
 

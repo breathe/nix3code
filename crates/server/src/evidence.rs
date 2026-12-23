@@ -127,19 +127,11 @@ struct RawStatus {
     #[serde(default)]
     level: String,
     #[serde(default)]
-    reasons: Vec<RawReason>,
+    reasons: Vec<ops::EvidenceReason>,
     #[serde(default)]
     machine: RawMachine,
     #[serde(default)]
     repositories: Vec<RawRepository>,
-}
-
-#[derive(Deserialize)]
-struct RawReason {
-    #[serde(default)]
-    kind: String,
-    #[serde(default)]
-    text: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -191,7 +183,7 @@ struct RawRepository {
     #[serde(default)]
     checks: Vec<RawCheck>,
     #[serde(default)]
-    takes: Vec<RawTake>,
+    takes: Vec<ops::TakeRow>,
     #[serde(default)]
     running: Vec<Value>,
     #[serde(default)]
@@ -202,22 +194,6 @@ struct RawRepository {
 struct RawCheck {
     #[serde(default)]
     level: String,
-}
-
-#[derive(Deserialize)]
-struct RawTake {
-    #[serde(default)]
-    input: String,
-    #[serde(default)]
-    level: String,
-    #[serde(default)]
-    commit: String,
-    #[serde(default)]
-    ended: String,
-    #[serde(default)]
-    at: String,
-    #[serde(default)]
-    said: String,
 }
 
 #[derive(Deserialize)]
@@ -297,18 +273,6 @@ pub fn parse_status_json(bytes: &[u8]) -> Result<ops::EvidenceOverview> {
                     behind: t.behind.iter().map(stringify_entry).collect(),
                 })
                 .collect();
-            let takes = r
-                .takes
-                .into_iter()
-                .map(|t| ops::TakeRow {
-                    input: t.input,
-                    level: t.level,
-                    commit: t.commit,
-                    ended: t.ended,
-                    at: t.at,
-                    said: t.said,
-                })
-                .collect();
             ops::RepoOverviewRow {
                 folder: r.folder,
                 name,
@@ -319,7 +283,7 @@ pub fn parse_status_json(bytes: &[u8]) -> Result<ops::EvidenceOverview> {
                 checks_failing,
                 running_count: r.running.len() as u32,
                 targets,
-                takes,
+                takes: r.takes,
             }
         })
         .collect();
@@ -328,14 +292,7 @@ pub fn parse_status_json(bytes: &[u8]) -> Result<ops::EvidenceOverview> {
         schema: raw.schema,
         at: raw.at,
         level: raw.level,
-        reasons: raw
-            .reasons
-            .into_iter()
-            .map(|r| ops::EvidenceReason {
-                kind: r.kind,
-                text: r.text,
-            })
-            .collect(),
+        reasons: raw.reasons,
         held: raw.machine.held.iter().map(stringify_entry).collect(),
         waiting: raw.machine.waiting.iter().map(stringify_entry).collect(),
         deploying,
@@ -343,82 +300,19 @@ pub fn parse_status_json(bytes: &[u8]) -> Result<ops::EvidenceOverview> {
     })
 }
 
-#[derive(Deserialize)]
-struct RawChange {
-    schema: String,
-    #[serde(default)]
-    target: String,
-    #[serde(default)]
-    commit: String,
-    #[serde(default)]
-    subject: String,
-    #[serde(default)]
-    stands: String,
-    #[serde(default)]
-    stages: Vec<RawStage>,
-}
-
-#[derive(Deserialize)]
-struct RawStage {
-    #[serde(default)]
-    stage: String,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    said: String,
-    #[serde(default)]
-    parts: Vec<RawStagePart>,
-}
-
-#[derive(Deserialize)]
-struct RawStagePart {
-    #[serde(default)]
-    who: String,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    at: Option<String>,
-    #[serde(default)]
-    said: String,
-}
-
 /// Strictly parse `provable.change.v2` JSON (`provable show change --json`).
+/// Deserializes directly into `ops::ChangeDetail` without duplicating intermediate structs.
 pub fn parse_change_json(folder: &str, bytes: &[u8]) -> Result<ops::ChangeDetail> {
-    let raw: RawChange = serde_json::from_slice(bytes)
+    let mut detail: ops::ChangeDetail = serde_json::from_slice(bytes)
         .map_err(|e| Error::Invalid(format!("invalid provable show change JSON: {e}")))?;
-    if raw.schema != CHANGE_SCHEMA {
+    if detail.schema != CHANGE_SCHEMA {
         return Err(Error::Invalid(format!(
             "unsupported provable change schema {:?}; expected {CHANGE_SCHEMA}",
-            raw.schema
+            detail.schema
         )));
     }
-    Ok(ops::ChangeDetail {
-        schema: raw.schema,
-        folder: folder.to_owned(),
-        target: raw.target,
-        commit: raw.commit,
-        subject: raw.subject,
-        stands: raw.stands,
-        stages: raw
-            .stages
-            .into_iter()
-            .map(|s| ops::StageRow {
-                stage: s.stage,
-                state: s.state,
-                said: s.said,
-                parts: s
-                    .parts
-                    .into_iter()
-                    .map(|p| ops::StagePartRow {
-                        who: p.who,
-                        state: p.state,
-                        at: p.at,
-                        said: p.said,
-                    })
-                    .collect(),
-            })
-            .collect(),
-    })
+    detail.folder = folder.to_owned();
+    Ok(detail)
 }
 
 #[derive(Deserialize)]
@@ -446,21 +340,9 @@ struct RawChain {
     #[serde(default)]
     require_confined: bool,
     #[serde(default)]
-    channel: Option<RawChannel>,
+    channel: Option<ops::ChannelEvidence>,
     #[serde(default)]
     requirements: Vec<RawRequirement>,
-}
-
-#[derive(Deserialize)]
-struct RawChannel {
-    #[serde(default)]
-    at: Option<String>,
-    #[serde(default)]
-    names: Option<String>,
-    #[serde(default)]
-    signed: bool,
-    #[serde(default)]
-    signed_by: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -511,12 +393,7 @@ pub fn parse_evidence_json(folder: &str, bytes: &[u8]) -> Result<ops::EvidenceDe
         admission_commit: c.admission_commit,
         require_confined: c.require_confined,
         gaps: raw.gaps.iter().map(stringify_entry).collect(),
-        channel: c.channel.map(|ch| ops::ChannelEvidence {
-            at: ch.at,
-            names: ch.names,
-            signed: ch.signed,
-            signed_by: ch.signed_by,
-        }),
+        channel: c.channel,
         requirements: c
             .requirements
             .into_iter()

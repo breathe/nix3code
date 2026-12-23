@@ -14,8 +14,8 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Element, Font, Length, Subscription, Task, keyboard};
 use nc_client::view::{
-    ChangeDetailView, ConnectionState, EvidenceDetailView, EvidenceOverviewView, FileDiffView,
-    HostView, NewThread, SharedThreadView, ShellView, SlashAction, TerminalInfoView, TerminalView,
+    ConnectionState, EvidenceOverviewPanel, EvidenceSectionPanel, FileDiffView, HostView,
+    NewThread, SharedThreadView, ShellView, SlashAction, TerminalInfoView, TerminalView,
     ThreadState, parse_slash_command, slash_commands,
 };
 use nc_client::{Hub, HubChange, PendingEnrollment};
@@ -163,7 +163,7 @@ pub enum Message {
     EvidenceOverviewLoaded {
         seq: u64,
         host_id: String,
-        result: Result<EvidenceOverviewView, String>,
+        result: Result<EvidenceOverviewPanel, String>,
     },
     LoadEvidenceChange {
         host_id: String,
@@ -173,7 +173,7 @@ pub enum Message {
     EvidenceChangeLoaded {
         seq: u64,
         host_id: String,
-        result: Result<ChangeDetailView, String>,
+        result: Result<EvidenceSectionPanel, String>,
     },
     LoadEvidenceDetail {
         host_id: String,
@@ -183,7 +183,7 @@ pub enum Message {
     EvidenceDetailLoaded {
         seq: u64,
         host_id: String,
-        result: Result<EvidenceDetailView, String>,
+        result: Result<EvidenceSectionPanel, String>,
     },
 }
 
@@ -227,9 +227,9 @@ pub struct App {
     pub modal: Modal,
     pub evidence_open: bool,
     pub evidence_host_id: Option<String>,
-    pub evidence_overview: Option<EvidenceOverviewView>,
-    pub evidence_change: Option<ChangeDetailView>,
-    pub evidence_detail: Option<EvidenceDetailView>,
+    pub evidence_overview: Option<EvidenceOverviewPanel>,
+    pub evidence_change: Option<EvidenceSectionPanel>,
+    pub evidence_detail: Option<EvidenceSectionPanel>,
     pub evidence_loading: bool,
     pub evidence_error: Option<String>,
     pub evidence_overview_seq: u64,

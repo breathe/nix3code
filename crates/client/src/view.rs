@@ -1426,142 +1426,89 @@ impl EvidenceState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvidenceReasonView {
-    pub kind: String,
-    pub text: String,
+/// Semantic tone for Evidence badges (keeps formatting logic in shared Rust while native
+/// SwiftUI and Iced views map tones to platform colors and accessibility traits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceTone {
+    Neutral,
+    Good,
+    Info,
+    Warning,
+    Danger,
+    Held,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeploymentView {
-    pub name: String,
-    pub repository: Option<String>,
-    pub target: String,
-    pub commit: String,
-    pub short_commit: String,
-    pub in_place: bool,
-    pub wanted: Option<String>,
-    pub waiting_why: Option<String>,
-    pub waiting_since: Option<String>,
+pub struct EvidenceBadge {
+    pub label: String,
+    pub tone: EvidenceTone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TargetView {
-    pub target: String,
-    pub level: EvidenceLevel,
-    pub commit: String,
-    pub short_commit: String,
-    pub at: String,
-    pub behind: Vec<String>,
+pub struct EvidenceFact {
+    pub label: String,
+    pub value: String,
 }
 
+/// One typed Evidence item (deployment, target/take summary, change stage/part, or judgement
+/// requirement). Preserves `said` verbatim without parsing, dedicated `at` timestamps, and all
+/// five distinct [`EvidenceState`] values.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TakeView {
-    pub input: String,
-    pub level: EvidenceLevel,
-    pub commit: String,
-    pub short_commit: String,
-    pub ended: String,
-    pub at: String,
-    pub said: String,
+pub struct EvidenceEntry {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub said: Option<String>,
+    pub at: Option<String>,
+    pub state: Option<EvidenceState>,
+    pub state_label: Option<String>,
+    pub badges: Vec<EvidenceBadge>,
+    pub facts: Vec<EvidenceFact>,
+    pub children: Vec<EvidenceEntry>,
 }
 
+/// One repository row in a host's Evidence overview, carrying its on-demand action parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepoOverviewView {
+pub struct EvidenceRepoAction {
     pub folder: String,
     pub name: String,
     pub level: EvidenceLevel,
+    pub summary: String,
     pub updated_at: String,
-    pub checks_ok: u32,
-    pub checks_attention: u32,
-    pub checks_failing: u32,
-    pub running_count: u32,
     pub default_target: String,
-    pub targets: Vec<TargetView>,
-    pub takes: Vec<TakeView>,
+    pub details: Vec<EvidenceEntry>,
 }
 
+/// Single-host Evidence overview panel (`provable.status.v4`, zero network).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvidenceOverviewView {
+pub struct EvidenceOverviewPanel {
     pub host_id: String,
     pub host_name: String,
     pub schema: String,
     pub at: String,
     pub level: EvidenceLevel,
-    pub reasons: Vec<EvidenceReasonView>,
     pub held: Vec<String>,
     pub waiting: Vec<String>,
-    pub deploying: Vec<DeploymentView>,
-    pub repositories: Vec<RepoOverviewView>,
+    pub reasons: Vec<String>,
+    pub deployments: Vec<EvidenceEntry>,
+    pub repositories: Vec<EvidenceRepoAction>,
 }
 
+/// On-demand Evidence detail panel shared by `show change` (`provable.change.v2`) and
+/// `show evidence` (`provable.evidence.v1`, rendered as "Judgement & Evidence Chain").
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagePartView {
-    pub who: String,
-    pub state: EvidenceState,
-    pub state_label: String,
-    pub at: Option<String>,
-    pub said: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StageView {
-    pub stage: String,
-    pub state: EvidenceState,
-    pub state_label: String,
-    pub said: String,
-    pub parts: Vec<StagePartView>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangeDetailView {
+pub struct EvidenceSectionPanel {
     pub host_id: String,
+    pub kind: String,
+    pub title: String,
     pub schema: String,
-    pub folder: String,
-    pub target: String,
-    pub commit: String,
-    pub short_commit: String,
-    pub subject: String,
-    pub stands: EvidenceState,
-    pub stands_label: String,
-    pub stages: Vec<StageView>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChannelEvidenceView {
-    pub at: Option<String>,
-    pub names: Option<String>,
-    pub signed: bool,
-    pub signed_by: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequirementView {
-    pub name: String,
-    pub met: bool,
-    pub said: String,
-    pub confined: Option<String>,
-    pub signed_by: Option<String>,
-    pub run: Option<String>,
-    pub newest_failed: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvidenceDetailView {
-    pub host_id: String,
-    pub schema: String,
-    pub folder: String,
-    pub target: String,
-    pub commit: String,
-    pub short_commit: String,
-    pub complete: bool,
-    pub admitted: bool,
-    pub admission: Option<String>,
-    pub admission_commit: Option<String>,
-    pub require_confined: bool,
-    pub gaps: Vec<String>,
-    pub channel: Option<ChannelEvidenceView>,
-    pub requirements: Vec<RequirementView>,
+    pub subtitle: String,
+    pub summary: Option<String>,
+    pub state: Option<EvidenceState>,
+    pub state_label: Option<String>,
+    pub badges: Vec<EvidenceBadge>,
+    pub alerts: Vec<String>,
+    pub facts: Vec<EvidenceFact>,
+    pub entries: Vec<EvidenceEntry>,
 }
 
 fn short_sha(sha: &str) -> String {
@@ -1578,176 +1525,328 @@ fn short_key(key: &str) -> String {
     }
 }
 
-pub fn evidence_overview_view(
+fn level_tone(level: EvidenceLevel) -> EvidenceTone {
+    match level {
+        EvidenceLevel::Ok => EvidenceTone::Good,
+        EvidenceLevel::Attention => EvidenceTone::Warning,
+        EvidenceLevel::Failing => EvidenceTone::Danger,
+        EvidenceLevel::Unknown => EvidenceTone::Neutral,
+    }
+}
+
+pub fn evidence_overview_panel(
     host_id: &str,
     host_name: &str,
     raw: nc_protocol::wire::ops::EvidenceOverview,
-) -> EvidenceOverviewView {
-    EvidenceOverviewView {
+) -> EvidenceOverviewPanel {
+    let deployments = raw
+        .deploying
+        .into_iter()
+        .map(|d| {
+            let mut badges = vec![EvidenceBadge {
+                label: if d.in_place { "in place" } else { "pending" }.into(),
+                tone: if d.in_place {
+                    EvidenceTone::Good
+                } else {
+                    EvidenceTone::Warning
+                },
+            }];
+            if let Some(why) = &d.waiting_why {
+                badges.push(EvidenceBadge {
+                    label: format!("waiting: {why}"),
+                    tone: EvidenceTone::Warning,
+                });
+            }
+            EvidenceEntry {
+                title: d.name,
+                subtitle: Some(format!("{} @ {}", d.target, short_sha(&d.commit))),
+                said: None,
+                at: d.waiting_since,
+                state: None,
+                state_label: None,
+                badges,
+                facts: vec![],
+                children: vec![],
+            }
+        })
+        .collect();
+
+    let repositories = raw
+        .repositories
+        .into_iter()
+        .map(|r| {
+            let default_target = r
+                .targets
+                .first()
+                .map(|t| t.target.clone())
+                .unwrap_or_else(|| "main".into());
+            let mut summary = format!(
+                "{} ok / {} attn / {} fail",
+                r.checks_ok, r.checks_attention, r.checks_failing
+            );
+            if r.running_count > 0 {
+                summary.push_str(&format!(" · {} running", r.running_count));
+            }
+            let mut details = Vec::new();
+            for t in r.targets {
+                let lvl = EvidenceLevel::parse(&t.level);
+                let behind = if t.behind.is_empty() {
+                    None
+                } else {
+                    Some(format!("behind: {}", t.behind.join(", ")))
+                };
+                details.push(EvidenceEntry {
+                    title: format!("target {}", t.target),
+                    subtitle: Some(format!("@ {}", short_sha(&t.commit))),
+                    said: behind,
+                    at: (!t.at.is_empty()).then_some(t.at),
+                    state: None,
+                    state_label: None,
+                    badges: vec![EvidenceBadge {
+                        label: lvl.label().into(),
+                        tone: level_tone(lvl),
+                    }],
+                    facts: vec![],
+                    children: vec![],
+                });
+            }
+            for take in r.takes {
+                let lvl = EvidenceLevel::parse(&take.level);
+                details.push(EvidenceEntry {
+                    title: format!("take {}", take.input),
+                    subtitle: Some(format!("@ {}", short_sha(&take.commit))),
+                    said: (!take.said.is_empty()).then_some(take.said),
+                    at: (!take.at.is_empty()).then_some(take.at),
+                    state: None,
+                    state_label: None,
+                    badges: vec![EvidenceBadge {
+                        label: lvl.label().into(),
+                        tone: level_tone(lvl),
+                    }],
+                    facts: vec![],
+                    children: vec![],
+                });
+            }
+            EvidenceRepoAction {
+                folder: r.folder,
+                name: r.name,
+                level: EvidenceLevel::parse(&r.level),
+                summary,
+                updated_at: r.updated_at,
+                default_target,
+                details,
+            }
+        })
+        .collect();
+
+    EvidenceOverviewPanel {
         host_id: host_id.to_owned(),
         host_name: host_name.to_owned(),
         schema: raw.schema,
         at: raw.at,
         level: EvidenceLevel::parse(&raw.level),
+        held: raw.held,
+        waiting: raw.waiting,
         reasons: raw
             .reasons
             .into_iter()
-            .map(|r| EvidenceReasonView {
-                kind: r.kind,
-                text: r.text,
-            })
+            .map(|r| format!("[{}] {}", r.kind, r.text))
             .collect(),
-        held: raw.held,
-        waiting: raw.waiting,
-        deploying: raw
-            .deploying
-            .into_iter()
-            .map(|d| DeploymentView {
-                short_commit: short_sha(&d.commit),
-                name: d.name,
-                repository: d.repository,
-                target: d.target,
-                commit: d.commit,
-                in_place: d.in_place,
-                wanted: d.wanted.map(|w| short_sha(&w)),
-                waiting_why: d.waiting_why,
-                waiting_since: d.waiting_since,
-            })
-            .collect(),
-        repositories: raw
-            .repositories
-            .into_iter()
-            .map(|r| {
-                let default_target = r
-                    .targets
-                    .first()
-                    .map(|t| t.target.clone())
-                    .unwrap_or_else(|| "main".into());
-                RepoOverviewView {
-                    folder: r.folder,
-                    name: r.name,
-                    level: EvidenceLevel::parse(&r.level),
-                    updated_at: r.updated_at,
-                    checks_ok: r.checks_ok,
-                    checks_attention: r.checks_attention,
-                    checks_failing: r.checks_failing,
-                    running_count: r.running_count,
-                    default_target,
-                    targets: r
-                        .targets
-                        .into_iter()
-                        .map(|t| TargetView {
-                            short_commit: short_sha(&t.commit),
-                            target: t.target,
-                            level: EvidenceLevel::parse(&t.level),
-                            commit: t.commit,
-                            at: t.at,
-                            behind: t.behind,
-                        })
-                        .collect(),
-                    takes: r
-                        .takes
-                        .into_iter()
-                        .map(|t| TakeView {
-                            short_commit: short_sha(&t.commit),
-                            input: t.input,
-                            level: EvidenceLevel::parse(&t.level),
-                            commit: t.commit,
-                            ended: t.ended,
-                            at: t.at,
-                            said: t.said,
-                        })
-                        .collect(),
-                }
-            })
-            .collect(),
+        deployments,
+        repositories,
     }
 }
 
-pub fn change_detail_view(
+pub fn change_detail_panel(
     host_id: &str,
     raw: nc_protocol::wire::ops::ChangeDetail,
-) -> ChangeDetailView {
+) -> EvidenceSectionPanel {
     let stands = EvidenceState::parse(&raw.stands);
     let stands_label = stands.label(&raw.stands);
-    ChangeDetailView {
+    let entries = raw
+        .stages
+        .into_iter()
+        .map(|s| {
+            let state = EvidenceState::parse(&s.state);
+            let state_label = state.label(&s.state);
+            let children = s
+                .parts
+                .into_iter()
+                .map(|p| {
+                    let ps = EvidenceState::parse(&p.state);
+                    let ps_label = ps.label(&p.state);
+                    EvidenceEntry {
+                        title: p.who,
+                        subtitle: None,
+                        said: (!p.said.is_empty()).then_some(p.said),
+                        at: p.at,
+                        state: Some(ps),
+                        state_label: Some(ps_label),
+                        badges: vec![],
+                        facts: vec![],
+                        children: vec![],
+                    }
+                })
+                .collect();
+            EvidenceEntry {
+                title: s.stage,
+                subtitle: None,
+                said: (!s.said.is_empty()).then_some(s.said),
+                at: None,
+                state: Some(state),
+                state_label: Some(state_label),
+                badges: vec![],
+                facts: vec![],
+                children,
+            }
+        })
+        .collect();
+
+    EvidenceSectionPanel {
         host_id: host_id.to_owned(),
+        kind: "change".into(),
+        title: "Change Progress".into(),
         schema: raw.schema,
-        folder: raw.folder,
-        target: raw.target,
-        short_commit: short_sha(&raw.commit),
-        commit: raw.commit,
-        subject: raw.subject,
-        stands,
-        stands_label,
-        stages: raw
-            .stages
-            .into_iter()
-            .map(|s| {
-                let state = EvidenceState::parse(&s.state);
-                let state_label = state.label(&s.state);
-                StageView {
-                    stage: s.stage,
-                    state,
-                    state_label,
-                    said: s.said,
-                    parts: s
-                        .parts
-                        .into_iter()
-                        .map(|p| {
-                            let ps = EvidenceState::parse(&p.state);
-                            let ps_label = ps.label(&p.state);
-                            StagePartView {
-                                who: p.who,
-                                state: ps,
-                                state_label: ps_label,
-                                at: p.at,
-                                said: p.said,
-                            }
-                        })
-                        .collect(),
-                }
-            })
-            .collect(),
+        subtitle: format!("{} @ {}", raw.target, short_sha(&raw.commit)),
+        summary: (!raw.subject.is_empty()).then_some(raw.subject),
+        state: Some(stands),
+        state_label: Some(stands_label),
+        badges: vec![],
+        alerts: vec![],
+        facts: vec![EvidenceFact {
+            label: "folder".into(),
+            value: raw.folder,
+        }],
+        entries,
     }
 }
 
-pub fn evidence_detail_view(
+pub fn evidence_detail_panel(
     host_id: &str,
     raw: nc_protocol::wire::ops::EvidenceDetail,
-) -> EvidenceDetailView {
-    EvidenceDetailView {
+) -> EvidenceSectionPanel {
+    let mut badges = vec![
+        EvidenceBadge {
+            label: if raw.complete {
+                "complete"
+            } else {
+                "incomplete"
+            }
+            .into(),
+            tone: if raw.complete {
+                EvidenceTone::Good
+            } else {
+                EvidenceTone::Warning
+            },
+        },
+        EvidenceBadge {
+            label: if raw.admitted {
+                "admitted"
+            } else {
+                "not admitted"
+            }
+            .into(),
+            tone: if raw.admitted {
+                EvidenceTone::Good
+            } else {
+                EvidenceTone::Danger
+            },
+        },
+    ];
+    if raw.require_confined {
+        badges.push(EvidenceBadge {
+            label: "require_confined".into(),
+            tone: EvidenceTone::Info,
+        });
+    }
+
+    let mut facts = Vec::new();
+    if let Some(ch) = raw.channel {
+        let keys = if ch.signed_by.is_empty() {
+            "none".into()
+        } else {
+            ch.signed_by
+                .iter()
+                .map(|k| short_key(k))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        facts.push(EvidenceFact {
+            label: "Channel".into(),
+            value: format!(
+                "signed={} · names={} · at={} · signed_by: {}",
+                if ch.signed { "yes" } else { "no" },
+                ch.names
+                    .as_deref()
+                    .map(short_sha)
+                    .unwrap_or_else(|| "—".into()),
+                ch.at
+                    .as_deref()
+                    .map(short_sha)
+                    .unwrap_or_else(|| "—".into()),
+                keys
+            ),
+        });
+    }
+
+    let entries = raw
+        .requirements
+        .into_iter()
+        .map(|r| {
+            let mut req_badges = vec![EvidenceBadge {
+                label: if r.met { "met" } else { "unmet" }.into(),
+                tone: if r.met {
+                    EvidenceTone::Good
+                } else {
+                    EvidenceTone::Danger
+                },
+            }];
+            if let Some(conf) = &r.confined {
+                let tone = match conf.as_str() {
+                    "provable" => EvidenceTone::Good,
+                    "inherited" => EvidenceTone::Info,
+                    "none" => EvidenceTone::Warning,
+                    _ => EvidenceTone::Neutral,
+                };
+                req_badges.push(EvidenceBadge {
+                    label: format!("confined: {conf}"),
+                    tone,
+                });
+            }
+            let mut req_facts = Vec::new();
+            if let Some(by) = &r.signed_by {
+                req_facts.push(EvidenceFact {
+                    label: "by".into(),
+                    value: short_key(by),
+                });
+            }
+            EvidenceEntry {
+                title: r.name,
+                subtitle: None,
+                said: (!r.said.is_empty()).then_some(r.said),
+                at: None,
+                state: None,
+                state_label: None,
+                badges: req_badges,
+                facts: req_facts,
+                children: vec![],
+            }
+        })
+        .collect();
+
+    EvidenceSectionPanel {
         host_id: host_id.to_owned(),
+        kind: "judgement".into(),
+        title: "Judgement & Evidence Chain".into(),
         schema: raw.schema,
-        folder: raw.folder,
-        target: raw.target,
-        short_commit: short_sha(&raw.commit),
-        commit: raw.commit,
-        complete: raw.complete,
-        admitted: raw.admitted,
-        admission: raw.admission,
-        admission_commit: raw.admission_commit.map(|c| short_sha(&c)),
-        require_confined: raw.require_confined,
-        gaps: raw.gaps,
-        channel: raw.channel.map(|ch| ChannelEvidenceView {
-            at: ch.at,
-            names: ch.names.map(|n| short_sha(&n)),
-            signed: ch.signed,
-            signed_by: ch.signed_by.iter().map(|k| short_key(k)).collect(),
-        }),
-        requirements: raw
-            .requirements
-            .into_iter()
-            .map(|r| RequirementView {
-                name: r.name,
-                met: r.met,
-                said: r.said,
-                confined: r.confined,
-                signed_by: r.signed_by.as_deref().map(short_key),
-                run: r.run,
-                newest_failed: r.newest_failed,
-            })
-            .collect(),
+        subtitle: format!("{} @ {}", raw.target, short_sha(&raw.commit)),
+        summary: None,
+        state: None,
+        state_label: None,
+        badges,
+        alerts: raw.gaps,
+        facts,
+        entries,
     }
 }
 
@@ -1757,7 +1856,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn evidence_detail_view_preserves_confined_variants_and_shortens_keys() {
+    fn evidence_detail_panel_preserves_confined_variants_and_shortens_keys() {
         let raw = ops::EvidenceDetail {
             schema: "provable.evidence.v1".into(),
             folder: "/repos/nix-code".into(),
@@ -1814,19 +1913,30 @@ mod tests {
                 },
             ],
         };
-        let v = evidence_detail_view("h1", raw);
-        assert!(!v.require_confined);
-        assert_eq!(v.short_commit, "62f307381294");
-        let confined: Vec<Option<&str>> = v
-            .requirements
+        let p = evidence_detail_panel("h1", raw);
+        assert_eq!(p.title, "Judgement & Evidence Chain");
+        assert_eq!(p.subtitle, "main @ 62f307381294");
+        assert!(!p.badges.iter().any(|b| b.label == "require_confined"));
+        assert!(p.facts[0].value.contains('…'));
+        let conf_badges: Vec<Option<(&str, EvidenceTone)>> = p
+            .entries
             .iter()
-            .map(|r| r.confined.as_deref())
+            .map(|e| {
+                e.badges
+                    .iter()
+                    .find(|b| b.label.starts_with("confined:"))
+                    .map(|b| (b.label.as_str(), b.tone))
+            })
             .collect();
         assert_eq!(
-            confined,
-            vec![Some("provable"), Some("inherited"), Some("none"), None]
+            conf_badges,
+            vec![
+                Some(("confined: provable", EvidenceTone::Good)),
+                Some(("confined: inherited", EvidenceTone::Info)),
+                Some(("confined: none", EvidenceTone::Warning)),
+                None,
+            ]
         );
-        assert!(v.channel.unwrap().signed_by[0].ends_with('…'));
     }
 
     #[test]

@@ -1,15 +1,15 @@
 import SwiftUI
 
 /// Single-host Provable Evidence sheet (`provable.status.v4`, on-demand `provable.change.v2`
-/// and `provable.evidence.v1`). Pure rendering of views from the Rust core.
+/// and `provable.evidence.v1`). Pure native rendering of compact Evidence panels from Rust.
 struct EvidenceView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedHostId: String = ""
-    @State private var overview: EvidenceOverviewView?
-    @State private var change: ChangeDetailView?
-    @State private var detail: EvidenceDetailView?
+    @State private var overview: EvidenceOverviewPanel?
+    @State private var change: EvidenceSectionPanel?
+    @State private var detail: EvidenceSectionPanel?
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var overviewSeq: UInt64 = 0
@@ -41,10 +41,10 @@ struct EvidenceView: View {
                         )
                     }
                     if let change {
-                        changeSection(change)
+                        sectionPanel(change)
                     }
                     if let detail {
-                        judgementSection(detail)
+                        sectionPanel(detail)
                     }
                 }
                 .padding()
@@ -98,7 +98,7 @@ struct EvidenceView: View {
     }
 
     @ViewBuilder
-    private func overviewSection(_ ov: EvidenceOverviewView) -> some View {
+    private func overviewSection(_ ov: EvidenceOverviewPanel) -> some View {
         let held = !ov.held.isEmpty
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
@@ -127,32 +127,16 @@ struct EvidenceView: View {
                         .foregroundStyle(.orange)
                 }
                 ForEach(Array(ov.reasons.enumerated()), id: \.offset) { _, reason in
-                    Text("[\(reason.kind)] \(reason.text)")
-                        .font(.caption)
+                    Text(reason).font(.caption)
                 }
             }
         }
 
-        if !ov.deploying.isEmpty {
+        if !ov.deployments.isEmpty {
             GroupBox("Deployments") {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(ov.deploying, id: \.name) { dep in
-                        HStack(spacing: 6) {
-                            Text(dep.inPlace ? "in place" : "pending")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background((dep.inPlace ? Color.green : Color.orange).opacity(0.16), in: Capsule())
-                                .foregroundStyle(dep.inPlace ? .green : .orange)
-                            Text(dep.name).font(.callout.bold())
-                            Text("\(dep.target) @ \(dep.shortCommit)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                            if let why = dep.waitingWhy {
-                                Text("waiting: \(why)")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
+                    ForEach(Array(ov.deployments.enumerated()), id: \.offset) { _, dep in
+                        EvidenceEntryRow(entry: dep, indented: false)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -166,14 +150,9 @@ struct EvidenceView: View {
                         HStack(spacing: 8) {
                             levelBadge(repo.level)
                             Text(repo.name).font(.callout.bold())
-                            Text("\(repo.checksOk) ok / \(repo.checksAttention) attn / \(repo.checksFailing) fail")
+                            Text(repo.summary)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            if repo.runningCount > 0 {
-                                Text("\(repo.runningCount) running")
-                                    .font(.caption)
-                                    .foregroundStyle(.blue)
-                            }
                             Spacer()
                             Button("Change") {
                                 Task { await loadChange(hostId: ov.hostId, folder: repo.folder, target: repo.defaultTarget) }
@@ -191,15 +170,8 @@ struct EvidenceView: View {
                         Text("\(repo.folder) · updated \(repo.updatedAt)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                        ForEach(repo.targets, id: \.target) { t in
-                            Text("target \(t.target): \(t.shortCommit) (\(t.at))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        ForEach(Array(repo.takes.enumerated()), id: \.offset) { _, take in
-                            Text("take \(take.input) @ \(take.shortCommit) — \(take.said)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        ForEach(Array(repo.details.enumerated()), id: \.offset) { _, item in
+                            EvidenceEntryRow(entry: item, indented: false)
                         }
                     }
                     Divider()
@@ -210,90 +182,36 @@ struct EvidenceView: View {
     }
 
     @ViewBuilder
-    private func changeSection(_ ch: ChangeDetailView) -> some View {
+    private func sectionPanel(_ panel: EvidenceSectionPanel) -> some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Text("Change Progress").font(.headline)
-                    stateBadge(ch.stands, label: ch.standsLabel)
-                    Text("\(ch.target) @ \(ch.shortCommit)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(ch.schema).font(.caption2).foregroundStyle(.secondary)
-                }
-                if !ch.subject.isEmpty {
-                    Text(ch.subject).font(.callout)
-                }
-                ForEach(Array(ch.stages.enumerated()), id: \.offset) { _, stage in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            stateBadge(stage.state, label: stage.stateLabel)
-                            Text(stage.stage).font(.callout.bold())
-                            Text(stage.said).font(.caption).foregroundStyle(.secondary)
-                        }
-                        ForEach(Array(stage.parts.enumerated()), id: \.offset) { _, part in
-                            HStack(spacing: 6) {
-                                stateBadge(part.state, label: part.stateLabel)
-                                Text(part.who).font(.caption.bold())
-                                Text(part.said).font(.caption)
-                                if let at = part.at {
-                                    Text("(\(at))").font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(.leading, 14)
-                        }
+                    Text(panel.title).font(.headline)
+                    if let st = panel.state, let label = panel.stateLabel {
+                        stateBadge(st, label: label)
                     }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    @ViewBuilder
-    private func judgementSection(_ ev: EvidenceDetailView) -> some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text("Judgement & Evidence Chain").font(.headline)
-                    pill(ev.complete ? "complete" : "incomplete", color: ev.complete ? .green : .orange)
-                    pill(ev.admitted ? "admitted" : "not admitted", color: ev.admitted ? .green : .red)
-                    Text("\(ev.target) @ \(ev.shortCommit)")
+                    ForEach(Array(panel.badges.enumerated()), id: \.offset) { _, badge in
+                        pill(badge.label, color: toneColor(badge.tone))
+                    }
+                    Text(panel.subtitle)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(ev.schema).font(.caption2).foregroundStyle(.secondary)
+                    Text(panel.schema).font(.caption2).foregroundStyle(.secondary)
                 }
-                if let ch = ev.channel {
-                    let keys = ch.signedBy.isEmpty ? "none" : ch.signedBy.joined(separator: " · ")
-                    Text("Channel: signed=\(ch.signed ? "yes" : "no") · names=\(ch.names ?? "—") · at=\(ch.at ?? "—") · signed_by: \(keys)")
-                        .font(.caption)
+                if let summary = panel.summary {
+                    Text(summary).font(.callout)
                 }
-                if !ev.gaps.isEmpty {
-                    Text("Gaps: \(ev.gaps.joined(separator: "; "))")
+                ForEach(Array(panel.facts.enumerated()), id: \.offset) { _, fact in
+                    Text("\(fact.label): \(fact.value)").font(.caption)
+                }
+                if !panel.alerts.isEmpty {
+                    Text("Gaps: \(panel.alerts.joined(separator: "; "))")
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
-                ForEach(Array(ev.requirements.enumerated()), id: \.offset) { _, req in
-                    HStack(spacing: 6) {
-                        pill(req.met ? "met" : "unmet", color: req.met ? .green : .red)
-                        Text(req.name).font(.caption.bold())
-                        Text(req.said).font(.caption)
-                        if let conf = req.confined {
-                            let confColor: Color = switch conf {
-                            case "provable": .green
-                            case "inherited": .blue
-                            case "none": .orange
-                            default: .secondary
-                            }
-                            pill("confined: \(conf)", color: confColor)
-                        }
-                        if let by = req.signedBy {
-                            Text("by \(by)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                ForEach(Array(panel.entries.enumerated()), id: \.offset) { _, entry in
+                    EvidenceEntryRow(entry: entry, indented: false)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -308,6 +226,17 @@ struct EvidenceView: View {
         case .unknown: ("unknown", .gray)
         }
         return pill(label, color: color)
+    }
+
+    private func toneColor(_ tone: EvidenceTone) -> Color {
+        switch tone {
+        case .good: .green
+        case .info: .blue
+        case .warning: .orange
+        case .danger: .red
+        case .held: .purple
+        case .neutral: .secondary
+        }
     }
 
     /// Five visually distinct states: never collapse `notSeen` and `unread` into one grey.
@@ -374,5 +303,75 @@ struct EvidenceView: View {
         case .failure(let err): errorMessage = err.message
         }
         loading = false
+    }
+}
+
+private struct EvidenceEntryRow: View {
+    let entry: EvidenceEntry
+    let indented: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if let st = entry.state, let label = entry.stateLabel {
+                    pill(label, color: stateColor(st))
+                }
+                ForEach(Array(entry.badges.enumerated()), id: \.offset) { _, badge in
+                    pill(badge.label, color: toneColor(badge.tone))
+                }
+                Text(entry.title).font(.caption.bold())
+                if let subtitle = entry.subtitle {
+                    Text(subtitle).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                if let said = entry.said {
+                    Text(said).font(.caption)
+                }
+                if let at = entry.at {
+                    Text("(\(at))").font(.caption2).foregroundStyle(.secondary)
+                }
+                ForEach(Array(entry.facts.enumerated()), id: \.offset) { _, fact in
+                    Text("\(fact.label) \(fact.value)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.leading, indented ? 14 : 0)
+            .accessibilityElement(children: .combine)
+
+            ForEach(Array(entry.children.enumerated()), id: \.offset) { _, child in
+                EvidenceEntryRow(entry: child, indented: true)
+            }
+        }
+    }
+
+    private func toneColor(_ tone: EvidenceTone) -> Color {
+        switch tone {
+        case .good: .green
+        case .info: .blue
+        case .warning: .orange
+        case .danger: .red
+        case .held: .purple
+        case .neutral: .secondary
+        }
+    }
+
+    private func stateColor(_ state: EvidenceState) -> Color {
+        switch state {
+        case .done: .green
+        case .waiting: .orange
+        case .held: .purple
+        case .notSeen: .blue
+        case .unread: .red
+        case .unknown: .gray
+        }
+    }
+
+    private func pill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.bold())
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.16), in: Capsule())
+            .foregroundStyle(color)
     }
 }

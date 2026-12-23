@@ -551,159 +551,208 @@ fn guardian_override_button_and_composer_attachments_work() {
 #[test]
 fn evidence_panel_renders_overview_hold_banner_five_states_and_judgement() {
     use nc_client::view::{
-        ChangeDetailView, ChannelEvidenceView, DeploymentView, EvidenceDetailView, EvidenceLevel,
-        EvidenceOverviewView, EvidenceState, RepoOverviewView, RequirementView, StagePartView,
-        StageView,
+        EvidenceBadge, EvidenceEntry, EvidenceFact, EvidenceLevel, EvidenceOverviewPanel,
+        EvidenceRepoAction, EvidenceSectionPanel, EvidenceState, EvidenceTone,
     };
 
     let mut app = App::from_views(sample_hosts(), Some(sample_shell()), None);
     let _ = app.update(Message::ToggleEvidencePanel);
     assert!(app.evidence_open);
 
-    // Populate offline overview with a machine hold and one repo.
-    app.evidence_overview = Some(EvidenceOverviewView {
+    app.evidence_overview = Some(EvidenceOverviewPanel {
         host_id: "h1".into(),
         host_name: "max-framework".into(),
         schema: "provable.status.v4".into(),
         at: "2026-12-23T01:02:00Z".into(),
         level: EvidenceLevel::Attention,
-        reasons: vec![],
         held: vec!["macmon".into()],
         waiting: vec![],
-        deploying: vec![DeploymentView {
-            name: "nix3code-server".into(),
-            repository: Some("/repos/nix-code".into()),
-            target: "main".into(),
-            commit: "c84ac2efa1de".into(),
-            short_commit: "c84ac2efa1de".into(),
-            in_place: true,
-            wanted: None,
-            waiting_why: None,
-            waiting_since: None,
+        reasons: vec![],
+        deployments: vec![EvidenceEntry {
+            title: "nix3code-server".into(),
+            subtitle: Some("main @ c84ac2efa1de".into()),
+            said: None,
+            at: None,
+            state: None,
+            state_label: None,
+            badges: vec![EvidenceBadge {
+                label: "in place".into(),
+                tone: EvidenceTone::Good,
+            }],
+            facts: vec![],
+            children: vec![],
         }],
-        repositories: vec![RepoOverviewView {
+        repositories: vec![EvidenceRepoAction {
             folder: "/repos/nix-code".into(),
             name: "nix-code".into(),
             level: EvidenceLevel::Ok,
+            summary: "48 ok / 0 attn / 0 fail".into(),
             updated_at: "2026-12-23T01:02:00Z".into(),
-            checks_ok: 48,
-            checks_attention: 0,
-            checks_failing: 0,
-            running_count: 0,
             default_target: "main".into(),
-            targets: vec![],
-            takes: vec![],
+            details: vec![],
         }],
     });
 
-    // Populate on-demand Change panel with all 5 distinct states + verbatim `said` prose.
-    app.evidence_change = Some(ChangeDetailView {
+    app.evidence_change = Some(EvidenceSectionPanel {
         host_id: "h1".into(),
+        kind: "change".into(),
+        title: "Change Progress".into(),
         schema: "provable.change.v2".into(),
-        folder: "/repos/nix-code".into(),
-        target: "main".into(),
-        commit: "c84ac2efa1de".into(),
-        short_commit: "c84ac2efa1de".into(),
-        subject: "Evidence panels".into(),
-        stands: EvidenceState::Waiting,
-        stands_label: "waiting".into(),
-        stages: vec![StageView {
-            stage: "prove".into(),
-            state: EvidenceState::Waiting,
-            state_label: "waiting".into(),
-            said: "waiting on remote pass".into(),
-            parts: vec![
-                StagePartView {
-                    who: "mac".into(),
-                    state: EvidenceState::Done,
-                    state_label: "done".into(),
+        subtitle: "main @ c84ac2efa1de".into(),
+        summary: Some("Evidence panels".into()),
+        state: Some(EvidenceState::Waiting),
+        state_label: Some("waiting".into()),
+        badges: vec![],
+        alerts: vec![],
+        facts: vec![],
+        entries: vec![EvidenceEntry {
+            title: "prove".into(),
+            subtitle: None,
+            said: Some("waiting on remote pass".into()),
+            at: None,
+            state: Some(EvidenceState::Waiting),
+            state_label: Some("waiting".into()),
+            badges: vec![],
+            facts: vec![],
+            children: vec![
+                EvidenceEntry {
+                    title: "mac".into(),
+                    subtitle: None,
+                    said: Some("48 passed".into()),
                     at: Some("2026-12-23T01:01:00Z".into()),
-                    said: "48 passed".into(),
+                    state: Some(EvidenceState::Done),
+                    state_label: Some("done".into()),
+                    badges: vec![],
+                    facts: vec![],
+                    children: vec![],
                 },
-                StagePartView {
-                    who: "linux".into(),
-                    state: EvidenceState::Waiting,
-                    state_label: "waiting".into(),
+                EvidenceEntry {
+                    title: "linux".into(),
+                    subtitle: None,
+                    said: Some("building".into()),
                     at: None,
-                    said: "building".into(),
+                    state: Some(EvidenceState::Waiting),
+                    state_label: Some("waiting".into()),
+                    badges: vec![],
+                    facts: vec![],
+                    children: vec![],
                 },
-                StagePartView {
-                    who: "bench".into(),
-                    state: EvidenceState::Held,
-                    state_label: "held".into(),
+                EvidenceEntry {
+                    title: "bench".into(),
+                    subtitle: None,
+                    said: Some("macmon active".into()),
                     at: None,
-                    said: "macmon active".into(),
+                    state: Some(EvidenceState::Held),
+                    state_label: Some("held".into()),
+                    badges: vec![],
+                    facts: vec![],
+                    children: vec![],
                 },
-                StagePartView {
-                    who: "mirror".into(),
-                    state: EvidenceState::NotSeen,
-                    state_label: "not seen".into(),
+                EvidenceEntry {
+                    title: "mirror".into(),
+                    subtitle: None,
+                    said: Some("asked and has no record".into()),
                     at: None,
-                    said: "asked and has no record".into(),
+                    state: Some(EvidenceState::NotSeen),
+                    state_label: Some("not seen".into()),
+                    badges: vec![],
+                    facts: vec![],
+                    children: vec![],
                 },
-                StagePartView {
-                    who: "offline".into(),
-                    state: EvidenceState::Unread,
-                    state_label: "unread".into(),
+                EvidenceEntry {
+                    title: "offline".into(),
+                    subtitle: None,
+                    said: Some("could not ask".into()),
                     at: None,
-                    said: "could not ask".into(),
+                    state: Some(EvidenceState::Unread),
+                    state_label: Some("unread".into()),
+                    badges: vec![],
+                    facts: vec![],
+                    children: vec![],
                 },
             ],
         }],
     });
 
-    // Populate Judgement & Evidence Chain view.
-    app.evidence_detail = Some(EvidenceDetailView {
+    app.evidence_detail = Some(EvidenceSectionPanel {
         host_id: "h1".into(),
+        kind: "judgement".into(),
+        title: "Judgement & Evidence Chain".into(),
         schema: "provable.evidence.v1".into(),
-        folder: "/repos/nix-code".into(),
-        target: "main".into(),
-        commit: "c84ac2efa1de".into(),
-        short_commit: "c84ac2efa1de".into(),
-        complete: true,
-        admitted: true,
-        admission: Some("record.json".into()),
-        admission_commit: Some("2ced26ed3683".into()),
-        require_confined: true,
-        gaps: vec![],
-        channel: Some(ChannelEvidenceView {
-            at: Some("2026-12-23T01:02:41Z".into()),
-            names: Some("c84ac2efa1de".into()),
-            signed: true,
-            signed_by: vec!["ed25519 AAA".into(), "mldsa65 BBB".into()],
-        }),
-        requirements: vec![
-            RequirementView {
-                name: "x86_64-linux:cargo-test".into(),
-                met: true,
-                said: "signed pass from max-framework".into(),
-                confined: Some("provable".into()),
-                signed_by: Some("mldsa65 g0WV…".into()),
-                run: Some("run-1".into()),
-                newest_failed: Some(false),
+        subtitle: "main @ c84ac2efa1de".into(),
+        summary: None,
+        state: None,
+        state_label: None,
+        badges: vec![
+            EvidenceBadge {
+                label: "complete".into(),
+                tone: EvidenceTone::Good,
             },
-            RequirementView {
-                name: "aarch64-darwin:inherited".into(),
-                met: true,
-                said: "inherited sandbox".into(),
-                confined: Some("inherited".into()),
-                signed_by: None,
-                run: None,
-                newest_failed: None,
+            EvidenceBadge {
+                label: "admitted".into(),
+                tone: EvidenceTone::Good,
             },
-            RequirementView {
-                name: "aarch64-darwin:host-check".into(),
-                met: true,
-                said: "unconfined check".into(),
-                confined: Some("none".into()),
-                signed_by: None,
-                run: None,
-                newest_failed: None,
+        ],
+        alerts: vec![],
+        facts: vec![EvidenceFact {
+            label: "Channel".into(),
+            value: "signed=yes · signed_by: ed25519 AAA · mldsa65 BBB".into(),
+        }],
+        entries: vec![
+            EvidenceEntry {
+                title: "x86_64-linux:cargo-test".into(),
+                subtitle: None,
+                said: Some("signed pass from max-framework".into()),
+                at: None,
+                state: None,
+                state_label: None,
+                badges: vec![
+                    EvidenceBadge {
+                        label: "met".into(),
+                        tone: EvidenceTone::Good,
+                    },
+                    EvidenceBadge {
+                        label: "confined: provable".into(),
+                        tone: EvidenceTone::Good,
+                    },
+                ],
+                facts: vec![EvidenceFact {
+                    label: "by".into(),
+                    value: "mldsa65 g0WV…".into(),
+                }],
+                children: vec![],
+            },
+            EvidenceEntry {
+                title: "aarch64-darwin:inherited".into(),
+                subtitle: None,
+                said: Some("inherited sandbox".into()),
+                at: None,
+                state: None,
+                state_label: None,
+                badges: vec![EvidenceBadge {
+                    label: "confined: inherited".into(),
+                    tone: EvidenceTone::Info,
+                }],
+                facts: vec![],
+                children: vec![],
+            },
+            EvidenceEntry {
+                title: "aarch64-darwin:host-check".into(),
+                subtitle: None,
+                said: Some("unconfined check".into()),
+                at: None,
+                state: None,
+                state_label: None,
+                badges: vec![EvidenceBadge {
+                    label: "confined: none".into(),
+                    tone: EvidenceTone::Warning,
+                }],
+                facts: vec![],
+                children: vec![],
             },
         ],
     });
 
-    // Verify all 5 states have distinct colors (especially not_seen vs unread).
     assert_ne!(
         nc_linux::evidence::state_color(EvidenceState::NotSeen),
         nc_linux::evidence::state_color(EvidenceState::Unread)
@@ -728,21 +777,19 @@ fn evidence_panel_renders_overview_hold_banner_five_states_and_judgement() {
     let _ = app.update(Message::EvidenceDetailLoaded {
         seq: stale_seq,
         host_id: "h1".into(),
-        result: Ok(EvidenceDetailView {
+        result: Ok(EvidenceSectionPanel {
             host_id: "h1".into(),
+            kind: "judgement".into(),
+            title: "Stale".into(),
             schema: "provable.evidence.v1".into(),
-            folder: "/repos/stale".into(),
-            target: "main".into(),
-            commit: "deadbeef".into(),
-            short_commit: "deadbeef".into(),
-            complete: false,
-            admitted: false,
-            admission: None,
-            admission_commit: None,
-            require_confined: false,
-            gaps: vec!["stale".into()],
-            channel: None,
-            requirements: vec![],
+            subtitle: "main @ deadbeef".into(),
+            summary: None,
+            state: None,
+            state_label: None,
+            badges: vec![],
+            alerts: vec!["stale".into()],
+            facts: vec![],
+            entries: vec![],
         }),
     });
     assert!(app.evidence_detail.is_none());

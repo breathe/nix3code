@@ -659,7 +659,9 @@ pub mod ops {
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct EvidenceReason {
+        #[serde(default)]
         pub kind: String,
+        #[serde(default)]
         pub text: String,
     }
 
@@ -691,11 +693,17 @@ pub mod ops {
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct TakeRow {
+        #[serde(default)]
         pub input: String,
+        #[serde(default)]
         pub level: String,
+        #[serde(default)]
         pub commit: String,
+        #[serde(default)]
         pub ended: String,
+        #[serde(default)]
         pub at: String,
+        #[serde(default)]
         pub said: String,
     }
 
@@ -734,17 +742,23 @@ pub mod ops {
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct StagePartRow {
+        #[serde(default)]
         pub who: String,
+        #[serde(default)]
         pub state: String,
         #[serde(default)]
         pub at: Option<String>,
+        #[serde(default)]
         pub said: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct StageRow {
+        #[serde(default)]
         pub stage: String,
+        #[serde(default)]
         pub state: String,
+        #[serde(default)]
         pub said: String,
         #[serde(default)]
         pub parts: Vec<StagePartRow>,
@@ -753,10 +767,15 @@ pub mod ops {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ChangeDetail {
         pub schema: String,
+        #[serde(default)]
         pub folder: String,
+        #[serde(default)]
         pub target: String,
+        #[serde(default)]
         pub commit: String,
+        #[serde(default)]
         pub subject: String,
+        #[serde(default)]
         pub stands: String,
         #[serde(default)]
         pub stages: Vec<StageRow>,
@@ -768,6 +787,7 @@ pub mod ops {
         pub at: Option<String>,
         #[serde(default)]
         pub names: Option<String>,
+        #[serde(default)]
         pub signed: bool,
         #[serde(default)]
         pub signed_by: Vec<String>,
