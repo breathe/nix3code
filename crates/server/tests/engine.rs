@@ -1057,14 +1057,22 @@ async fn child_at_restart_limit_reports_one_interruption_to_parent() {
     fake.script(vec![Step::Text("acknowledged".into())]);
     let e = w.engine(&fake);
     let parent = w.thread(&e);
+    // Each simulated crash must happen after the fake consumes its Hang
+    // script. TurnStarted alone only proves that the server committed intake.
+    let streaming = |ev: &Event| matches!(ev, Event::ItemTextAppended { .. });
+    let mut rx = e.subscribe();
     let (child, _) = e
         .delegate_child_thread(&parent, "review", None, false, None)
         .await
         .unwrap();
+    until(&mut rx, "child streaming", streaming).await;
+    drop(rx);
     drop(e);
     for _ in 0..3 {
         let e = w.engine(&fake);
+        let mut rx = e.subscribe();
         e.recover().await.unwrap();
+        until(&mut rx, "continuation streaming", streaming).await;
         assert!(e.thread(&parent).unwrap().unwrap().turns.is_empty());
         assert!(
             e.thread(&child)
