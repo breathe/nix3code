@@ -13,7 +13,7 @@ publish = false
 [workspace.dependencies]
 # Named credentials (docs/decisions.md, "Authorization domains"). Provable updates this
 # revision only when the crate's build inputs change.
-provable-trust = { git = "https://github.com/breathe/provable", rev = "513b520473448473b37336147e18598e180f08d8" }
+provable-trust = { git = "https://github.com/breathe/provable", rev = "3a3ec8a92915af091cbd2c41654e7208013ff0dd" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 6.0.0 is the latest stable (7 is alpha); it needs `datalog-macro`. p256 and sha2 match the
