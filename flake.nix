@@ -473,7 +473,7 @@
           allowBuiltinFetchGit = true;
         }
         // {
-          # provable-trust in Cargo.lock is the commit the flake's lock has for provable.
+          # Cargo and the flake must agree on the source used to build provable-trust.
           pin = provable.lib.cargoPin {
             inherit pkgs;
             src = nixpkgs.lib.fileset.toSource {
@@ -525,12 +525,8 @@
         signAuthority = "nix-cache-sign";
       };
 
-      # What moves with the provable input when `provable take provable main` takes a new
-      # commit of it: the provable-trust crate, to the same commit, so `pin` holds.
-      provable.takes.provable.also = [
-        "./scripts/take-provable"
-        "{commit}"
-      ];
+      # Keep Cargo's pin when a Provable update leaves the crate's build inputs unchanged.
+      provable.takes.provable.crates = true;
       provable.targets.main = {
         # The gate signs the channel's commit as this authority and co-signs it with the
         # post-quantum ML-DSA-65 authority; followers pin both keys, so only what this gate
