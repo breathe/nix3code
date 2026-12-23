@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/012_modes_queue_order.sql"),
     include_str!("migrations/013_orchestration.sql"),
     include_str!("migrations/014_send_receipts.sql"),
+    include_str!("migrations/015_grants.sql"),
 ];
 
 #[derive(Debug)]
@@ -76,6 +77,22 @@ fn invariant<T>(msg: impl Into<String>) -> Result<T> {
 
 pub struct Store {
     conn: Connection,
+}
+
+/// A revocable, time- and resource-scoped capability grant held in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapabilityGrant {
+    pub id: String,
+    pub thread_id: String,
+    pub domain_id: Option<String>,
+    pub project_id: String,
+    pub operation: String,
+    pub target: Option<String>,
+    pub max_uses: Option<u32>,
+    pub uses: u32,
+    pub expires_at: i64,
+    pub revoked_at: Option<i64>,
+    pub created_at: i64,
 }
 
 /// A search hit across threads (title and item text).
@@ -212,6 +229,138 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Insert a new revocable capability grant.
+    pub fn insert_grant(&self, g: &CapabilityGrant) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO capability_grants \
+             (id, thread_id, domain_id, project_id, operation, target, max_uses, uses, expires_at, revoked_at, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                g.id,
+                g.thread_id,
+                g.domain_id,
+                g.project_id,
+                g.operation,
+                g.target,
+                g.max_uses,
+                g.uses,
+                g.expires_at,
+                g.revoked_at,
+                g.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List capability grants (optionally filtered to a single thread), newest first.
+    pub fn list_grants(&self, thread_id: Option<&str>) -> Result<Vec<CapabilityGrant>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, thread_id, domain_id, project_id, operation, target, max_uses, uses, expires_at, revoked_at, created_at \
+             FROM capability_grants \
+             WHERE (?1 IS NULL OR thread_id = ?1) \
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |r| {
+            Ok(CapabilityGrant {
+                id: r.get(0)?,
+                thread_id: r.get(1)?,
+                domain_id: r.get(2)?,
+                project_id: r.get(3)?,
+                operation: r.get(4)?,
+                target: r.get(5)?,
+                max_uses: r.get(6)?,
+                uses: r.get(7)?,
+                expires_at: r.get(8)?,
+                revoked_at: r.get(9)?,
+                created_at: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Immediately revoke a capability grant by exact id or unambiguous prefix.
+    /// Returns the revoked grant id if matched.
+    pub fn revoke_grant(&self, id_or_prefix: &str, now_ms: i64) -> Result<Option<String>> {
+        let pattern = format!("{}%", escape_like(id_or_prefix));
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM capability_grants WHERE id LIKE ?1 ESCAPE '\\'")?;
+        let matches: Vec<String> = stmt
+            .query_map(params![pattern], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        match matches.as_slice() {
+            [] => Ok(None),
+            [only] => {
+                self.conn.execute(
+                    "UPDATE capability_grants SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
+                    params![now_ms, only],
+                )?;
+                Ok(Some(only.clone()))
+            }
+            _ => invariant(format!(
+                "grant prefix {id_or_prefix:?} matches {} grants",
+                matches.len()
+            )),
+        }
+    }
+
+    /// Atomically find and consume one live (unrevoked, unexpired, under `max_uses`) grant
+    /// matching `(thread_id, project_id, domain_id, operation, target)`.
+    pub fn consume_matching_grant(
+        &mut self,
+        thread_id: &str,
+        project_id: &str,
+        domain_id: Option<&str>,
+        operation: &str,
+        target: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<CapabilityGrant>> {
+        let tx = self.conn.transaction()?;
+        let found: Option<CapabilityGrant> = tx
+            .query_row(
+                "SELECT id, thread_id, domain_id, project_id, operation, target, max_uses, uses, expires_at, revoked_at, created_at \
+                 FROM capability_grants \
+                 WHERE thread_id = ?1 \
+                   AND project_id = ?2 \
+                   AND ((domain_id IS NULL AND ?3 IS NULL) OR domain_id = ?3) \
+                   AND operation = ?4 \
+                   AND (target IS NULL OR target = ?5) \
+                   AND revoked_at IS NULL \
+                   AND expires_at > ?6 \
+                   AND (max_uses IS NULL OR uses < max_uses) \
+                 ORDER BY created_at DESC \
+                 LIMIT 1",
+                params![thread_id, project_id, domain_id, operation, target, now_ms],
+                |r| {
+                    Ok(CapabilityGrant {
+                        id: r.get(0)?,
+                        thread_id: r.get(1)?,
+                        domain_id: r.get(2)?,
+                        project_id: r.get(3)?,
+                        operation: r.get(4)?,
+                        target: r.get(5)?,
+                        max_uses: r.get(6)?,
+                        uses: r.get(7)?,
+                        expires_at: r.get(8)?,
+                        revoked_at: r.get(9)?,
+                        created_at: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(mut grant) = found {
+            tx.execute(
+                "UPDATE capability_grants SET uses = uses + 1 WHERE id = ?1",
+                params![grant.id],
+            )?;
+            grant.uses += 1;
+            tx.commit()?;
+            return Ok(Some(grant));
+        }
+        tx.commit()?;
+        Ok(None)
     }
 
     pub fn last_seq(&self) -> Result<u64> {

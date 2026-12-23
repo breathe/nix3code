@@ -7,7 +7,7 @@
 
 mod accounts;
 pub(crate) mod agent_tools;
-mod checkpoints;
+pub(crate) mod checkpoints;
 mod fs;
 mod pump;
 mod terminals;
@@ -359,6 +359,9 @@ pub(super) struct Inner {
     /// Pending in-memory secret prompts keyed by request_id; secrets never enter SQLite.
     pub(super) secret_waiters:
         Mutex<HashMap<String, oneshot::Sender<std::result::Result<String, String>>>>,
+    /// Pending host-side boundary operation approval waiters keyed by request_id.
+    pub(crate) approval_waiters:
+        Mutex<HashMap<String, oneshot::Sender<crate::provable_ops::ApprovalDecision>>>,
     /// Set by a graceful shutdown: provider exits are expected, not failures.
     pub(super) shutting_down: AtomicBool,
     /// Sign-ins in progress, by account.
@@ -385,14 +388,14 @@ pub(super) struct Inner {
     pub(super) session_devshell_fp: Mutex<HashMap<String, Option<String>>>,
 }
 
-pub(super) fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
 }
 
-pub(super) fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
@@ -427,6 +430,7 @@ impl Engine {
                 mcp_factory: Mutex::default(),
                 terminals: Mutex::default(),
                 secret_waiters: Mutex::default(),
+                approval_waiters: Mutex::default(),
                 shutting_down: AtomicBool::new(false),
                 logins: tokio::sync::Mutex::default(),
                 idle,
@@ -553,6 +557,7 @@ impl Engine {
             s.close().await;
         }
         self.inner.secret_waiters.lock().unwrap().clear();
+        self.inner.approval_waiters.lock().unwrap().clear();
         self.close_all_terminals().await;
     }
 

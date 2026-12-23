@@ -50,6 +50,8 @@ async fn main() {
         ["devices", "list"] => devices_list(),
         ["devices", "approve", code] => devices_approve(code),
         ["devices", "revoke", key] => devices_revoke(key),
+        ["grants", "list"] => grants_list(),
+        ["grants", "revoke", id] => grants_revoke(id),
         ["turns"] => turns(),
         ["domains"] => domains_list(),
         ["domain", "run", name, "--", command @ ..] if !command.is_empty() => {
@@ -60,7 +62,7 @@ async fn main() {
         ["mcp-bridge"] => nc_server::mcp::run_bridge().await,
         _ => {
             eprintln!(
-                "usage: nix3code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
+                "usage: nix3code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | grants list | grants revoke <id> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
             );
             std::process::exit(2);
         }
@@ -447,6 +449,41 @@ fn devices_list() -> Result<(), Error> {
         );
     }
     Ok(())
+}
+
+fn grants_list() -> Result<(), Error> {
+    let now = now_ms();
+    for g in store()?.list_grants(None)? {
+        let state = if g.revoked_at.is_some() {
+            "revoked"
+        } else if g.expires_at <= now {
+            "expired"
+        } else if g.max_uses.is_some_and(|m| g.uses >= m) {
+            "spent"
+        } else {
+            "active"
+        };
+        let target = g.target.as_deref().unwrap_or("-");
+        let uses = match g.max_uses {
+            Some(m) => format!("{}/{m}", g.uses),
+            None => format!("{}/∞", g.uses),
+        };
+        println!(
+            "{}  {state:7}  {:<15}  target={target}  uses={uses}  thread={}",
+            g.id, g.operation, g.thread_id
+        );
+    }
+    Ok(())
+}
+
+fn grants_revoke(id: &str) -> Result<(), Error> {
+    match store()?.revoke_grant(id, now_ms())? {
+        Some(full) => {
+            println!("revoked grant {full}");
+            Ok(())
+        }
+        None => Err(format!("no grant matching {id:?}").into()),
+    }
 }
 
 fn devices_approve(code: &str) -> Result<(), Error> {

@@ -20,14 +20,15 @@ shrink to nothing.
   and Codex `item/autoApprovalReview/completed` + denial surfacing). Still missing: a UI
   action to explicitly invoke Codex's `thread/approveGuardianDeniedAction` when the human
   chooses to override a guardian denial.
-- **Server-managed Nix devShell, confinement & high-authority MCP grants.** Part 1 is live:
-  host-side `provable shell-env --flake <dir> --format posix` resolution (pinned binary),
-  cached by flake declaration fingerprint with automatic session restart/resume when
-  `flake.nix`/`flake.lock`/`*.nix` changes, injected into agent sessions and PTY terminals
-  before domain credential isolation (with protected server/account vars blocked). Still
-  missing (Part 2): OS confinement around the Nix-aware shell (`.provable/` and `.git/config`
-  isolation), flake `host`/`network`/`borrows` declaration-diff checks, commit-pinned
-  `provable_admit`, and revocable, time- and resource-scoped Biscuit capability grants.
+- **Server-managed Nix devShell, confinement & high-authority MCP grants.** Part 1 (cached
+  host-side `provable shell-env` resolution, automatic re-observation across turns and PTYs,
+  protected-key/domain-isolation ordering) and Part 2a (host-side git hook/fsmonitor
+  hardening, flake `host`/`network`/`borrows` declaration-diff checks against the last
+  admitted commit, commit-pinned `provable_admit` and `provable_prove` MCP boundary tools
+  with clean host env, and live-checked SQLite revocable scoped grants + `nix3code grants`
+  CLI) are live. Still missing (Part 2b): OS-level process confinement around the Nix-aware
+  shell (macOS Seatbelt / Linux Landlock-namespaces keeping `.provable/` and `.git/config`
+  out of agent write reach).
 
 ## Daily-driver capabilities
 

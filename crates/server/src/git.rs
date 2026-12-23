@@ -46,10 +46,25 @@ impl Git {
     fn command(&self, dir: &Path) -> Command {
         let mut c = Command::new(&self.bin);
         c.current_dir(dir)
+            // Hardening: never execute repository-supplied hooks, fsmonitor, or ambient
+            // git/SSH overrides during host-side git operations.
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+            ])
             // Nothing of the server's own environment chooses the repository.
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .env_remove("GIT_EXTERNAL_DIFF")
+            .env_remove("GIT_EXEC_PATH")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null());
         c
@@ -81,6 +96,49 @@ impl Git {
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
+    }
+
+    /// Resolve `rev` to its full commit SHA (refuses non-commits and unknown refs).
+    pub fn resolve_rev(&self, dir: &Path, rev: &str) -> Result<String> {
+        let spec = format!("{rev}^{{commit}}");
+        let sha = self.line(dir, &["rev-parse", "--verify", &spec])?;
+        if sha.len() < 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error(format!("invalid commit id {sha:?}")));
+        }
+        Ok(sha)
+    }
+
+    /// One-line subject of commit `rev`.
+    pub fn commit_subject(&self, dir: &Path, rev: &str) -> Result<String> {
+        self.line(dir, &["show", "-s", "--format=%s", rev])
+    }
+
+    /// List all `*.nix` file paths tracked in commit `rev`.
+    pub fn list_nix_files(&self, dir: &Path, rev: &str) -> Result<Vec<String>> {
+        let mut c = self.command(dir);
+        c.args(["ls-tree", "-r", "--name-only", rev]);
+        let out = self.output(c)?;
+        let mut files: Vec<String> = String::from_utf8_lossy(&out)
+            .lines()
+            .filter(|p| p.ends_with(".nix"))
+            .map(str::to_owned)
+            .collect();
+        files.sort();
+        Ok(files)
+    }
+
+    /// Read a tracked file's contents at commit `rev`, or `None` if absent in that commit.
+    pub fn show_file(&self, dir: &Path, rev: &str, rel_path: &str) -> Result<Option<String>> {
+        let spec = format!("{rev}:{rel_path}");
+        let mut c = self.command(dir);
+        c.args(["show", &spec]);
+        let out = c
+            .output()
+            .map_err(|e| Error(format!("git could not run: {e}")))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 
     /// Make a worktree at `path` on a new `branch` from what `repo` has checked out. Returns

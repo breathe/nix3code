@@ -152,7 +152,7 @@ impl Engine {
 }
 
 /// Where a thread's agent works: its worktree, or the project's directory.
-pub(super) fn workdir(shell: &Shell, thread: &Thread) -> Result<PathBuf> {
+pub(crate) fn workdir(shell: &Shell, thread: &Thread) -> Result<PathBuf> {
     if let Some(w) = &thread.worktree {
         return Ok(PathBuf::from(&w.path));
     }

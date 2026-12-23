@@ -7,6 +7,7 @@ pub mod engine;
 pub mod git;
 pub mod listener;
 pub mod mcp;
+pub mod provable_ops;
 pub mod tailnet;
 pub mod testkit;
 

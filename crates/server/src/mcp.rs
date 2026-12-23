@@ -118,6 +118,8 @@ fn mcp_operation_for(method: &str, params: &Value) -> Result<&'static str, Strin
                 "task_status" => Ok("mcp.task.status"),
                 "task_cancel" => Ok("mcp.task.cancel"),
                 "request_secret" => Ok("mcp.secret.request"),
+                "provable_prove" => Ok("mcp.provable.prove"),
+                "provable_admit" => Ok("mcp.provable.admit"),
                 other => Err(format!("unknown MCP tool {other}")),
             }
         }
@@ -420,6 +422,44 @@ async fn dispatch_tool(
                 .map_err(|err| err.to_string())?;
             Ok(json!({ "name": secret_name, "secret": secret }))
         }
+        "provable_prove" => {
+            let checks: Vec<String> = args["checks"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let target = args["target"].as_str();
+            let timeout = args["timeout_secs"]
+                .as_u64()
+                .map(|s| Duration::from_secs(s.clamp(1, 600)))
+                .unwrap_or(crate::provable_ops::APPROVAL_TIMEOUT);
+            let res = e
+                .run_provable_prove(caller_thread, &checks, target, timeout)
+                .await
+                .map_err(|err| err.to_string())?;
+            serde_json::to_value(res).map_err(|err| err.to_string())
+        }
+        "provable_admit" => {
+            let target = args["target"]
+                .as_str()
+                .ok_or_else(|| "missing target".to_owned())?;
+            let rev = args["rev"]
+                .as_str()
+                .ok_or_else(|| "missing rev (commit-pinned admission required)".to_owned())?;
+            let wait_secs = args["wait_secs"].as_u64().map(|w| w.clamp(1, 3600) as u32);
+            let timeout = args["timeout_secs"]
+                .as_u64()
+                .map(|s| Duration::from_secs(s.clamp(1, 600)))
+                .unwrap_or(crate::provable_ops::APPROVAL_TIMEOUT);
+            let res = e
+                .run_provable_admit(caller_thread, target, rev, wait_secs, timeout)
+                .await
+                .map_err(|err| err.to_string())?;
+            serde_json::to_value(res).map_err(|err| err.to_string())
+        }
         other => Err(format!("unknown tool {other}")),
     }
 }
@@ -537,6 +577,32 @@ fn tool_definitions() -> Value {
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
                 },
                 "required": ["name", "prompt"]
+            }
+        },
+        {
+            "name": "provable_prove",
+            "description": "Run `provable prove` on the host with a clean host environment. Checks flake host/network/borrows declarations against the last admitted commit and requires human approval when declarations changed or no live scoped grant exists.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "checks": { "type": "array", "items": { "type": "string" } },
+                    "target": { "type": "string" },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
+                }
+            }
+        },
+        {
+            "name": "provable_admit",
+            "description": "Run commit-pinned `provable admit --rev <sha> <target>` on the host. Refuses mutable worktree admissions; requires human approval naming the exact commit SHA, deployment impact, and any privileged flake declaration changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "rev": { "type": "string" },
+                    "wait_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
+                },
+                "required": ["target", "rev"]
             }
         }
     ])

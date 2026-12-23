@@ -85,6 +85,10 @@ pub const OPERATIONS: &[&str] = &[
     "mcp.task.status",
     "mcp.task.cancel",
     "mcp.secret.request",
+    "mcp.provable.prove",
+    "mcp.provable.admit",
+    "grant.list",
+    "grant.revoke",
 ];
 
 /// The operations granted to an attenuated per-run agent token for local MCP calls.
@@ -100,6 +104,8 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "mcp.task.status",
     "mcp.task.cancel",
     "mcp.secret.request",
+    "mcp.provable.prove",
+    "mcp.provable.admit",
 ];
 
 /// The rights of an owner's enrolled device: everything, so a server that gains an operation

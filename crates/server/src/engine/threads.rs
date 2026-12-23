@@ -590,6 +590,32 @@ impl Engine {
             return result;
         }
 
+        // Settle pending host-side boundary operation approvals (`provable_prove` / `provable_admit`).
+        if let Some(waiter) = self
+            .inner
+            .approval_waiters
+            .lock()
+            .unwrap()
+            .remove(request_id)
+        {
+            let resolution = if allow {
+                Resolution::Allowed
+            } else {
+                Resolution::Denied
+            };
+            let _ = waiter.send(crate::provable_ops::ApprovalDecision {
+                allow,
+                updated_input,
+                message,
+            });
+            let _ = self.inner.append(vec![Event::RequestResolved {
+                thread_id: thread_id.to_owned(),
+                request_id: request_id.to_owned(),
+                resolution,
+            }]);
+            return Ok(());
+        }
+
         let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
         let decision = if allow {
             Decision::Allow { updated_input }
