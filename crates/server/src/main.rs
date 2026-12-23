@@ -62,7 +62,7 @@ async fn main() {
         ["mcp-bridge"] => nc_server::mcp::run_bridge().await,
         _ => {
             eprintln!(
-                "usage: nix3code serve [--port N] [--owner LOGIN] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants list | grants revoke <id> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
+                "usage: nix3code serve [--port N] [--owner LOGIN] [--config PATH] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants list | grants revoke <id> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
             );
             std::process::exit(2);
         }
@@ -179,6 +179,7 @@ fn now_ms() -> i64 {
 async fn serve(rest: &[&str]) -> Result<(), Error> {
     let mut port = DEFAULT_PORT;
     let mut owner_arg = None;
+    let mut config_arg: Option<PathBuf> = None;
     let mut allow_unconfined = false;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -191,12 +192,17 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
                 let o = it.next().ok_or("--owner requires a value")?;
                 owner_arg = Some(o.to_string());
             }
+            "--config" => {
+                let c = it.next().ok_or("--config requires a path")?;
+                config_arg = Some(PathBuf::from(c));
+            }
             "--allow-unconfined" => {
                 allow_unconfined = true;
             }
             _ => {
                 return Err(
-                    "serve takes --port N, --owner LOGIN, and optional --allow-unconfined".into(),
+                    "serve takes --port N, --owner LOGIN, --config PATH, and optional --allow-unconfined"
+                        .into(),
                 );
             }
         }
@@ -226,11 +232,13 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
         Arc::new(AntigravityProvider::new(agy)),
         Arc::new(CodexProvider::new(codex)),
     ];
+    let env = login_env().await;
+    let declarative = nc_server::config_file::load_server_config(config_arg.as_deref(), &env)?;
     let cfg = Config {
         home: home.clone(),
         claude,
         git,
-        env: login_env().await,
+        env,
         permission_mode: "default".into(),
         interrupt_grace: Duration::from_secs(10),
     };
@@ -246,6 +254,10 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
             "starting nix3code with --allow-unconfined: agent CLIs will NOT be OS-confined"
         );
         engine.set_confinement_mode(ConfinementMode::Disabled);
+    }
+    if let Some((path, server_cfg)) = declarative {
+        engine.apply_declarative_config(&server_cfg)?;
+        tracing::info!(config = %path.display(), "applied declarative nix3code.server.v1 config (Settings read-only)");
     }
     engine.recover().await?;
     engine.check_accounts();

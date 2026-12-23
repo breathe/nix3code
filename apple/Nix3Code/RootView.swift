@@ -324,8 +324,14 @@ struct HostList: View {
     var body: some View {
         HostListContent(
             hosts: model.hosts,
+            unpairedDeclaredHosts: model.unpairedDeclaredHosts,
+            managed: model.declaredHosts.managed,
             onForget: { model.forget(host: $0) },
-            onAddHost: { model.addingHost = true }
+            onAddHost: { model.addingHost = true },
+            onEnrollDeclared: { host in
+                model.addingHost = true
+                model.enroll(server: host.address, label: Platform.deviceName)
+            }
         )
     }
 }
@@ -333,8 +339,11 @@ struct HostList: View {
 /// Pure presentation view for the sidebar host footer.
 struct HostListContent: View {
     let hosts: [HostView]
+    var unpairedDeclaredHosts: [DeclaredHost] = []
+    var managed = false
     var onForget: (String) -> Void = { _ in }
     var onAddHost: () -> Void = {}
+    var onEnrollDeclared: (DeclaredHost) -> Void = { _ in }
     @State private var forgetting: HostView?
 
     var body: some View {
@@ -358,8 +367,21 @@ struct HostListContent: View {
                     Button("Forget \(host.name)…") { forgetting = host }
                 }
             }
-            Button(action: onAddHost) { Label("Add a host…", systemImage: "plus") }
-                .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+            ForEach(unpairedDeclaredHosts, id: \.address) { host in
+                HStack(spacing: 8) {
+                    Circle().strokeBorder(.secondary, lineWidth: 1.5).frame(width: 7, height: 7)
+                    Text(host.name).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Enroll") { onEnrollDeclared(host) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+                .help(host.address)
+            }
+            if !managed {
+                Button(action: onAddHost) { Label("Add a host…", systemImage: "plus") }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)

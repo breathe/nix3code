@@ -825,4 +825,30 @@ fn accounts_modal_renders_device_code_and_paste_code_flows() {
     let mut sim2 = Simulator::with_size(Settings::default(), Size::new(1280.0, 900.0), app.view());
     assert!(sim2.find("Finish Sign-In").is_ok());
     assert!(sim2.find("I've signed in").is_err());
+    drop(sim2);
+
+    // 3. Declarative managed host hides "+ Host" and "Add Login" and surfaces unpaired declared hosts.
+    app.declared_hosts = nc_client::view::DeclaredHostsView {
+        managed: true,
+        hosts: vec![nc_client::view::DeclaredHost {
+            name: "m5-max-toast".into(),
+            address: "m5-max-toast:7341".into(),
+        }],
+        error: None,
+    };
+    app.hosts[0].catalog = Some(nc_client::view::CatalogView {
+        host: "max-framework".into(),
+        confinement: "linux-bwrap".into(),
+        managed: true,
+        providers: vec![],
+    });
+    let mut sim3 = Simulator::with_size(Settings::default(), Size::new(1280.0, 900.0), app.view());
+    assert!(sim3.find("+ Host").is_err());
+    assert!(sim3.find("m5-max-toast").is_ok());
+    assert!(sim3.find("Enroll").is_ok());
+    assert!(
+        sim3.find("Managed declaratively by Nix (read-only)")
+            .is_ok()
+    );
+    assert!(sim3.find("Add Login").is_err());
 }

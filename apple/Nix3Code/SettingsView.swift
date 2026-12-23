@@ -18,24 +18,39 @@ struct SettingsView: View {
                 Text("A domain ties logins, folders and credentials together: your own work, an employer's. A login runs only in its own domain's folders.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 ForEach(model.hosts, id: \.id) { host in
+                    let managed = host.catalog?.managed ?? false
                     Section {
-                        ForEach(domains(host), id: \.id) { domain in
-                            Button { editing = DomainDraft(domain) } label: { DomainRow(domain: domain, logins: logins(host, in: domain.id)) }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("domain.\(domain.name)")
+                        if managed {
+                            Label("Managed declaratively by Nix (read-only)", systemImage: "lock.doc")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        Button { editing = DomainDraft(host: host.id) } label: { Label("Add a domain…", systemImage: "plus") }
-                            .accessibilityIdentifier("domain.add.\(host.name)")
+                        ForEach(domains(host), id: \.id) { domain in
+                            if managed {
+                                DomainRow(domain: domain, logins: logins(host, in: domain.id))
+                                    .accessibilityIdentifier("domain.\(domain.name)")
+                            } else {
+                                Button { editing = DomainDraft(domain) } label: { DomainRow(domain: domain, logins: logins(host, in: domain.id)) }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("domain.\(domain.name)")
+                            }
+                        }
+                        if !managed {
+                            Button { editing = DomainDraft(host: host.id) } label: { Label("Add a domain…", systemImage: "plus") }
+                                .accessibilityIdentifier("domain.add.\(host.name)")
+                        }
                     } header: {
                         Text("\(host.name): domains")
                     }
                     Section("\(host.name): logins") {
                         ForEach(accounts(host), id: \.id) { account in
-                            LoginRow(account: account, domains: domains(host)) {
+                            LoginRow(account: account, domains: domains(host), readOnly: managed) {
                                 signingInAccount = account
                             }
                         }
-                        Button { addingLogin = host } label: { Label("Add a login…", systemImage: "plus") }
+                        if !managed {
+                            Button { addingLogin = host } label: { Label("Add a login…", systemImage: "plus") }
+                        }
                     }
                 }
             }
@@ -101,6 +116,7 @@ private struct LoginRow: View {
     @Environment(AppModel.self) private var model
     let account: AccountView
     let domains: [DomainView]
+    var readOnly = false
     var onSignIn: () -> Void = {}
 
     var body: some View {
@@ -116,16 +132,22 @@ private struct LoginRow: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
-            Picker("Domain", selection: Binding(
-                get: { account.domainId ?? "" },
-                set: { model.assign(host: account.hostId, account: account.id, domain: $0.isEmpty ? nil : $0) }
-            )) {
-                Text("No domain").tag("")
-                ForEach(domains, id: \.id) { Text($0.name).tag($0.id) }
+            if readOnly {
+                Text(domains.first { $0.id == account.domainId }?.name ?? "No domain")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Picker("Domain", selection: Binding(
+                    get: { account.domainId ?? "" },
+                    set: { model.assign(host: account.hostId, account: account.id, domain: $0.isEmpty ? nil : $0) }
+                )) {
+                    Text("No domain").tag("")
+                    ForEach(domains, id: \.id) { Text($0.name).tag($0.id) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityIdentifier("login.domain.\(account.label)")
             }
-            .labelsHidden()
-            .fixedSize()
-            .accessibilityIdentifier("login.domain.\(account.label)")
         }
     }
 }
