@@ -348,6 +348,8 @@
           NIX3CODE_PINNED_PROVABLE = "${
             provable.packages.${pkgs.stdenv.hostPlatform.system}.provable
           }/bin/provable";
+          # On Linux, pin bubblewrap for kernel-enforced agent process confinement.
+          NIX3CODE_PINNED_BWRAP = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.bubblewrap}/bin/bwrap";
           # `nix flake check` runs the tests.
           doCheck = false;
           meta.mainProgram = "nix3code";

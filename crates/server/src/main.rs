@@ -86,6 +86,7 @@ const PINNED_AGY: Option<&str> = option_env!("NIX3CODE_PINNED_AGY");
 const PINNED_CODEX: Option<&str> = option_env!("NIX3CODE_PINNED_CODEX");
 const PINNED_GIT: Option<&str> = option_env!("NIX3CODE_PINNED_GIT");
 const PINNED_PROVABLE: Option<&str> = option_env!("NIX3CODE_PINNED_PROVABLE");
+const PINNED_BWRAP: Option<&str> = option_env!("NIX3CODE_PINNED_BWRAP");
 
 /// A tool the server runs: the path in `variable`, or the one this build pins; always an
 /// absolute path, never a PATH lookup.
@@ -131,6 +132,19 @@ fn provable() -> Result<Option<PathBuf>, Error> {
             Ok(Some(path))
         }
         Err(_) => Ok(PINNED_PROVABLE.map(PathBuf::from)),
+    }
+}
+
+fn bwrap() -> Result<Option<PathBuf>, Error> {
+    match std::env::var("NIX3CODE_BWRAP") {
+        Ok(p) if !p.is_empty() => {
+            let path = PathBuf::from(p);
+            if !path.is_absolute() {
+                return Err("NIX3CODE_BWRAP must be an absolute path".into());
+            }
+            Ok(Some(path))
+        }
+        _ => Ok(PINNED_BWRAP.filter(|s| !s.is_empty()).map(PathBuf::from)),
     }
 }
 
@@ -209,6 +223,9 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     let engine = Engine::open_with_providers(cfg, providers)?;
     if let Some(provable_bin) = provable()? {
         engine.set_provable(provable_bin);
+    }
+    if let Some(bwrap_bin) = bwrap()? {
+        engine.set_bwrap(bwrap_bin);
     }
     engine.recover().await?;
     engine.check_accounts();

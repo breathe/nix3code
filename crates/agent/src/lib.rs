@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+pub mod confinement;
+pub use confinement::ConfinementPolicy;
+
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, Lines};
@@ -259,6 +262,8 @@ pub struct StartRequest {
     pub env: Vec<(String, String)>,
     /// Stdio MCP servers to wire into the agent session.
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Optional OS-level process confinement wrapping the spawned provider CLI.
+    pub confinement: Option<ConfinementPolicy>,
 }
 
 /// One live provider session.

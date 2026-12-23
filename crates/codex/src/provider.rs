@@ -3,14 +3,15 @@
 //! Each Codex account gets its own `CODEX_HOME` directory with ambient OpenAI/Codex
 //! credentials stripped so logins never bleed across domains or read `~/.codex` / `~/.t3`.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nc_agent::{
-    AgentSession, AuthStatus, BoxFuture, Error, LoginHandle, ModelInfo, Provider, Result,
-    StartRequest, StartedSession, Transport,
+    AgentSession, AuthStatus, BoxFuture, ConfinementPolicy, Error, LoginHandle, ModelInfo,
+    Provider, Result, StartRequest, StartedSession, Transport, confinement::build_command,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -75,15 +76,19 @@ impl CodexProvider {
         cwd: Option<&Path>,
         config_dir: &Path,
         env: &[(String, String)],
+        confinement: Option<&ConfinementPolicy>,
     ) -> std::io::Result<Transport> {
         assert!(self.codex.is_absolute(), "codex must be an absolute path");
         assert!(
             config_dir.is_absolute(),
             "config_dir must be an absolute path"
         );
-        let mut cmd = Command::new(&self.codex);
-        cmd.args(["app-server", "--stdio", "-c", "thread_unload_delay_secs=0"])
-            .env_clear()
+        let args: Vec<OsString> = ["app-server", "--stdio", "-c", "thread_unload_delay_secs=0"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let mut cmd = build_command(confinement, &self.codex, &args);
+        cmd.env_clear()
             .envs(child_env(env, config_dir))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -153,7 +158,12 @@ impl Provider for CodexProvider {
 
     fn start(&self, req: StartRequest) -> BoxFuture<'_, Result<StartedSession>> {
         Box::pin(async move {
-            let transport = self.spawn_app_server(Some(&req.cwd), &req.config_dir, &req.env)?;
+            let transport = self.spawn_app_server(
+                Some(&req.cwd),
+                &req.config_dir,
+                &req.env,
+                req.confinement.as_ref(),
+            )?;
             let opts = SessionOptions {
                 cwd: req.cwd,
                 add_dirs: req.add_dirs,
@@ -174,7 +184,7 @@ impl Provider for CodexProvider {
         env: &'a [(String, String)],
     ) -> BoxFuture<'a, Result<Option<AuthStatus>>> {
         Box::pin(async move {
-            let transport = self.spawn_app_server(None, config_dir, env)?;
+            let transport = self.spawn_app_server(None, config_dir, env, None)?;
             let status = CodexSession::probe_auth(transport, "nix3code").await?;
             Ok(Some(status))
         })

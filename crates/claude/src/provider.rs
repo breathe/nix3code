@@ -92,6 +92,7 @@ impl Provider for ClaudeProvider {
                 },
                 env: req.env,
                 mcp_servers: req.mcp_servers,
+                confinement: req.confinement,
             };
             let transport = spawn.spawn()?;
             let (session, rx, _init) =

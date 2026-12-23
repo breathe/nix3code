@@ -4,14 +4,15 @@
 //! and `SSH_CONNECTION` set so `agy` stores Google OAuth credentials inside that account
 //! directory instead of sharing a single OS keychain entry across logins.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nc_agent::{
-    AgentSession, AuthStatus, BoxFuture, Error, LoginHandle, ModelInfo, Provider, Result,
-    StartRequest, StartedSession, Transport,
+    AgentSession, AuthStatus, BoxFuture, ConfinementPolicy, Error, LoginHandle, ModelInfo,
+    Provider, Result, StartRequest, StartedSession, Transport, confinement::build_command,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -106,17 +107,22 @@ impl AntigravityProvider {
         add_dirs: &[PathBuf],
         config_dir: &Path,
         env: &[(String, String)],
+        confinement: Option<&ConfinementPolicy>,
     ) -> std::io::Result<Transport> {
         assert!(self.agy.is_absolute(), "agy must be an absolute path");
         assert!(
             config_dir.is_absolute(),
             "config_dir must be an absolute path"
         );
-        let mut cmd = Command::new(&self.agy);
-        cmd.args(["acp", "--stdio", "--disable-telemetry"]);
+        let mut args: Vec<OsString> = ["acp", "--stdio", "--disable-telemetry"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
         for dir in add_dirs {
-            cmd.arg("--add-dir").arg(dir);
+            args.push(OsString::from("--add-dir"));
+            args.push(dir.as_os_str().to_os_string());
         }
+        let mut cmd = build_command(confinement, &self.agy, &args);
         cmd.env_clear()
             .envs(child_env(env, config_dir))
             .stdin(Stdio::piped())
@@ -187,8 +193,13 @@ impl Provider for AntigravityProvider {
 
     fn start(&self, req: StartRequest) -> BoxFuture<'_, Result<StartedSession>> {
         Box::pin(async move {
-            let transport =
-                self.spawn_acp(Some(&req.cwd), &req.add_dirs, &req.config_dir, &req.env)?;
+            let transport = self.spawn_acp(
+                Some(&req.cwd),
+                &req.add_dirs,
+                &req.config_dir,
+                &req.env,
+                req.confinement.as_ref(),
+            )?;
             let opts = SessionOptions {
                 cwd: req.cwd,
                 add_dirs: req.add_dirs,
@@ -210,7 +221,7 @@ impl Provider for AntigravityProvider {
         env: &'a [(String, String)],
     ) -> BoxFuture<'a, Result<Option<AuthStatus>>> {
         Box::pin(async move {
-            let transport = self.spawn_acp(None, &[], config_dir, env)?;
+            let transport = self.spawn_acp(None, &[], config_dir, env, None)?;
             match AcpSession::probe_auth(transport, AUTH_METHOD, "nix3code").await {
                 Ok(()) => Ok(Some(AuthStatus {
                     signed_in: true,

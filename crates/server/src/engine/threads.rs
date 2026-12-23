@@ -999,7 +999,7 @@ impl Engine {
         }
         let base_with_devshell = crate::devshell::merge_env(&self.inner.cfg.env, &devshell);
         let crate::domain::Environment {
-            env,
+            mut env,
             given,
             missing,
             held,
@@ -1008,6 +1008,45 @@ impl Engine {
             // Names and chains only; a credential's content is never read here.
             tracing::info!(thread = %thread.id, domain = %domain.name, ?given, ?missing, "the agent's authorities");
         }
+        let add_dirs: Vec<PathBuf> = thread.add_dirs.iter().map(PathBuf::from).collect();
+        let account_config_dir = PathBuf::from(&account.config_dir);
+        let bwrap = self.inner.bwrap.lock().unwrap().clone();
+        let (policy, cargo_target_dir) = crate::confinement::build_session_policy(
+            &self.inner.cfg.home,
+            &project.id,
+            Path::new(&project.path),
+            &cwd,
+            &add_dirs,
+            &account_config_dir,
+            &self.inner.cfg.env,
+            bwrap,
+        );
+        if !env
+            .iter()
+            .any(|(k, v)| k == "CARGO_TARGET_DIR" && !v.is_empty())
+        {
+            env.push((
+                "CARGO_TARGET_DIR".into(),
+                cargo_target_dir.to_string_lossy().into_owned(),
+            ));
+        }
+        let confinement_ok = {
+            let mut slot = self.inner.confinement_available.lock().unwrap();
+            match *slot {
+                Some(ok) => ok,
+                None => {
+                    let ok = policy.probe_available();
+                    if !ok {
+                        tracing::warn!(
+                            "OS process confinement unavailable in this environment (e.g. nested sandbox); spawning agent unconfined"
+                        );
+                    }
+                    *slot = Some(ok);
+                    ok
+                }
+            }
+        };
+        let confinement = confinement_ok.then_some(policy);
         let permission_mode = if thread.permission_mode == "default" {
             self.inner.cfg.permission_mode.clone()
         } else {
@@ -1029,8 +1068,8 @@ impl Engine {
             .unwrap_or_default();
         let mut req = StartRequest {
             cwd,
-            add_dirs: thread.add_dirs.iter().map(PathBuf::from).collect(),
-            config_dir: PathBuf::from(&account.config_dir),
+            add_dirs,
+            config_dir: account_config_dir,
             session_id: thread.provider_session_id.clone(),
             // `detail` was read before this turn started, so any turn in it reached the provider.
             resume: !detail.turns.is_empty(),
@@ -1038,6 +1077,7 @@ impl Engine {
             permission_mode,
             env,
             mcp_servers,
+            confinement,
         };
         let started = match prov.start(req.clone()).await {
             Err(e) if req.resume => {

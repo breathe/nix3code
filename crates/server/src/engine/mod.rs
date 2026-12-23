@@ -146,6 +146,7 @@ impl Provider for LauncherClaudeProvider {
             },
             env: req.env,
             mcp_servers: req.mcp_servers,
+            confinement: req.confinement,
         };
         let launcher = self.launcher.clone();
         Box::pin(async move {
@@ -388,6 +389,10 @@ pub(super) struct Inner {
     pub(super) session_devshell_fp: Mutex<HashMap<String, Option<String>>>,
     /// Optional test override for the host Provable `status.json` path.
     pub(crate) status_path_override: Mutex<Option<PathBuf>>,
+    /// Optional server-pinned `bwrap` binary path on Linux for OS confinement.
+    pub(crate) bwrap: Mutex<Option<PathBuf>>,
+    /// Cached probe of whether OS process confinement is usable in this environment.
+    pub(crate) confinement_available: Mutex<Option<bool>>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -446,6 +451,8 @@ impl Engine {
                 devshell: crate::devshell::DevShellResolver::default(),
                 session_devshell_fp: Mutex::default(),
                 status_path_override: Mutex::default(),
+                bwrap: Mutex::default(),
+                confinement_available: Mutex::default(),
             }),
         };
         // The queue runner: when a thread goes idle, its oldest queued message starts a turn.
@@ -494,6 +501,12 @@ impl Engine {
     /// via `provable shell-env --flake <dir> --format posix`.
     pub fn set_provable(&self, path: PathBuf) {
         self.inner.devshell.set_provable(path);
+    }
+
+    /// Configure the pinned `bwrap` binary used on Linux for OS-level agent process confinement.
+    pub fn set_bwrap(&self, path: PathBuf) {
+        *self.inner.bwrap.lock().unwrap() = Some(path);
+        *self.inner.confinement_available.lock().unwrap() = None;
     }
 
     /// End the turns a previous process left running, and continue them where allowed.

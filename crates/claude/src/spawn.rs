@@ -1,9 +1,10 @@
 //! How a `claude` process is started: flags, environment, account directory.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use nc_agent::McpServerConfig;
+use nc_agent::{ConfinementPolicy, McpServerConfig, confinement::build_command};
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
@@ -34,6 +35,8 @@ pub struct SpawnConfig {
     pub env: Vec<(String, String)>,
     /// Stdio MCP servers passed via `--strict-mcp-config --mcp-config`.
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Optional OS-level process confinement wrapping the spawned `claude` CLI.
+    pub confinement: Option<ConfinementPolicy>,
 }
 
 fn mcp_config_json(servers: &[McpServerConfig]) -> String {
@@ -64,8 +67,7 @@ impl SpawnConfig {
             "config_dir must be an absolute path"
         );
         let mcp_json = mcp_config_json(&self.mcp_servers);
-        let mut cmd = Command::new(&self.claude);
-        cmd.args([
+        let mut args: Vec<OsString> = [
             "--output-format",
             "stream-json",
             "--verbose",
@@ -83,14 +85,25 @@ impl SpawnConfig {
             "--strict-mcp-config",
             "--mcp-config",
             &mcp_json,
-        ]);
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
         for dir in &self.add_dirs {
-            cmd.arg("--add-dir").arg(dir);
+            args.push(OsString::from("--add-dir"));
+            args.push(dir.as_os_str().to_os_string());
         }
         match &self.start {
-            Start::New { session_id } => cmd.args(["--session-id", session_id]),
-            Start::Resume { session_id } => cmd.args(["--resume", session_id]),
-        };
+            Start::New { session_id } => {
+                args.push(OsString::from("--session-id"));
+                args.push(OsString::from(session_id));
+            }
+            Start::Resume { session_id } => {
+                args.push(OsString::from("--resume"));
+                args.push(OsString::from(session_id));
+            }
+        }
+        let mut cmd = build_command(self.confinement.as_ref(), &self.claude, &args);
         cmd.env_clear()
             .envs(child_env(&self.env))
             .env("CLAUDE_CONFIG_DIR", &self.config_dir)
@@ -170,6 +183,7 @@ mod tests {
                 args: vec!["mcp-bridge".into()],
                 env: vec![("NIX3CODE_MCP_CREDS".into(), "/tmp/creds.json".into())],
             }],
+            confinement: None,
         };
         let cmd = cfg.command();
         let std = cmd.as_std();

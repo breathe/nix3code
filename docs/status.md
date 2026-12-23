@@ -21,13 +21,14 @@ shrink to nothing.
   override via `thread/approveGuardianDeniedAction`).
 - **Server-managed Nix devShell, confinement & high-authority MCP grants.** Part 1 (cached
   host-side `provable shell-env` resolution, automatic re-observation across turns and PTYs,
-  protected-key/domain-isolation ordering) and Part 2a (host-side git hook/fsmonitor
-  hardening, flake `host`/`network`/`borrows` declaration-diff checks against the last
-  admitted commit, commit-pinned `provable_admit` and `provable_prove` MCP boundary tools
-  with clean host env, and live-checked SQLite revocable scoped grants + `nix3code grants`
-  CLI) are live. Still missing (Part 2b): OS-level process confinement around the Nix-aware
-  shell (macOS Seatbelt / Linux Landlock-namespaces keeping `.provable/` and `.git/config`
-  out of agent write reach).
+  protected-key/domain-isolation ordering), Part 2a (host-side git hook/fsmonitor hardening,
+  flake `host`/`network`/`borrows` declaration-diff checks against the last admitted commit,
+  commit-pinned `provable_admit` and `provable_prove` MCP boundary tools with clean host env,
+  and live-checked SQLite revocable scoped grants + `nix3code grants` CLI), and Part 2b
+  (zero-`unsafe` OS process confinement via macOS Seatbelt `sandbox-exec` and Linux
+  `bubblewrap` keeping `.provable/`, `~/.cache/provable`, `~/.config/provable`, `.git/config`,
+  `.git/hooks`, and server state out of agent write reach while preserving full Unix tools and
+  isolated per-project `CARGO_TARGET_DIR`) are live.
 
 ## Daily-driver capabilities
 
