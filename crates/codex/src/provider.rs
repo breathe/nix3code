@@ -87,7 +87,7 @@ impl CodexProvider {
             .into_iter()
             .map(OsString::from)
             .collect();
-        let mut cmd = build_command(confinement, &self.codex, &args);
+        let mut cmd = build_command(confinement, &self.codex, &args)?;
         cmd.env_clear()
             .envs(child_env(env, config_dir))
             .stdin(Stdio::piped())
@@ -172,6 +172,11 @@ impl Provider for CodexProvider {
                 resume_session_id: req.resume.then_some(req.session_id),
                 client_name: "nix3code".into(),
                 mcp_servers: req.mcp_servers,
+                // macOS Seatbelt cannot be nested: when nix3code confines codex externally,
+                // tell Codex to use `externalSandbox` on turns so it does not invoke a nested
+                // `sandbox-exec` (which macOS fails with exit 71) while preserving approvalPolicy
+                // and approvalsReviewer (`user` / `auto_review`).
+                externally_confined: cfg!(target_os = "macos") && req.confinement.is_some(),
             };
             let (session, rx) = CodexSession::start(transport, opts, None).await?;
             Ok((Arc::new(session) as Arc<dyn AgentSession>, rx))

@@ -13,4 +13,4 @@ pub mod provable_ops;
 pub mod tailnet;
 pub mod testkit;
 
-pub use engine::{Config, Engine, Error, Launcher, ProcessLauncher, Push};
+pub use engine::{Config, ConfinementMode, Engine, Error, Launcher, ProcessLauncher, Push};

@@ -326,6 +326,10 @@ pub mod ops {
     pub struct CatalogReply {
         pub host: String,
         pub providers: Vec<Provider>,
+        /// Active OS confinement boundary for agent CLIs on this host
+        /// (`"macos-seatbelt"`, `"linux-bwrap"`, or `"unconfined"`).
+        #[serde(default)]
+        pub confinement: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -775,7 +779,7 @@ pub mod ops {
         pub met: bool,
         pub said: String,
         #[serde(default)]
-        pub confined: Option<bool>,
+        pub confined: Option<String>,
         #[serde(default)]
         pub signed_by: Option<String>,
         #[serde(default)]

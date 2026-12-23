@@ -152,8 +152,9 @@ impl ConfinementPolicy {
     }
 
     /// Build `bwrap` (`bubblewrap`) arguments enforcing this policy on Linux.
-    /// Existing denied paths are overlaid with `--ro-bind` before re-binding `allow_write_dirs`
-    /// read-write with `--bind`.
+    /// Existing `deny_unlink_dirs` (`.git` dirs) are bound as mountpoints first so they cannot
+    /// be renamed or unlinked (`EBUSY`), then existing denied paths are overlaid with
+    /// `--ro-bind`, and finally `allow_write_dirs` are re-bound writable with `--bind`.
     pub fn bwrap_args(&self, program: &Path, args: &[OsString]) -> Vec<OsString> {
         let mut out: Vec<OsString> = vec![
             "--die-with-parent".into(),
@@ -161,6 +162,21 @@ impl ConfinementPolicy {
             "/".into(),
             "/".into(),
         ];
+
+        let mut pinned_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for p in &self.deny_unlink_dirs {
+            if p.is_dir() {
+                pinned_dirs.insert(p.clone());
+                if let Ok(c) = std::fs::canonicalize(p) {
+                    pinned_dirs.insert(c);
+                }
+            }
+        }
+        for p in pinned_dirs {
+            out.push("--bind".into());
+            out.push(p.as_os_str().to_os_string());
+            out.push(p.as_os_str().to_os_string());
+        }
 
         let mut ro_paths: BTreeSet<PathBuf> = BTreeSet::new();
         for p in self
@@ -202,6 +218,17 @@ impl ConfinementPolicy {
         out
     }
 
+    /// Protected paths that do not exist on disk yet and therefore cannot be overlaid with
+    /// `bwrap --ro-bind` on Linux.
+    pub fn missing_linux_paths(&self) -> Vec<PathBuf> {
+        self.deny_write_dirs
+            .iter()
+            .chain(self.deny_write_files.iter())
+            .filter(|p| !p.exists())
+            .cloned()
+            .collect()
+    }
+
     /// Locate a usable `bwrap` binary on Linux.
     pub fn resolve_bwrap(&self) -> Option<PathBuf> {
         if let Some(p) = &self.bwrap
@@ -222,96 +249,157 @@ impl ConfinementPolicy {
         None
     }
 
-    /// Check whether OS-level confinement is available in this runtime environment.
-    /// Returns `false` inside nested sandboxes (e.g. `provable` check sandboxes) where the
-    /// kernel forbids nested `sandbox-exec` or unprivileged user namespaces.
-    pub fn probe_available(&self) -> bool {
+    /// Name of the OS confinement backend used on this platform.
+    pub fn backend_name() -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "macos-seatbelt"
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "linux-bwrap"
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            "unsupported"
+        }
+    }
+
+    /// Probe whether OS-level confinement is usable in this runtime environment, returning
+    /// an actionable error naming the backend and failure reason when unavailable.
+    pub fn probe(&self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
             let sb = Path::new("/usr/bin/sandbox-exec");
             if !sb.is_file() {
-                return false;
+                return Err(format!("macos-seatbelt: {} not found", sb.display()));
             }
-            std::process::Command::new(sb)
+            let out = std::process::Command::new(sb)
                 .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("macos-seatbelt: failed to run {}: {e}", sb.display()))?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(format!(
+                    "macos-seatbelt probe failed (exit {:?}): {}",
+                    out.status.code(),
+                    if stderr.is_empty() {
+                        "sandbox_apply denied (possible nested sandbox)"
+                    } else {
+                        &stderr
+                    }
+                ))
+            }
         }
         #[cfg(target_os = "linux")]
         {
-            let Some(bwrap) = self.resolve_bwrap() else {
-                return false;
-            };
-            std::process::Command::new(bwrap)
+            let bwrap = self.resolve_bwrap().ok_or_else(|| {
+                "linux-bwrap: bwrap binary not found (set NIX3CODE_BWRAP or use the Nix package)"
+                    .to_owned()
+            })?;
+            let out = std::process::Command::new(&bwrap)
                 .args(["--ro-bind", "/", "/", "--", "/bin/sh", "-c", "exit 0"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("linux-bwrap: failed to run {}: {e}", bwrap.display()))?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(format!(
+                    "linux-bwrap probe failed using {} (exit {:?}): {}",
+                    bwrap.display(),
+                    out.status.code(),
+                    if stderr.is_empty() {
+                        "unprivileged user namespaces unavailable or blocked"
+                    } else {
+                        &stderr
+                    }
+                ))
+            }
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            false
+            Err("OS process confinement is not implemented for this platform".into())
         }
     }
 
+    /// Check whether OS-level confinement is available in this runtime environment.
+    pub fn probe_available(&self) -> bool {
+        self.probe().is_ok()
+    }
+
     /// Build a [`tokio::process::Command`] wrapped in this OS confinement policy.
-    /// Callers configure `.env_clear()`, `.envs(...)`, `.current_dir(...)`, stdio, and
-    /// `.process_group(0)` on the returned `Command`.
-    pub fn command(&self, program: &Path, args: &[OsString]) -> Command {
+    /// Fails closed (returns `Err`) if confinement was requested but the platform backend
+    /// cannot be constructed — never silently downgrading to an unconfined launch.
+    pub fn command(&self, program: &Path, args: &[OsString]) -> std::io::Result<Command> {
         if self.is_empty() {
-            let mut cmd = Command::new(program);
-            cmd.args(args);
-            return cmd;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "confinement policy is empty; refusing unconfined launch",
+            ));
         }
 
         #[cfg(target_os = "macos")]
         {
-            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            let sb = Path::new("/usr/bin/sandbox-exec");
+            if !sb.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("macos-seatbelt: {} not found", sb.display()),
+                ));
+            }
+            let mut cmd = Command::new(sb);
             cmd.arg("-p")
                 .arg(self.seatbelt_profile())
                 .arg(program)
                 .args(args);
-            cmd
+            Ok(cmd)
         }
 
         #[cfg(target_os = "linux")]
         {
-            if let Some(bwrap) = self.resolve_bwrap() {
-                let mut cmd = Command::new(bwrap);
-                cmd.args(self.bwrap_args(program, args));
-                return cmd;
-            }
-            let mut cmd = Command::new(program);
-            cmd.args(args);
-            cmd
+            let bwrap = self.resolve_bwrap().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "linux-bwrap: bwrap binary not found (set NIX3CODE_BWRAP or use the Nix package)",
+                )
+            })?;
+            let mut cmd = Command::new(bwrap);
+            cmd.args(self.bwrap_args(program, args));
+            Ok(cmd)
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let mut cmd = Command::new(program);
-            cmd.args(args);
-            cmd
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "OS process confinement is not implemented for this platform",
+            ))
         }
     }
 }
 
-/// Build either a confined or unconfined [`Command`] depending on `confinement`.
+/// Build either a confined or explicitly unconfined [`Command`] depending on `confinement`.
+/// Never silently falls back from `Some(policy)` to unconfined execution.
 pub fn build_command(
     confinement: Option<&ConfinementPolicy>,
     program: &Path,
     args: &[OsString],
-) -> Command {
+) -> std::io::Result<Command> {
     match confinement {
         Some(policy) => policy.command(program, args),
         None => {
             let mut cmd = Command::new(program);
             cmd.args(args);
-            cmd
+            Ok(cmd)
         }
     }
 }
@@ -369,27 +457,43 @@ mod tests {
         let tmp = Scratch::new("bwrap-args");
         let home = tmp.0.join("nix3code");
         let acct = home.join("accounts/a1");
+        let git_dir = tmp.0.join("repo/.git");
         let prov = tmp.0.join("repo/.provable");
         std::fs::create_dir_all(&acct).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
         std::fs::create_dir_all(&prov).unwrap();
+        let git_cfg = git_dir.join("config");
+        std::fs::write(&git_cfg, "[core]\n").unwrap();
 
         let policy = ConfinementPolicy {
             deny_write_dirs: vec![prov.clone(), home.clone()],
-            deny_write_files: vec![],
-            deny_unlink_dirs: vec![],
+            deny_write_files: vec![git_cfg.clone(), tmp.0.join("repo/.provable-missing")],
+            deny_unlink_dirs: vec![git_dir.clone()],
             allow_write_dirs: vec![acct.clone()],
             bwrap: Some(PathBuf::from("/usr/bin/bwrap")),
         };
+        assert_eq!(
+            policy.missing_linux_paths(),
+            vec![tmp.0.join("repo/.provable-missing")]
+        );
         let args = policy.bwrap_args(Path::new("/bin/sh"), &[OsString::from("-c")]);
         let strs: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        let first_bind_idx = strs.iter().position(|s| s == "--bind").unwrap();
         let ro_idx = strs.iter().position(|s| s == "--ro-bind").unwrap();
-        let rw_idx = strs.iter().position(|s| s == "--bind").unwrap();
+        let last_bind_idx = strs.iter().rposition(|s| s == "--bind").unwrap();
         let sep_idx = strs.iter().position(|s| s == "--").unwrap();
-        assert!(ro_idx < rw_idx);
-        assert!(rw_idx < sep_idx);
+        assert!(
+            first_bind_idx < ro_idx,
+            "deny_unlink_dirs must be bound as mountpoints before --ro-bind"
+        );
+        assert!(
+            ro_idx < last_bind_idx,
+            "allow_write_dirs must be re-bound after --ro-bind"
+        );
+        assert!(last_bind_idx < sep_idx);
         assert_eq!(strs[sep_idx + 1], "/bin/sh");
     }
 
@@ -467,15 +571,26 @@ mod tests {
             },
         );
 
-        let mut cmd = policy.command(
-            Path::new("/bin/sh"),
-            &[OsString::from("-c"), OsString::from(script)],
-        );
+        let mut cmd = policy
+            .command(
+                Path::new("/bin/sh"),
+                &[OsString::from("-c"), OsString::from(script)],
+            )
+            .expect("confined command builds");
         let status = cmd.status().await.unwrap();
         assert!(
             status.success(),
             "live confinement check failed with code {:?}",
             status.code()
         );
+    }
+
+    #[test]
+    fn empty_policy_refuses_silent_unconfined_command_construction() {
+        let policy = ConfinementPolicy::default();
+        let err = policy
+            .command(Path::new("/bin/sh"), &[])
+            .expect_err("empty policy must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

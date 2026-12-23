@@ -1030,23 +1030,39 @@ impl Engine {
                 cargo_target_dir.to_string_lossy().into_owned(),
             ));
         }
-        let confinement_ok = {
-            let mut slot = self.inner.confinement_available.lock().unwrap();
-            match *slot {
-                Some(ok) => ok,
-                None => {
-                    let ok = policy.probe_available();
-                    if !ok {
-                        tracing::warn!(
-                            "OS process confinement unavailable in this environment (e.g. nested sandbox); spawning agent unconfined"
+        let confinement_mode = *self.inner.confinement_mode.lock().unwrap();
+        let confinement = match confinement_mode {
+            super::ConfinementMode::Required => {
+                let probe_res = {
+                    let mut slot = self.inner.confinement_probe.lock().unwrap();
+                    match slot.as_ref() {
+                        Some(res) => res.clone(),
+                        None => {
+                            let res = policy.probe();
+                            *slot = Some(res.clone());
+                            res
+                        }
+                    }
+                };
+                if let Err(reason) = probe_res {
+                    return Err(Error::Invalid(format!(
+                        "OS process confinement is required but unavailable ({reason}). Fix the host sandbox environment or explicitly start `nix3code serve --allow-unconfined` if you accept unconfined agent execution."
+                    )));
+                }
+                if cfg!(target_os = "linux") {
+                    let missing = policy.missing_linux_paths();
+                    if !missing.is_empty() {
+                        tracing::debug!(
+                            thread = %thread.id,
+                            ?missing,
+                            "linux bwrap confinement: non-existent protected paths cannot be overlaid until created"
                         );
                     }
-                    *slot = Some(ok);
-                    ok
                 }
+                Some(policy)
             }
+            super::ConfinementMode::Disabled => None,
         };
-        let confinement = confinement_ok.then_some(policy);
         let permission_mode = if thread.permission_mode == "default" {
             self.inner.cfg.permission_mode.clone()
         } else {

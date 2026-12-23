@@ -95,6 +95,7 @@ fn default_opts() -> SessionOptions {
         resume_session_id: None,
         client_name: "nix3code".into(),
         mcp_servers: vec![],
+        externally_confined: false,
     }
 }
 
@@ -1111,6 +1112,48 @@ async fn approve_guardian_denied_action_sends_rpc_with_guardian_event() {
     let params = captured_override.lock().unwrap().clone().unwrap();
     assert_eq!(params["threadId"], "thr-override-1");
     assert_eq!(params["event"]["id"], "rev-deny-42");
+
+    session.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn externally_confined_codex_sends_external_sandbox_policy_on_turns() {
+    let (transport, mut peer) = FakePeer::pair();
+    let captured_turn: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let slot = captured_turn.clone();
+
+    let server = tokio::spawn(async move {
+        let start = peer.handshake("thr-ext-sb").await;
+        assert_eq!(start["params"]["approvalsReviewer"], "auto_review");
+        assert_eq!(start["params"]["approvalPolicy"], "on-request");
+
+        let turn = peer.recv().await;
+        assert_eq!(turn["method"], "turn/start");
+        *slot.lock().unwrap() = Some(turn["params"].clone());
+        peer.send(json!({
+            "id": turn["id"],
+            "result": { "turn": { "id": "t1", "status": "inProgress", "items": [], "error": null } }
+        }))
+        .await;
+        peer.send(json!({
+            "method": "turn/completed",
+            "params": { "threadId": "thr-ext-sb", "turn": { "id": "t1", "status": "completed", "items": [], "error": null } }
+        }))
+        .await;
+    });
+
+    let mut opts = default_opts();
+    opts.permission_mode = "auto".into();
+    opts.externally_confined = true;
+    let (session, mut rx) = CodexSession::start(transport, opts, None).await.unwrap();
+    session.send("run cargo check").await.unwrap();
+    let _ = collect_until_turn_end(&mut rx).await;
+
+    let params = captured_turn.lock().unwrap().clone().unwrap();
+    assert_eq!(params["sandboxPolicy"]["type"], "externalSandbox");
+    assert_eq!(params["sandboxPolicy"]["networkAccess"], "enabled");
+    assert_eq!(params["approvalsReviewer"], "auto_review");
 
     session.close().await;
     server.await.unwrap();

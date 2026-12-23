@@ -477,8 +477,10 @@ struct RawRequirement {
 
 #[derive(Deserialize)]
 struct RawPass {
+    /// How the check run was confined (`"provable"`, `"inherited"`, `"none"`), or absent/null
+    /// for remote passes and host checks (`provable.evidence.v1`).
     #[serde(default)]
-    confined: Option<bool>,
+    confined: Option<String>,
     #[serde(default)]
     signed_by: Option<String>,
     #[serde(default)]
@@ -845,7 +847,7 @@ mod tests {
                         "met": true,
                         "said": "signed pass from max-framework",
                         "pass": {
-                            "confined": true,
+                            "confined": "provable",
                             "signed_by": "mldsa65 g0WV...",
                             "run": "run-123",
                             "newest_failed": false
@@ -861,7 +863,7 @@ mod tests {
         assert!(ch.signed);
         assert_eq!(ch.signed_by, vec!["ed25519 AAA", "mldsa65 BBB"]);
         assert_eq!(parsed.requirements.len(), 1);
-        assert_eq!(parsed.requirements[0].confined, Some(true));
+        assert_eq!(parsed.requirements[0].confined.as_deref(), Some("provable"));
         assert_eq!(
             parsed.requirements[0].signed_by.as_deref(),
             Some("mldsa65 g0WV...")
@@ -872,6 +874,57 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("provable.evidence.v99"));
+    }
+
+    #[test]
+    fn sanitized_producer_fixtures_parse_all_optional_and_confined_variants() {
+        let status_bytes = include_bytes!("../fixtures/evidence/status.v4.json");
+        let status = parse_status_json(status_bytes).unwrap();
+        assert_eq!(status.schema, STATUS_SCHEMA);
+        assert_eq!(status.level, "attention");
+        assert_eq!(status.deploying.len(), 2);
+        assert_eq!(
+            status.deploying[1].waiting_why.as_deref(),
+            Some("device unavailable")
+        );
+        assert_eq!(status.repositories[0].checks_ok, 2);
+
+        let change_bytes = include_bytes!("../fixtures/evidence/change.v2.json");
+        let change = parse_change_json("/repos/nix-code", change_bytes).unwrap();
+        assert_eq!(change.schema, CHANGE_SCHEMA);
+        assert_eq!(change.stands, "waiting");
+        assert_eq!(change.stages[2].state, "not_seen");
+        assert!(change.stages[2].parts.is_empty());
+        let deploy_states: Vec<&str> = change.stages[3]
+            .parts
+            .iter()
+            .map(|p| p.state.as_str())
+            .collect();
+        assert_eq!(deploy_states, vec!["done", "waiting", "held", "unread"]);
+
+        let evidence_bytes = include_bytes!("../fixtures/evidence/evidence.v1.json");
+        let ev = parse_evidence_json("/repos/nix-code", evidence_bytes).unwrap();
+        assert_eq!(ev.schema, EVIDENCE_SCHEMA);
+        assert!(ev.complete);
+        assert!(ev.admitted);
+        assert!(!ev.require_confined);
+        assert_eq!(ev.channel.as_ref().unwrap().signed_by.len(), 2);
+        let confined_vals: Vec<Option<&str>> = ev
+            .requirements
+            .iter()
+            .map(|r| r.confined.as_deref())
+            .collect();
+        assert_eq!(
+            confined_vals,
+            vec![
+                Some("provable"),
+                Some("inherited"),
+                Some("none"),
+                None,
+                None,
+                None,
+            ]
+        );
     }
 
     struct ScratchDir(PathBuf);
@@ -938,7 +991,7 @@ case "$2" in
     exit 1
     ;;
   evidence)
-    echo '{"schema":"provable.evidence.v1","complete":true,"gaps":[],"chain":{"target":"main","commit":"abc123","admitted":true,"require_confined":true,"channel":{"signed":true,"signed_by":["ed25519 K1"]},"requirements":[{"name":"check-a","met":true,"said":"passed","pass":{"confined":true}}]}}'
+    echo '{"schema":"provable.evidence.v1","complete":true,"gaps":[],"chain":{"target":"main","commit":"abc123","admitted":true,"require_confined":true,"channel":{"signed":true,"signed_by":["ed25519 K1"]},"requirements":[{"name":"check-a","met":true,"said":"passed","pass":{"confined":"provable"}}]}}'
     exit 0
     ;;
   *)

@@ -17,16 +17,42 @@ fn env_nonempty<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 fn protect_git_dir(git_dir: &Path, policy: &mut ConfinementPolicy) {
+    let hooks = git_dir.join("hooks");
+    // Ensure `.git/hooks` exists inside the git metadata dir (invisible to `git status`) so
+    // Linux `bwrap --ro-bind` can always overlay it read-only even on minimal repos.
+    if git_dir.is_dir() && !hooks.exists() {
+        let _ = std::fs::create_dir_all(&hooks);
+    }
     policy.deny_write_files.push(git_dir.join("config"));
     policy.deny_write_files.push(git_dir.join("config.lock"));
-    policy.deny_write_dirs.push(git_dir.join("hooks"));
+    policy.deny_write_dirs.push(hooks);
     policy.deny_unlink_dirs.push(git_dir.to_path_buf());
+}
+
+fn gitignore_ignores_provable(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(".gitignore")).is_ok_and(|text| {
+        text.lines().any(|line| {
+            let trimmed = line.trim().trim_start_matches('/').trim_end_matches('/');
+            trimmed == ".provable"
+        })
+    })
 }
 
 /// Inspect `<dir>/.git` (whether a normal git directory or a worktree `gitdir:` file) and
 /// protect its config, hooks, and commondir from agent writes.
 fn protect_workspace(dir: &Path, policy: &mut ConfinementPolicy) {
-    policy.deny_write_dirs.push(dir.join(".provable"));
+    let provable_dir = dir.join(".provable");
+    // On Linux, `bwrap --ro-bind` requires an existing mountpoint. If the repo already ignores
+    // `.provable` in `.gitignore` and has a `flake.nix`, pre-create `.provable` cleanly (without
+    // dirtying `git status`) so `bwrap` locks it read-only immediately.
+    if cfg!(target_os = "linux")
+        && !provable_dir.exists()
+        && dir.join("flake.nix").is_file()
+        && gitignore_ignores_provable(dir)
+    {
+        let _ = std::fs::create_dir_all(&provable_dir);
+    }
+    policy.deny_write_dirs.push(provable_dir);
 
     let dot_git = dir.join(".git");
     if dot_git.is_dir() {
@@ -97,6 +123,12 @@ pub fn build_session_policy(
     if let Ok(status_file) = crate::evidence::locate_status_file(host_env)
         && let Some(cache_dir) = status_file.parent()
     {
+        if cfg!(target_os = "linux")
+            && !cache_dir.exists()
+            && cache_dir.parent().is_some_and(Path::is_dir)
+        {
+            let _ = std::fs::create_dir_all(cache_dir);
+        }
         policy.deny_write_dirs.push(cache_dir.to_path_buf());
     }
     if let Some(cfg_dir) = env_nonempty(host_env, "XDG_CONFIG_HOME")
@@ -105,6 +137,12 @@ pub fn build_session_policy(
             env_nonempty(host_env, "HOME").map(|h| PathBuf::from(h).join(".config/provable"))
         })
     {
+        if cfg!(target_os = "linux")
+            && !cfg_dir.exists()
+            && cfg_dir.parent().is_some_and(Path::is_dir)
+        {
+            let _ = std::fs::create_dir_all(&cfg_dir);
+        }
         policy.deny_write_dirs.push(cfg_dir);
     }
 
@@ -193,5 +231,43 @@ mod tests {
         assert!(policy.allow_write_dirs.contains(&acct));
         assert!(policy.allow_write_dirs.contains(&cargo_target));
         assert!(cargo_target.is_dir());
+    }
+
+    #[tokio::test]
+    async fn required_confinement_fails_closed_when_probe_fails_and_catalog_reports_boundary() {
+        let tmp = Scratch::new();
+        let repo = tmp.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let cfg = crate::Config {
+            home: tmp.0.join("home"),
+            claude: PathBuf::from("/usr/bin/false"),
+            git: PathBuf::from("git"),
+            env: vec![("HOME".into(), tmp.0.to_string_lossy().into_owned())],
+            permission_mode: "default".into(),
+            interrupt_grace: std::time::Duration::from_secs(1),
+        };
+        let engine = crate::Engine::open(cfg, std::sync::Arc::new(crate::ProcessLauncher)).unwrap();
+        assert_eq!(engine.catalog().confinement, "unconfined");
+
+        engine.set_confinement_mode(crate::ConfinementMode::Required);
+        assert_eq!(
+            engine.catalog().confinement,
+            nc_agent::ConfinementPolicy::backend_name()
+        );
+        // Simulate an unavailable OS confinement backend (e.g. broken sandbox-exec or blocked userns).
+        *engine.inner.confinement_probe.lock().unwrap() =
+            Some(Err("simulated probe failure".into()));
+
+        let acct = engine.add_account("work", None).unwrap();
+        let proj = engine.add_project(&repo, "repo").unwrap();
+        let thread = engine.create_thread(&proj, &acct, "test", "haiku").unwrap();
+        let err = engine.send(&thread, "hello").await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("OS process confinement is required but unavailable"),
+            "unexpected error: {msg}"
+        );
+        assert!(msg.contains("simulated probe failure"));
+        assert!(msg.contains("--allow-unconfined"));
     }
 }

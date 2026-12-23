@@ -803,6 +803,7 @@ impl From<view::AuthorityStateView> for AuthorityStateView {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct CatalogView {
     pub host: String,
+    pub confinement: String,
     pub providers: Vec<ProviderView>,
 }
 
@@ -810,6 +811,7 @@ impl From<view::CatalogView> for CatalogView {
     fn from(v: view::CatalogView) -> Self {
         CatalogView {
             host: v.host,
+            confinement: v.confinement,
             providers: v.providers.into_iter().map(Into::into).collect(),
         }
     }
@@ -1896,7 +1898,7 @@ pub struct RequirementView {
     pub name: String,
     pub met: bool,
     pub said: String,
-    pub confined: Option<bool>,
+    pub confined: Option<String>,
     pub signed_by: Option<String>,
     pub run: Option<String>,
     pub newest_failed: Option<bool>,

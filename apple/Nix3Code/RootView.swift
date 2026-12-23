@@ -344,6 +344,12 @@ struct HostListContent: View {
                     Circle().fill(color(host.connection.state)).frame(width: 7, height: 7)
                     Text(host.name).font(.callout).lineLimit(1)
                     Spacer(minLength: 4)
+                    if let conf = host.catalog?.confinement, !conf.isEmpty {
+                        Text(conf == "unconfined" ? "UNCONFINED" : conf)
+                            .font(.caption2)
+                            .foregroundStyle(conf == "unconfined" ? .red : .secondary)
+                            .lineLimit(1)
+                    }
                     Text(label(host.connection)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 .help(host.address)

@@ -25,7 +25,7 @@ use nc_claude::ClaudeProvider;
 use nc_codex::CodexProvider;
 use nc_server::listener::{self, Server};
 use nc_server::tailnet::{Identify, LocalApi};
-use nc_server::{Config, Engine};
+use nc_server::{Config, ConfinementMode, Engine};
 use nc_store::Store;
 use nc_trust::{Authority, Verifier, unix_now};
 
@@ -62,7 +62,7 @@ async fn main() {
         ["mcp-bridge"] => nc_server::mcp::run_bridge().await,
         _ => {
             eprintln!(
-                "usage: nix3code serve [--port N] [--owner LOGIN] | devices list | devices approve <code> | devices revoke <key> | grants list | grants revoke <id> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
+                "usage: nix3code serve [--port N] [--owner LOGIN] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants list | grants revoke <id> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
             );
             std::process::exit(2);
         }
@@ -179,12 +179,26 @@ fn now_ms() -> i64 {
 async fn serve(rest: &[&str]) -> Result<(), Error> {
     let mut port = DEFAULT_PORT;
     let mut owner_arg = None;
+    let mut allow_unconfined = false;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
-        match (*a, it.next()) {
-            ("--port", Some(p)) => port = p.parse()?,
-            ("--owner", Some(o)) => owner_arg = Some(o.to_string()),
-            _ => return Err("serve takes --port N and --owner LOGIN".into()),
+        match *a {
+            "--port" => {
+                let p = it.next().ok_or("--port requires a value")?;
+                port = p.parse()?;
+            }
+            "--owner" => {
+                let o = it.next().ok_or("--owner requires a value")?;
+                owner_arg = Some(o.to_string());
+            }
+            "--allow-unconfined" => {
+                allow_unconfined = true;
+            }
+            _ => {
+                return Err(
+                    "serve takes --port N, --owner LOGIN, and optional --allow-unconfined".into(),
+                );
+            }
         }
     }
     let home = home();
@@ -226,6 +240,12 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     }
     if let Some(bwrap_bin) = bwrap()? {
         engine.set_bwrap(bwrap_bin);
+    }
+    if allow_unconfined {
+        tracing::warn!(
+            "starting nix3code with --allow-unconfined: agent CLIs will NOT be OS-confined"
+        );
+        engine.set_confinement_mode(ConfinementMode::Disabled);
     }
     engine.recover().await?;
     engine.check_accounts();

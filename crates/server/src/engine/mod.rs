@@ -225,6 +225,15 @@ impl Provider for LauncherClaudeProvider {
     }
 }
 
+/// Whether OS-level process confinement is required when launching real agent CLIs.
+/// Production (`nix3code serve`) defaults to [`ConfinementMode::Required`] and fails closed
+/// if the OS confinement backend cannot run — never silently downgrading to unconfined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinementMode {
+    Required,
+    Disabled,
+}
+
 #[derive(Clone)]
 pub struct Config {
     /// nix3code's home: the database and the account directories live here.
@@ -391,8 +400,10 @@ pub(super) struct Inner {
     pub(crate) status_path_override: Mutex<Option<PathBuf>>,
     /// Optional server-pinned `bwrap` binary path on Linux for OS confinement.
     pub(crate) bwrap: Mutex<Option<PathBuf>>,
-    /// Cached probe of whether OS process confinement is usable in this environment.
-    pub(crate) confinement_available: Mutex<Option<bool>>,
+    /// Whether OS process confinement is required (fail-closed) or explicitly disabled.
+    pub(crate) confinement_mode: Mutex<ConfinementMode>,
+    /// Cached probe result of whether OS process confinement is usable in this environment.
+    pub(crate) confinement_probe: Mutex<Option<std::result::Result<(), String>>>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -409,13 +420,15 @@ pub(crate) fn new_id() -> String {
 impl Engine {
     /// Open the store under `cfg.home` with a single Claude provider backed by `launcher`.
     /// Call [`Engine::recover`] next. Needs a tokio runtime: it starts the task that runs
-    /// queued messages.
+    /// queued messages. Uses [`ConfinementMode::Disabled`] because callers pass a test `Launcher`.
     pub fn open(cfg: Config, launcher: Arc<dyn Launcher>) -> Result<Engine> {
         let claude: Arc<dyn Provider> = Arc::new(LauncherClaudeProvider {
             cfg: cfg.clone(),
             launcher,
         });
-        Self::open_with_providers(cfg, vec![claude])
+        let engine = Self::open_with_providers(cfg, vec![claude])?;
+        engine.set_confinement_mode(ConfinementMode::Disabled);
+        Ok(engine)
     }
 
     /// Open the store under `cfg.home` with the given set of coding-agent providers.
@@ -452,7 +465,8 @@ impl Engine {
                 session_devshell_fp: Mutex::default(),
                 status_path_override: Mutex::default(),
                 bwrap: Mutex::default(),
-                confinement_available: Mutex::default(),
+                confinement_mode: Mutex::new(ConfinementMode::Required),
+                confinement_probe: Mutex::default(),
             }),
         };
         // The queue runner: when a thread goes idle, its oldest queued message starts a turn.
@@ -506,7 +520,23 @@ impl Engine {
     /// Configure the pinned `bwrap` binary used on Linux for OS-level agent process confinement.
     pub fn set_bwrap(&self, path: PathBuf) {
         *self.inner.bwrap.lock().unwrap() = Some(path);
-        *self.inner.confinement_available.lock().unwrap() = None;
+        *self.inner.confinement_probe.lock().unwrap() = None;
+    }
+
+    /// Explicitly set whether OS process confinement is required (fail-closed) or disabled.
+    /// Production defaults to [`ConfinementMode::Required`].
+    pub fn set_confinement_mode(&self, mode: ConfinementMode) {
+        *self.inner.confinement_mode.lock().unwrap() = mode;
+        *self.inner.confinement_probe.lock().unwrap() = None;
+    }
+
+    /// Active confinement boundary name reported to clients (`"macos-seatbelt"`, `"linux-bwrap"`,
+    /// or `"unconfined"`).
+    pub fn confinement_label(&self) -> &'static str {
+        match *self.inner.confinement_mode.lock().unwrap() {
+            ConfinementMode::Required => nc_agent::ConfinementPolicy::backend_name(),
+            ConfinementMode::Disabled => "unconfined",
+        }
     }
 
     /// End the turns a previous process left running, and continue them where allowed.
@@ -625,6 +655,7 @@ impl Engine {
     pub fn catalog(&self) -> ops::CatalogReply {
         ops::CatalogReply {
             host: hostname(),
+            confinement: self.confinement_label().to_owned(),
             providers: self
                 .inner
                 .providers

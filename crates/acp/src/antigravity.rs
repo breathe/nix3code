@@ -122,7 +122,7 @@ impl AntigravityProvider {
             args.push(OsString::from("--add-dir"));
             args.push(dir.as_os_str().to_os_string());
         }
-        let mut cmd = build_command(confinement, &self.agy, &args);
+        let mut cmd = build_command(confinement, &self.agy, &args)?;
         cmd.env_clear()
             .envs(child_env(env, config_dir))
             .stdin(Stdio::piped())

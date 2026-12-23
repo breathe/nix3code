@@ -171,6 +171,7 @@ async fn devshell_caches_reobserves_on_flake_change_blocks_smuggling_and_handles
         })],
     )
     .unwrap();
+    engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
     engine.set_provable(fake_provable);
 
     let dom = engine

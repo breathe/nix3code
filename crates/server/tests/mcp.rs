@@ -1196,6 +1196,7 @@ async fn multi_provider_world(
         }),
     ];
     let engine = Engine::open_with_providers(cfg, providers).unwrap();
+    engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
     let authority = Authority::generate();
     let verifier = Verifier::new(authority.public(), unix_now() - 5);
     let peer = Arc::new(StaticPeer(Mutex::new(Peer {
@@ -1906,7 +1907,9 @@ async fn mcp_stage1_idempotency_persists_across_restart_and_races_and_summaries_
             fake,
             prompts,
         })];
-        Engine::open_with_providers(cfg, providers).unwrap()
+        let engine = Engine::open_with_providers(cfg, providers).unwrap();
+        engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
+        engine
     };
 
     // --- Part A: Concurrent `thread_send` race + SQLite persistence across restart ---

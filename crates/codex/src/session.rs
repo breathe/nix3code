@@ -36,6 +36,11 @@ pub struct SessionOptions {
     pub client_name: String,
     /// Stdio MCP servers passed via `config.mcp_servers`.
     pub mcp_servers: Vec<McpServerConfig>,
+    /// True when the host already confines `codex app-server` in a non-nestable outer OS
+    /// sandbox (macOS Seatbelt). Sends `sandboxPolicy: { type: "externalSandbox", ... }` on
+    /// turns so Codex does not fail with nested `sandbox_apply` EPERM while keeping
+    /// `approvalPolicy` and `approvalsReviewer` (`user` / `auto_review`) intact.
+    pub externally_confined: bool,
 }
 
 /// Fail-closed mapping from nix3code's permission mode to Codex's
@@ -713,6 +718,20 @@ impl AgentSession for CodexSession {
             );
             params.insert("approvalPolicy".into(), json!(approval_policy));
             params.insert("approvalsReviewer".into(), json!(approvals_reviewer));
+            if self.opts.externally_confined && effective_mode != "bypassPermissions" {
+                let net = if effective_mode == "plan" {
+                    "restricted"
+                } else {
+                    "enabled"
+                };
+                params.insert(
+                    "sandboxPolicy".into(),
+                    json!({
+                        "type": "externalSandbox",
+                        "networkAccess": net,
+                    }),
+                );
+            }
             params.insert(
                 "cwd".into(),
                 Value::String(self.opts.cwd.to_string_lossy().into_owned()),

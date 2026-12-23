@@ -12,6 +12,9 @@ struct EvidenceView: View {
     @State private var detail: EvidenceDetailView?
     @State private var loading = false
     @State private var errorMessage: String?
+    @State private var overviewSeq: UInt64 = 0
+    @State private var changeSeq: UInt64 = 0
+    @State private var detailSeq: UInt64 = 0
 
     var body: some View {
         NavigationStack {
@@ -82,6 +85,9 @@ struct EvidenceView: View {
             }
             .pickerStyle(.segmented)
             .onChange(of: selectedHostId) { _, _ in
+                overviewSeq &+= 1
+                changeSeq &+= 1
+                detailSeq &+= 1
                 overview = nil
                 change = nil
                 detail = nil
@@ -274,9 +280,13 @@ struct EvidenceView: View {
                         Text(req.name).font(.caption.bold())
                         Text(req.said).font(.caption)
                         if let conf = req.confined {
-                            Text(conf ? "confined" : "unconfined")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            let confColor: Color = switch conf {
+                            case "provable": .green
+                            case "inherited": .blue
+                            case "none": .orange
+                            default: .secondary
+                            }
+                            pill("confined: \(conf)", color: confColor)
                         }
                         if let by = req.signedBy {
                             Text("by \(by)")
@@ -324,9 +334,14 @@ struct EvidenceView: View {
 
     private func loadOverview() async {
         guard !selectedHostId.isEmpty else { return }
+        overviewSeq &+= 1
+        let seq = overviewSeq
+        let hostId = selectedHostId
         loading = true
         errorMessage = nil
-        switch await model.evidenceOverview(host: selectedHostId) {
+        let result = await model.evidenceOverview(host: hostId)
+        guard seq == overviewSeq, hostId == selectedHostId else { return }
+        switch result {
         case .success(let ov): overview = ov
         case .failure(let err): errorMessage = err.message
         }
@@ -334,9 +349,13 @@ struct EvidenceView: View {
     }
 
     private func loadChange(hostId: String, folder: String, target: String?) async {
+        changeSeq &+= 1
+        let seq = changeSeq
         loading = true
         errorMessage = nil
-        switch await model.evidenceChange(host: hostId, folder: folder, target: target) {
+        let result = await model.evidenceChange(host: hostId, folder: folder, target: target)
+        guard seq == changeSeq, hostId == selectedHostId else { return }
+        switch result {
         case .success(let ch): change = ch
         case .failure(let err): errorMessage = err.message
         }
@@ -344,9 +363,13 @@ struct EvidenceView: View {
     }
 
     private func loadDetail(hostId: String, folder: String, target: String) async {
+        detailSeq &+= 1
+        let seq = detailSeq
         loading = true
         errorMessage = nil
-        switch await model.evidenceDetail(host: hostId, folder: folder, target: target) {
+        let result = await model.evidenceDetail(host: hostId, folder: folder, target: target)
+        guard seq == detailSeq, hostId == selectedHostId else { return }
+        switch result {
         case .success(let ev): detail = ev
         case .failure(let err): errorMessage = err.message
         }

@@ -125,6 +125,9 @@ pub struct AuthorityStateView {
 pub struct CatalogView {
     /// The server's host name.
     pub host: String,
+    /// Active OS confinement boundary on this host (`"macos-seatbelt"`, `"linux-bwrap"`,
+    /// or `"unconfined"`).
+    pub confinement: String,
     pub providers: Vec<ProviderView>,
 }
 
@@ -688,6 +691,7 @@ pub struct MdSpan {
 pub fn catalog_view(c: &ops::CatalogReply) -> CatalogView {
     CatalogView {
         host: c.host.clone(),
+        confinement: c.confinement.clone(),
         providers: c
             .providers
             .iter()
@@ -1536,7 +1540,7 @@ pub struct RequirementView {
     pub name: String,
     pub met: bool,
     pub said: String,
-    pub confined: Option<bool>,
+    pub confined: Option<String>,
     pub signed_by: Option<String>,
     pub run: Option<String>,
     pub newest_failed: Option<bool>,
@@ -1751,6 +1755,79 @@ pub fn evidence_detail_view(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn evidence_detail_view_preserves_confined_variants_and_shortens_keys() {
+        let raw = ops::EvidenceDetail {
+            schema: "provable.evidence.v1".into(),
+            folder: "/repos/nix-code".into(),
+            target: "main".into(),
+            commit: "62f3073812949e8b0f888428ab877aef0cbbab3f".into(),
+            complete: true,
+            admitted: true,
+            admission: Some("adm.json".into()),
+            admission_commit: Some("62f3073812949e8b0f888428ab877aef0cbbab3f".into()),
+            require_confined: false,
+            gaps: vec![],
+            channel: Some(ops::ChannelEvidence {
+                at: Some("92a60d61f77d786dbd917b01052eb4ce701efd1b".into()),
+                names: Some("62f3073812949e8b0f888428ab877aef0cbbab3f".into()),
+                signed: true,
+                signed_by: vec!["mldsa65 ".to_owned() + &"A".repeat(80)],
+            }),
+            requirements: vec![
+                ops::RequirementRow {
+                    name: "r1".into(),
+                    met: true,
+                    said: "ok".into(),
+                    confined: Some("provable".into()),
+                    signed_by: None,
+                    run: Some("run1".into()),
+                    newest_failed: Some(false),
+                },
+                ops::RequirementRow {
+                    name: "r2".into(),
+                    met: true,
+                    said: "ok".into(),
+                    confined: Some("inherited".into()),
+                    signed_by: None,
+                    run: None,
+                    newest_failed: None,
+                },
+                ops::RequirementRow {
+                    name: "r3".into(),
+                    met: true,
+                    said: "ok".into(),
+                    confined: Some("none".into()),
+                    signed_by: None,
+                    run: None,
+                    newest_failed: None,
+                },
+                ops::RequirementRow {
+                    name: "r4".into(),
+                    met: true,
+                    said: "host check".into(),
+                    confined: None,
+                    signed_by: None,
+                    run: None,
+                    newest_failed: None,
+                },
+            ],
+        };
+        let v = evidence_detail_view("h1", raw);
+        assert!(!v.require_confined);
+        assert_eq!(v.short_commit, "62f307381294");
+        let confined: Vec<Option<&str>> = v
+            .requirements
+            .iter()
+            .map(|r| r.confined.as_deref())
+            .collect();
+        assert_eq!(
+            confined,
+            vec![Some("provable"), Some("inherited"), Some("none"), None]
+        );
+        assert!(v.channel.unwrap().signed_by[0].ends_with('…'));
+    }
 
     #[test]
     fn tool_summaries() {

@@ -325,6 +325,7 @@ async fn claude_and_antigravity_run_side_by_side_and_resume_canonical_acp_sessio
     let engine =
         Engine::open_with_providers(config(home.clone()), providers(claude.clone(), acp.clone()))
             .unwrap();
+    engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
     engine.recover().await.unwrap();
 
     // Catalog reports both providers and their models.
@@ -412,6 +413,7 @@ async fn claude_and_antigravity_run_side_by_side_and_resume_canonical_acp_sessio
     let engine2 =
         Engine::open_with_providers(config(home.clone()), providers(claude.clone(), acp.clone()))
             .unwrap();
+    engine2.set_confinement_mode(nc_server::ConfinementMode::Disabled);
     engine2.recover().await.unwrap();
     engine2.send(&agy_thread, "second turn").await.unwrap();
     let done2 = wait_for(&engine2, &agy_thread, |d| {
@@ -654,6 +656,7 @@ impl Provider for FakeCodexProvider {
                 resume_session_id: req.resume.then_some(req.session_id),
                 client_name: "nix3code".into(),
                 mcp_servers: req.mcp_servers,
+                externally_confined: false,
             };
             let (session, rx) = nc_codex::CodexSession::start(transport, opts, None).await?;
             Ok((Arc::new(session) as Arc<dyn AgentSession>, rx))
@@ -688,6 +691,7 @@ async fn codex_engine_handles_streaming_approvals_refusal_interrupt_and_crash_re
     let providers: Vec<Arc<dyn Provider>> =
         vec![Arc::new(FakeClaudeProvider(Fake::default())), codex.clone()];
     let engine = Engine::open_with_providers(config(home), providers).unwrap();
+    engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
     engine.recover().await.unwrap();
 
     let acct = engine.add_account_for("codex", "work", None, None).unwrap();
@@ -894,6 +898,7 @@ async fn engine_accepts_auto_mode_and_records_conservative_fallback_visibly() {
                     resume_session_id: req.resume.then_some(req.session_id),
                     client_name: "nix3code".into(),
                     mcp_servers: req.mcp_servers,
+                    externally_confined: false,
                 };
                 let (session, rx) = nc_codex::CodexSession::start(transport, opts, None).await?;
                 Ok((Arc::new(session) as Arc<dyn AgentSession>, rx))
@@ -917,6 +922,7 @@ async fn engine_accepts_auto_mode_and_records_conservative_fallback_visibly() {
 
     let providers: Vec<Arc<dyn Provider>> = vec![Arc::new(DowngradingCodexProvider)];
     let engine = Engine::open_with_providers(config(home), providers).unwrap();
+    engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
 
     let account = engine
         .add_account_for("codex", "Codex", None, None)
@@ -1101,6 +1107,7 @@ async fn codex_guardian_override_and_composer_attachments_end_to_end() {
                     resume_session_id: req.resume.then_some(req.session_id),
                     client_name: "nix3code".into(),
                     mcp_servers: req.mcp_servers,
+                    externally_confined: false,
                 };
                 let (session, events) =
                     nc_codex::CodexSession::start(transport, opts, None).await?;
@@ -1125,6 +1132,7 @@ async fn codex_guardian_override_and_composer_attachments_end_to_end() {
 
     let providers: Vec<Arc<dyn Provider>> = vec![Arc::new(GuardianCodexProvider { override_slot })];
     let engine = Engine::open_with_providers(config(home.clone()), providers).unwrap();
+    engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
     let account = engine
         .add_account_for("codex", "Codex", None, None)
         .unwrap();

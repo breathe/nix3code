@@ -672,15 +672,35 @@ fn evidence_panel_renders_overview_hold_banner_five_states_and_judgement() {
             signed: true,
             signed_by: vec!["ed25519 AAA".into(), "mldsa65 BBB".into()],
         }),
-        requirements: vec![RequirementView {
-            name: "x86_64-linux:cargo-test".into(),
-            met: true,
-            said: "signed pass from max-framework".into(),
-            confined: Some(true),
-            signed_by: Some("mldsa65 g0WV…".into()),
-            run: Some("run-1".into()),
-            newest_failed: Some(false),
-        }],
+        requirements: vec![
+            RequirementView {
+                name: "x86_64-linux:cargo-test".into(),
+                met: true,
+                said: "signed pass from max-framework".into(),
+                confined: Some("provable".into()),
+                signed_by: Some("mldsa65 g0WV…".into()),
+                run: Some("run-1".into()),
+                newest_failed: Some(false),
+            },
+            RequirementView {
+                name: "aarch64-darwin:inherited".into(),
+                met: true,
+                said: "inherited sandbox".into(),
+                confined: Some("inherited".into()),
+                signed_by: None,
+                run: None,
+                newest_failed: None,
+            },
+            RequirementView {
+                name: "aarch64-darwin:host-check".into(),
+                met: true,
+                said: "unconfined check".into(),
+                confined: Some("none".into()),
+                signed_by: None,
+                run: None,
+                newest_failed: None,
+            },
+        ],
     });
 
     // Verify all 5 states have distinct colors (especially not_seen vs unread).
@@ -695,5 +715,35 @@ fn evidence_panel_renders_overview_hold_banner_five_states_and_judgement() {
     assert!(sim.find("asked and has no record").is_ok());
     assert!(sim.find("could not ask").is_ok());
     assert!(sim.find("Judgement & Evidence Chain").is_ok());
-    assert!(sim.find("x86_64-linux:cargo-test").is_ok());
+    assert!(sim.find("confined: provable").is_ok());
+    assert!(sim.find("confined: inherited").is_ok());
+    assert!(sim.find("confined: none").is_ok());
+    drop(sim);
+
+    // Switching hosts bumps request sequence numbers so a delayed detail response for the
+    // previous host is ignored instead of overwriting the newly selected host's panel.
+    let stale_seq = app.evidence_detail_seq;
+    let _ = app.update(Message::SelectEvidenceHost("h2".into()));
+    assert!(app.evidence_detail.is_none());
+    let _ = app.update(Message::EvidenceDetailLoaded {
+        seq: stale_seq,
+        host_id: "h1".into(),
+        result: Ok(EvidenceDetailView {
+            host_id: "h1".into(),
+            schema: "provable.evidence.v1".into(),
+            folder: "/repos/stale".into(),
+            target: "main".into(),
+            commit: "deadbeef".into(),
+            short_commit: "deadbeef".into(),
+            complete: false,
+            admitted: false,
+            admission: None,
+            admission_commit: None,
+            require_confined: false,
+            gaps: vec!["stale".into()],
+            channel: None,
+            requirements: vec![],
+        }),
+    });
+    assert!(app.evidence_detail.is_none());
 }

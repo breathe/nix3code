@@ -160,19 +160,31 @@ pub enum Message {
     ToggleEvidencePanel,
     SelectEvidenceHost(String),
     RefreshEvidenceOverview,
-    EvidenceOverviewLoaded(Result<EvidenceOverviewView, String>),
+    EvidenceOverviewLoaded {
+        seq: u64,
+        host_id: String,
+        result: Result<EvidenceOverviewView, String>,
+    },
     LoadEvidenceChange {
         host_id: String,
         folder: String,
         target: Option<String>,
     },
-    EvidenceChangeLoaded(Result<ChangeDetailView, String>),
+    EvidenceChangeLoaded {
+        seq: u64,
+        host_id: String,
+        result: Result<ChangeDetailView, String>,
+    },
     LoadEvidenceDetail {
         host_id: String,
         folder: String,
         target: String,
     },
-    EvidenceDetailLoaded(Result<EvidenceDetailView, String>),
+    EvidenceDetailLoaded {
+        seq: u64,
+        host_id: String,
+        result: Result<EvidenceDetailView, String>,
+    },
 }
 
 pub struct App {
@@ -220,6 +232,9 @@ pub struct App {
     pub evidence_detail: Option<EvidenceDetailView>,
     pub evidence_loading: bool,
     pub evidence_error: Option<String>,
+    pub evidence_overview_seq: u64,
+    pub evidence_change_seq: u64,
+    pub evidence_detail_seq: u64,
     scroll_id: iced::widget::Id,
 }
 
@@ -293,6 +308,9 @@ impl App {
             evidence_detail: None,
             evidence_loading: false,
             evidence_error: None,
+            evidence_overview_seq: 0,
+            evidence_change_seq: 0,
+            evidence_detail_seq: 0,
             scroll_id: iced::widget::Id::new("timeline-scroll"),
         }
     }
@@ -1183,9 +1201,13 @@ impl App {
             }
             Message::SelectEvidenceHost(host_id) => {
                 self.evidence_host_id = Some(host_id);
+                self.evidence_overview_seq = self.evidence_overview_seq.wrapping_add(1);
+                self.evidence_change_seq = self.evidence_change_seq.wrapping_add(1);
+                self.evidence_detail_seq = self.evidence_detail_seq.wrapping_add(1);
                 self.evidence_overview = None;
                 self.evidence_change = None;
                 self.evidence_detail = None;
+                self.evidence_loading = false;
                 self.evidence_error = None;
                 if self.hub.is_some() {
                     return self.update(Message::RefreshEvidenceOverview);
@@ -1205,20 +1227,37 @@ impl App {
                 let Some(hub) = self.hub.clone() else {
                     return Task::none();
                 };
+                self.evidence_overview_seq = self.evidence_overview_seq.wrapping_add(1);
+                let seq = self.evidence_overview_seq;
                 self.evidence_loading = true;
                 self.evidence_error = None;
                 Task::perform(
                     async move {
-                        hub.evidence_overview(&host_id)
+                        let result = hub
+                            .evidence_overview(&host_id)
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| e.to_string());
+                        (seq, host_id, result)
                     },
-                    Message::EvidenceOverviewLoaded,
+                    |(seq, host_id, result)| Message::EvidenceOverviewLoaded {
+                        seq,
+                        host_id,
+                        result,
+                    },
                 )
             }
-            Message::EvidenceOverviewLoaded(res) => {
+            Message::EvidenceOverviewLoaded {
+                seq,
+                host_id,
+                result,
+            } => {
+                if seq != self.evidence_overview_seq
+                    || self.evidence_host_id.as_deref() != Some(host_id.as_str())
+                {
+                    return Task::none();
+                }
                 self.evidence_loading = false;
-                match res {
+                match result {
                     Ok(ov) => {
                         self.evidence_overview = Some(ov);
                         self.evidence_error = None;
@@ -1235,20 +1274,37 @@ impl App {
                 let Some(hub) = self.hub.clone() else {
                     return Task::none();
                 };
+                self.evidence_change_seq = self.evidence_change_seq.wrapping_add(1);
+                let seq = self.evidence_change_seq;
                 self.evidence_loading = true;
                 self.evidence_error = None;
                 Task::perform(
                     async move {
-                        hub.evidence_change(&host_id, &folder, target.as_deref())
+                        let result = hub
+                            .evidence_change(&host_id, &folder, target.as_deref())
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| e.to_string());
+                        (seq, host_id, result)
                     },
-                    Message::EvidenceChangeLoaded,
+                    |(seq, host_id, result)| Message::EvidenceChangeLoaded {
+                        seq,
+                        host_id,
+                        result,
+                    },
                 )
             }
-            Message::EvidenceChangeLoaded(res) => {
+            Message::EvidenceChangeLoaded {
+                seq,
+                host_id,
+                result,
+            } => {
+                if seq != self.evidence_change_seq
+                    || self.evidence_host_id.as_deref() != Some(host_id.as_str())
+                {
+                    return Task::none();
+                }
                 self.evidence_loading = false;
-                match res {
+                match result {
                     Ok(ch) => {
                         self.evidence_change = Some(ch);
                         self.evidence_error = None;
@@ -1265,20 +1321,37 @@ impl App {
                 let Some(hub) = self.hub.clone() else {
                     return Task::none();
                 };
+                self.evidence_detail_seq = self.evidence_detail_seq.wrapping_add(1);
+                let seq = self.evidence_detail_seq;
                 self.evidence_loading = true;
                 self.evidence_error = None;
                 Task::perform(
                     async move {
-                        hub.evidence_detail(&host_id, &folder, &target)
+                        let result = hub
+                            .evidence_detail(&host_id, &folder, &target)
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| e.to_string());
+                        (seq, host_id, result)
                     },
-                    Message::EvidenceDetailLoaded,
+                    |(seq, host_id, result)| Message::EvidenceDetailLoaded {
+                        seq,
+                        host_id,
+                        result,
+                    },
                 )
             }
-            Message::EvidenceDetailLoaded(res) => {
+            Message::EvidenceDetailLoaded {
+                seq,
+                host_id,
+                result,
+            } => {
+                if seq != self.evidence_detail_seq
+                    || self.evidence_host_id.as_deref() != Some(host_id.as_str())
+                {
+                    return Task::none();
+                }
                 self.evidence_loading = false;
-                match res {
+                match result {
                     Ok(ev) => {
                         self.evidence_detail = Some(ev);
                         self.evidence_error = None;
@@ -1338,14 +1411,23 @@ impl App {
                 ConnectionState::Offline => Color::from_rgb(0.55, 0.58, 0.64),
                 ConnectionState::Refused => Color::from_rgb(0.92, 0.40, 0.40),
             };
-            hosts_col = hosts_col.push(
-                row![
-                    text("●").size(10).color(dot_color),
-                    text(&h.name).size(12).width(Length::Fill),
-                ]
-                .spacing(6)
-                .align_y(iced::Alignment::Center),
-            );
+            let mut host_row = row![
+                text("●").size(10).color(dot_color),
+                text(&h.name).size(12).width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
+            if let Some(cat) = &h.catalog
+                && !cat.confinement.is_empty()
+            {
+                let (label, color) = if cat.confinement == "unconfined" {
+                    ("UNCONFINED", Color::from_rgb(0.96, 0.42, 0.42))
+                } else {
+                    (cat.confinement.as_str(), Color::from_rgb(0.56, 0.66, 0.78))
+                };
+                host_row = host_row.push(text(label).size(9).color(color));
+            }
+            hosts_col = hosts_col.push(host_row);
         }
 
         let filter_row = row![

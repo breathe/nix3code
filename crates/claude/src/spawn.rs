@@ -60,7 +60,7 @@ fn mcp_config_json(servers: &[McpServerConfig]) -> String {
 }
 
 impl SpawnConfig {
-    pub fn command(&self) -> Command {
+    pub fn command(&self) -> std::io::Result<Command> {
         assert!(self.claude.is_absolute(), "claude must be an absolute path");
         assert!(
             self.config_dir.is_absolute(),
@@ -103,7 +103,7 @@ impl SpawnConfig {
                 args.push(OsString::from(session_id));
             }
         }
-        let mut cmd = build_command(self.confinement.as_ref(), &self.claude, &args);
+        let mut cmd = build_command(self.confinement.as_ref(), &self.claude, &args)?;
         cmd.env_clear()
             .envs(child_env(&self.env))
             .env("CLAUDE_CONFIG_DIR", &self.config_dir)
@@ -115,11 +115,11 @@ impl SpawnConfig {
             // exits when the server dies, because its stdin closes.
             .process_group(0)
             .kill_on_drop(true);
-        cmd
+        Ok(cmd)
     }
 
     pub fn spawn(&self) -> std::io::Result<Transport> {
-        let mut child = self.command().spawn()?;
+        let mut child = self.command()?.spawn()?;
         Ok(Transport {
             stdin: Box::new(child.stdin.take().expect("piped stdin")),
             stdout: Box::new(child.stdout.take().expect("piped stdout")),
@@ -185,7 +185,7 @@ mod tests {
             }],
             confinement: None,
         };
-        let cmd = cfg.command();
+        let cmd = cfg.command().unwrap();
         let std = cmd.as_std();
         let args: Vec<_> = std
             .get_args()

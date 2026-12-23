@@ -389,3 +389,25 @@ for required behaviour (`apps/server/src/orchestration-v2/`, mainly `ClaudeAdapt
 - **NixOS runtime wrapping.** Because Iced `dlopen`s Wayland, xkbcommon, and Vulkan at runtime,
   the Linux Nix package wraps the binary with `LD_LIBRARY_PATH` covering `wayland`, `libxkbcommon`,
   `vulkan-loader`, `libGL`, and `/run/opengl-driver/lib`.
+
+## Process confinement & future consolidation with Provable
+
+- **Fail-closed production confinement.** `nix3code serve` defaults to `ConfinementMode::Required`
+  and never silently downgrades to unconfined execution at probe time or command construction.
+  macOS uses `/usr/bin/sandbox-exec` (Seatbelt); Linux uses server-pinned `bwrap` (`bubblewrap`,
+  `NIX3CODE_PINNED_BWRAP`). Unconfined execution requires explicit human opt-in
+  (`--allow-unconfined`, surfaced persistently in the UI host status) or explicit test-only
+  `ConfinementMode::Disabled` for fake in-memory providers.
+- **Nested sandbox compatibility.** macOS Seatbelt does not nest (`sandbox_apply` fails with
+  exit 71). When `nix3code` confines `codex app-server` externally on macOS, `nc-codex` passes
+  `sandboxPolicy: { type: "externalSandbox", ... }` on `turn/start` while keeping Codex's
+  `approvalPolicy` and `approvalsReviewer` (`user` / `auto_review` guardian) intact.
+- **Keep product policies separate; consolidate low-level mechanics later.** Provable's check
+  sandbox is built for short-lived, offline, deny-by-default builds and tests, whereas
+  nix3code's agent confinement must permit interactive provider HTTPS, local MCP loopback,
+  ordinary Unix dev tools, and writable git worktrees while blocking `.provable/`, Provable
+  cache/config, `.git/config`, `.git/hooks`, `.git` renames, and server state. Once both
+  implementations have more real-world use across macOS and Linux, extract shared low-level
+  primitives (Seatbelt SBPL escaping and `/private` canonicalization, `bwrap` arg builders,
+  availability probes and diagnostics, enforcement tests, and `provable.machine.v1` path
+  discovery in `provable-trust`) without merging the two products' confinement policies.

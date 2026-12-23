@@ -498,12 +498,14 @@ pub fn view_evidence_panel<'a>(
             ]
             .spacing(6)
             .align_y(Alignment::Center);
-            if let Some(conf) = req.confined {
-                req_row = req_row.push(
-                    text(if conf { "confined" } else { "unconfined" })
-                        .size(10)
-                        .color(Color::from_rgb(0.62, 0.68, 0.78)),
-                );
+            if let Some(conf) = &req.confined {
+                let conf_color = match conf.as_str() {
+                    "provable" => Color::from_rgb(0.36, 0.84, 0.50),
+                    "inherited" => Color::from_rgb(0.45, 0.74, 0.96),
+                    "none" => Color::from_rgb(0.95, 0.76, 0.32),
+                    _ => Color::from_rgb(0.62, 0.68, 0.78),
+                };
+                req_row = req_row.push(badge(format!("confined: {conf}"), conf_color));
             }
             if let Some(by) = &req.signed_by {
                 req_row = req_row.push(
