@@ -196,16 +196,37 @@
               ./apple/Nix3Code.xcodeproj/project.xcproj
             ];
           };
+          # Both host builds use the same local development team. Never publish an
+          # ad-hoc build or accept another team selected by Xcode.
+          appleSigning = ''
+            export USER="''${USER:-$(/usr/bin/id -un)}" LOGNAME="''${LOGNAME:-$(/usr/bin/id -un)}"
+            team=$(cat "$HOME/.nix3code/team" 2>/dev/null || cat "$HOME/.nix-code/team" 2>/dev/null || true)
+            [ -n "$team" ] || { echo "put your development team id in ~/.nix3code/team" >&2; exit 1; }
+            signing=(-allowProvisioningUpdates CODE_SIGN_STYLE=Automatic
+              CODE_SIGN_IDENTITY="Apple Development" DEVELOPMENT_TEAM="$team")
+            verify_signature() {
+              /usr/bin/codesign --verify --strict "$1"
+              local details
+              details=$(/usr/bin/codesign -dv --verbose=4 "$1" 2>&1)
+              if ! /usr/bin/grep -Fxq "TeamIdentifier=$team" <<< "$details" ||
+                 ! /usr/bin/grep -q '^Authority=Apple Development:' <<< "$details"; then
+                echo "Expected an Apple Development signature from the configured team on $1" >&2
+                exit 1
+              fi
+            }
+          '';
           app = pkgs.writeShellScript "nix3code-app" ''
             set -euo pipefail
+            ${appleSigning}
             mkdir -p build Nix3Code/Generated
             cp "$CORE/nc_ffi.swift" Nix3Code/Generated/nc_ffi.swift
             /usr/bin/xcodebuild -create-xcframework -library "$CORE/libnc_ffi.a" \
               -headers "$CORE/headers" -output build/Nix3CodeCore.xcframework >/dev/null
             /usr/bin/xcodebuild build -project Nix3Code.xcodeproj -scheme Nix3Code \
               -configuration Release -destination 'platform=macOS,arch=arm64' \
-              -derivedDataPath "$TMPDIR/derived" -quiet
-            cp -R "$TMPDIR/derived/Build/Products/Release/Nix3Code.app" "$OUT/Nix3Code.app"
+              -derivedDataPath "$TMPDIR/derived" "''${signing[@]}" -quiet
+            /usr/bin/ditto "$TMPDIR/derived/Build/Products/Release/Nix3Code.app" "$OUT/Nix3Code.app"
+            verify_signature "$OUT/Nix3Code.app"
           '';
           # The same core for an iPhone. A host check: the C in its dependencies is compiled
           # for iOS by Xcode's compiler, which only the machine has; cargo is still the pinned one.
@@ -229,9 +250,7 @@
           # derived from what the app is built of, so a phone's installed build says which it has.
           ios = pkgs.writeShellScript "nix3code-ios" ''
             set -euo pipefail
-            export USER="''${USER:-$(/usr/bin/id -un)}" LOGNAME="''${LOGNAME:-$(/usr/bin/id -un)}"
-            team=$(cat "$HOME/.nix3code/team" 2>/dev/null || cat "$HOME/.nix-code/team" 2>/dev/null || true)
-            [ -n "$team" ] || { echo "put your development team id in ~/.nix3code/team" >&2; exit 1; }
+            ${appleSigning}
             mkdir -p build Nix3Code/Generated
             cp "$CORE/nc_ffi.swift" Nix3Code/Generated/nc_ffi.swift
             hash=$( (/usr/bin/find Nix3Code Nix3Code.xcodeproj -type f -print0 | LC_ALL=C /usr/bin/sort -z \
@@ -242,15 +261,14 @@
               -headers "$CORE/headers" -output build/Nix3CodeCore.xcframework >/dev/null
             /usr/bin/xcodebuild build -project Nix3Code.xcodeproj -scheme Nix3Code \
               -configuration Release -destination 'generic/platform=iOS' \
-              -derivedDataPath "$TMPDIR/derived" -allowProvisioningUpdates \
-              CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY="Apple Development" \
-              DEVELOPMENT_TEAM="$team" CURRENT_PROJECT_VERSION="$version" -quiet
+              -derivedDataPath "$TMPDIR/derived" "''${signing[@]}" CURRENT_PROJECT_VERSION="$version" -quiet
             app="$TMPDIR/derived/Build/Products/Release-iphoneos/Nix3Code.app"
             # Signed by that team and no other, whatever identities the keychain holds.
             signed=$(/usr/bin/security cms -D -i "$app/embedded.mobileprovision" \
               | /usr/bin/plutil -extract TeamIdentifier.0 raw -o - -)
             [ "$signed" = "$team" ] || { echo "signed by team $signed, not the one in ~/.nix3code/team" >&2; exit 1; }
             /usr/bin/ditto "$app" "$OUT/Nix3Code.app"
+            verify_signature "$OUT/Nix3Code.app"
             echo "Nix3Code for iPhone, build $version"
           '';
         in
