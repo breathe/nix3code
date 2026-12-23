@@ -334,6 +334,10 @@ pub mod ops {
         /// (`"macos-seatbelt"`, `"linux-bwrap"`, or `"unconfined"`).
         #[serde(default)]
         pub confinement: String,
+        /// True when domains and accounts are managed declaratively via `nix3code.server.v1`
+        /// (clients render Settings read-only except for runtime Sign in / Enroll actions).
+        #[serde(default)]
+        pub managed: bool,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

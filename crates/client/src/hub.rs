@@ -187,6 +187,11 @@ impl Hub {
         let _ = self.tx.send(HubChange::Shell);
     }
 
+    /// Declarative host list loaded from `~/.config/nix3code/client.json` (`nix3code.client.v1`).
+    pub fn declared_hosts(&self) -> crate::view::DeclaredHostsView {
+        crate::config_file::load_declared_hosts()
+    }
+
     /// The hosts this device is enrolled with, in the order they were added.
     pub fn hosts(&self) -> Vec<HostView> {
         self.hosts

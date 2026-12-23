@@ -153,6 +153,10 @@ impl Core {
         self.hub.thread(&id).map(Into::into)
     }
 
+    pub fn declared_hosts(&self) -> DeclaredHostsView {
+        self.hub.declared_hosts().into()
+    }
+
     pub async fn open_thread(&self, id: String) -> Result<()> {
         let hub = self.hub.clone();
         Ok(on_runtime(async move { hub.open_thread(&id).await }).await?)
@@ -827,6 +831,7 @@ impl From<view::AuthorityStateView> for AuthorityStateView {
 pub struct CatalogView {
     pub host: String,
     pub confinement: String,
+    pub managed: bool,
     pub providers: Vec<ProviderView>,
 }
 
@@ -835,7 +840,40 @@ impl From<view::CatalogView> for CatalogView {
         CatalogView {
             host: v.host,
             confinement: v.confinement,
+            managed: v.managed,
             providers: v.providers.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeclaredHost {
+    pub name: String,
+    pub address: String,
+}
+
+impl From<view::DeclaredHost> for DeclaredHost {
+    fn from(v: view::DeclaredHost) -> Self {
+        Self {
+            name: v.name,
+            address: v.address,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeclaredHostsView {
+    pub managed: bool,
+    pub hosts: Vec<DeclaredHost>,
+    pub error: Option<String>,
+}
+
+impl From<view::DeclaredHostsView> for DeclaredHostsView {
+    fn from(v: view::DeclaredHostsView) -> Self {
+        Self {
+            managed: v.managed,
+            hosts: v.hosts.into_iter().map(Into::into).collect(),
+            error: v.error,
         }
     }
 }

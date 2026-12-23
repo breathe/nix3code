@@ -405,6 +405,8 @@ pub(super) struct Inner {
     pub(crate) confinement_mode: Mutex<ConfinementMode>,
     /// Cached probe result of whether OS process confinement is usable in this environment.
     pub(crate) confinement_probe: Mutex<Option<std::result::Result<(), String>>>,
+    /// True when domains and accounts are managed declaratively (`nix3code.server.v1`).
+    pub(crate) managed: AtomicBool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -468,6 +470,7 @@ impl Engine {
                 bwrap: Mutex::default(),
                 confinement_mode: Mutex::new(ConfinementMode::Required),
                 confinement_probe: Mutex::default(),
+                managed: AtomicBool::new(false),
             }),
         };
         // The queue runner: when a thread goes idle, its oldest queued message starts a turn.
@@ -652,11 +655,22 @@ impl Engine {
         Ok(id)
     }
 
+    /// Whether Settings (domains, accounts) are managed declaratively by `nix3code.server.v1`.
+    pub fn is_managed(&self) -> bool {
+        self.inner.managed.load(Ordering::Relaxed)
+    }
+
+    /// Mark whether Settings are managed declaratively.
+    pub fn set_managed(&self, managed: bool) {
+        self.inner.managed.store(managed, Ordering::Relaxed);
+    }
+
     /// What this server can run: each provider and the models its pinned CLI offers.
     pub fn catalog(&self) -> ops::CatalogReply {
         ops::CatalogReply {
             host: hostname(),
             confinement: self.confinement_label().to_owned(),
+            managed: self.is_managed(),
             providers: self
                 .inner
                 .providers

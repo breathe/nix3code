@@ -16,6 +16,7 @@ final class AppModel {
 
     private(set) var phase: Phase = .setup
     private(set) var hosts: [HostView] = []
+    private(set) var declaredHosts = DeclaredHostsView(managed: false, hosts: [], error: nil)
     private(set) var shell: ShellView?
     private(set) var thread: ThreadView?
     /// Active interactive PTY terminals keyed by terminal id.
@@ -50,6 +51,7 @@ final class AppModel {
             let core = Core(stateDir: dir.appendingPathComponent("core").path, signer: signer)
             self.core = core
             start()
+            declaredHosts = core.declaredHosts()
             hosts = core.hosts()
             if !hosts.isEmpty {
                 phase = .ready
@@ -63,6 +65,12 @@ final class AppModel {
             core = nil
             self.error = "This Mac's Secure Enclave key is unavailable: \(error.localizedDescription)"
         }
+    }
+
+    /// Declared hosts from `~/.config/nix3code/client.json` that are not enrolled on this device yet.
+    var unpairedDeclaredHosts: [DeclaredHost] {
+        let enrolled = Set(hosts.map(\.address))
+        return declaredHosts.hosts.filter { !enrolled.contains($0.address) }
     }
 
     func host(_ id: String) -> HostView? { hosts.first { $0.id == id } }
