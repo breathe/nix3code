@@ -651,12 +651,13 @@ async fn run(
         "thread.start" => {
             let a: ops::ThreadStart = args(&cmd.body)?;
             let (thread_id, turn_id) = e
-                .start_thread_with_mode(
+                .start_thread_with_attachments(
                     std::path::Path::new(&a.path),
                     &a.add_dirs,
                     &a.account_id,
                     &a.model,
                     &a.text,
+                    &a.attachments,
                     a.worktree,
                     a.permission_mode.as_deref(),
                 )
@@ -721,14 +722,23 @@ async fn run(
         "thread.send" => {
             let a: ops::ThreadSend = args(&cmd.body)?;
             ok(ops::Created {
-                id: e.send(&a.thread_id, &a.text).await?,
+                id: e
+                    .send_with_attachments(&a.thread_id, &a.text, &a.attachments)
+                    .await?,
             })
         }
         "thread.steer" => {
             let a: ops::ThreadSteer = args(&cmd.body)?;
             ok(ops::Created {
-                id: e.steer(&a.thread_id, &a.text).await?,
+                id: e
+                    .steer_with_attachments(&a.thread_id, &a.text, &a.attachments)
+                    .await?,
             })
+        }
+        "thread.override_guardian" => {
+            let a: ops::ThreadOverrideGuardian = args(&cmd.body)?;
+            e.override_guardian_denial(&a.thread_id, &a.item_id).await?;
+            ok(())
         }
         "thread.queue.edit" => {
             let a: ops::ThreadQueueEdit = args(&cmd.body)?;

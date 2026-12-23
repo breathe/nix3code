@@ -196,6 +196,14 @@ pub struct TerminalView {
     pub raw_b64: String,
 }
 
+/// A file or image attached to a composer message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentInput {
+    pub name: String,
+    pub mime_type: String,
+    pub data_b64: String,
+}
+
 /// A thread to start: where, who, which model, and its first message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewThread {
@@ -377,6 +385,8 @@ pub struct ItemView {
     pub is_error: bool,
     /// Server-stamped origin when this prompt came from another agent thread rather than a human.
     pub sender_label: Option<String>,
+    /// True when this item is a Codex guardian denial that the human can explicitly override.
+    pub can_override_guardian: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,6 +630,10 @@ pub fn item_view(i: &nc_protocol::Item, live_suffix: Option<&str>) -> ItemView {
             }
             _ => None,
         },
+        can_override_guardian: i.is_error
+            && i.tool
+                .as_ref()
+                .is_some_and(|t| t.name == "AutoReview" && t.input.get("guardianEvent").is_some()),
     }
 }
 

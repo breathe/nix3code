@@ -90,6 +90,7 @@ fn build_large_thread(item_count: usize) -> SharedThreadView {
                 result: None,
                 is_error: false,
                 sender_label: None,
+                can_override_guardian: false,
             },
             1 => ItemView {
                 id: format!("item-{i:05}"),
@@ -104,6 +105,7 @@ fn build_large_thread(item_count: usize) -> SharedThreadView {
                 result: None,
                 is_error: false,
                 sender_label: None,
+                can_override_guardian: false,
             },
             2 => ItemView {
                 id: format!("item-{i:05}"),
@@ -121,6 +123,7 @@ fn build_large_thread(item_count: usize) -> SharedThreadView {
                 ),
                 is_error: false,
                 sender_label: None,
+                can_override_guardian: false,
             },
             _ => {
                 let md = format!(
@@ -144,6 +147,7 @@ fn build_large_thread(item_count: usize) -> SharedThreadView {
                     result: None,
                     is_error: false,
                     sender_label: None,
+                    can_override_guardian: false,
                 }
             }
         };
@@ -484,4 +488,62 @@ fn multiline_composer_slash_commands_and_terminal_drawer_work() {
         Simulator::with_size(Settings::default(), Size::new(1280.0, 800.0), app.view());
     assert!(sim_term.find("Ctrl-C").is_ok());
     assert!(sim_term.find("Close Drawer").is_ok());
+}
+
+#[test]
+fn guardian_override_button_and_composer_attachments_work() {
+    let mut thread = build_large_thread(2);
+    thread.items.push(Arc::new(ItemView {
+        id: "item-guardian-1".into(),
+        turn_id: "turn-1".into(),
+        kind: ItemKindView::Tool,
+        state: ItemState::Done,
+        text: String::new(),
+        blocks: vec![],
+        tool_name: Some("AutoReview".into()),
+        tool_summary: Some("denied (risk: high)".into()),
+        tool_input: Some("{\"status\":\"denied\"}".into()),
+        result: Some("Risky push denied".into()),
+        is_error: true,
+        sender_label: None,
+        can_override_guardian: true,
+    }));
+    let mut app = App::from_views(sample_hosts(), Some(sample_shell()), Some(thread));
+
+    // Click "Override & Allow" on the denied AutoReview card.
+    interact(&mut app, Size::new(1280.0, 900.0), |sim| {
+        sim.click("Override & Allow")
+            .expect("click Override & Allow");
+    });
+    assert_eq!(app.overridden_guardian_items, vec!["item-guardian-1"]);
+    let overridden = app
+        .thread
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .find(|i| i.id == "item-guardian-1")
+        .unwrap();
+    assert!(!overridden.is_error);
+    assert!(!overridden.can_override_guardian);
+
+    // Attach a real temp file via composer attachment bar, then submit.
+    let tmp = std::env::temp_dir().join(format!("nc-att-{}.txt", std::process::id()));
+    std::fs::write(&tmp, b"hello attachment").unwrap();
+    let _ = app.update(Message::AttachmentPathChanged(
+        tmp.to_string_lossy().into_owned(),
+    ));
+    interact(&mut app, Size::new(1280.0, 900.0), |sim| {
+        sim.click("Attach").expect("click Attach");
+    });
+    assert_eq!(app.pending_attachments.len(), 1);
+    let _ = app.update(Message::SubmitComposer);
+    assert!(app.pending_attachments.is_empty());
+    assert!(
+        app.submitted_messages
+            .last()
+            .unwrap()
+            .contains("[attachments:")
+    );
+    let _ = std::fs::remove_file(&tmp);
 }

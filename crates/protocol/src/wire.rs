@@ -221,6 +221,15 @@ pub mod ops {
         pub model: String,
     }
 
+    /// A file or image attached to a composer message (materialized privately on the server
+    /// outside SQLite and cleaned up when the thread is deleted).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Attachment {
+        pub name: String,
+        pub mime_type: String,
+        pub data_b64: String,
+    }
+
     /// Start a thread with its first message, in a directory on the server. The directory
     /// becomes a project if it isn't one yet, and the title comes from the message.
     /// → [`Started`]
@@ -232,6 +241,8 @@ pub mod ops {
         pub account_id: String,
         pub model: String,
         pub text: String,
+        #[serde(default)]
+        pub attachments: Vec<Attachment>,
         /// Run the thread in a git worktree of its own, on a new branch from what the
         /// directory's repository has checked out.
         #[serde(default)]
@@ -400,6 +411,8 @@ pub mod ops {
     pub struct ThreadSend {
         pub thread_id: String,
         pub text: String,
+        #[serde(default)]
+        pub attachments: Vec<Attachment>,
     }
 
     /// Interrupt a running turn (if any) and run `text` as the next turn immediately. → [`Created`]
@@ -407,6 +420,16 @@ pub mod ops {
     pub struct ThreadSteer {
         pub thread_id: String,
         pub text: String,
+        #[serde(default)]
+        pub attachments: Vec<Attachment>,
+    }
+
+    /// Explicitly override a Codex guardian denial recorded on `item_id`
+    /// (`thread/approveGuardianDeniedAction`). Owner-only. → null
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadOverrideGuardian {
+        pub thread_id: String,
+        pub item_id: String,
     }
 
     /// Edit a queued message's text before its turn starts. → null

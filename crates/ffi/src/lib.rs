@@ -331,9 +331,45 @@ impl Core {
         Ok(on_runtime(async move { hub.send(&thread_id, &text).await }).await?)
     }
 
+    pub async fn send_with_attachments(
+        &self,
+        thread_id: String,
+        text: String,
+        attachments: Vec<AttachmentInput>,
+    ) -> Result<String> {
+        let hub = self.hub.clone();
+        let list: Vec<view::AttachmentInput> = attachments.into_iter().map(Into::into).collect();
+        Ok(
+            on_runtime(async move { hub.send_with_attachments(&thread_id, &text, &list).await })
+                .await?,
+        )
+    }
+
     pub async fn steer(&self, thread_id: String, text: String) -> Result<String> {
         let hub = self.hub.clone();
         Ok(on_runtime(async move { hub.steer(&thread_id, &text).await }).await?)
+    }
+
+    pub async fn steer_with_attachments(
+        &self,
+        thread_id: String,
+        text: String,
+        attachments: Vec<AttachmentInput>,
+    ) -> Result<String> {
+        let hub = self.hub.clone();
+        let list: Vec<view::AttachmentInput> = attachments.into_iter().map(Into::into).collect();
+        Ok(
+            on_runtime(async move { hub.steer_with_attachments(&thread_id, &text, &list).await })
+                .await?,
+        )
+    }
+
+    pub async fn override_guardian_denial(&self, thread_id: String, item_id: String) -> Result<()> {
+        let hub = self.hub.clone();
+        Ok(
+            on_runtime(async move { hub.override_guardian_denial(&thread_id, &item_id).await })
+                .await?,
+        )
     }
 
     pub async fn edit_queued(
@@ -1155,6 +1191,7 @@ pub struct ItemView {
     pub result: Option<String>,
     pub is_error: bool,
     pub sender_label: Option<String>,
+    pub can_override_guardian: bool,
 }
 
 impl From<view::ItemView> for ItemView {
@@ -1172,6 +1209,24 @@ impl From<view::ItemView> for ItemView {
             result: v.result,
             is_error: v.is_error,
             sender_label: v.sender_label,
+            can_override_guardian: v.can_override_guardian,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AttachmentInput {
+    pub name: String,
+    pub mime_type: String,
+    pub data_b64: String,
+}
+
+impl From<AttachmentInput> for view::AttachmentInput {
+    fn from(a: AttachmentInput) -> Self {
+        view::AttachmentInput {
+            name: a.name,
+            mime_type: a.mime_type,
+            data_b64: a.data_b64,
         }
     }
 }

@@ -965,3 +965,253 @@ async fn engine_accepts_auto_mode_and_records_conservative_fallback_visibly() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn codex_guardian_override_and_composer_attachments_end_to_end() {
+    use base64::Engine as _;
+
+    let dir = tmp("guardian-attach");
+    let home = dir.join("home");
+    let project = dir.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let captured_override = Arc::new(Mutex::new(None::<Value>));
+    let override_slot = captured_override.clone();
+
+    struct GuardianCodexProvider {
+        override_slot: Arc<Mutex<Option<Value>>>,
+    }
+
+    impl Provider for GuardianCodexProvider {
+        fn kind(&self) -> &'static str {
+            "codex"
+        }
+        fn name(&self) -> &'static str {
+            "Codex"
+        }
+        fn default_model(&self) -> &'static str {
+            "gpt-5.4"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![ModelInfo {
+                id: "gpt-5.4".into(),
+                name: "GPT-5.4".into(),
+                description: "Fake".into(),
+                supports_auto_mode: Some(true),
+            }]
+        }
+        fn start(&self, req: StartRequest) -> BoxFuture<'_, AgentResult<StartedSession>> {
+            let slot = self.override_slot.clone();
+            Box::pin(async move {
+                let (c_in, p_out) = tokio::io::duplex(64 * 1024);
+                let (p_in, c_out) = tokio::io::duplex(64 * 1024);
+                let transport = Transport {
+                    stdin: Box::new(c_in),
+                    stdout: Box::new(c_out),
+                    stderr: None,
+                    child: None,
+                };
+                let cwd_str = req.cwd.to_string_lossy().into_owned();
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(p_out).lines();
+                    let mut w = p_in;
+                    async fn send_json(w: &mut tokio::io::DuplexStream, v: Value) {
+                        let s = format!("{v}\n");
+                        let _ = w.write_all(s.as_bytes()).await;
+                        let _ = w.flush().await;
+                    }
+                    while let Ok(Some(line)) = r.next_line().await {
+                        let msg: Value = serde_json::from_str(&line).unwrap();
+                        match msg["method"].as_str().unwrap_or("") {
+                            "initialize" => {
+                                send_json(
+                                    &mut w,
+                                    json!({ "id": msg["id"], "result": { "userAgent": "codex/0.179.0" } }),
+                                )
+                                .await;
+                            }
+                            "thread/start" | "thread/resume" => {
+                                send_json(
+                                    &mut w,
+                                    json!({
+                                        "id": msg["id"],
+                                        "result": {
+                                            "approvalPolicy": "on-request",
+                                            "approvalsReviewer": "auto_review",
+                                            "cwd": cwd_str,
+                                            "model": "gpt-5.4",
+                                            "sandbox": "workspace-write",
+                                            "thread": { "id": "codex-ov-thr" }
+                                        }
+                                    }),
+                                )
+                                .await;
+                            }
+                            "turn/start" => {
+                                send_json(
+                                    &mut w,
+                                    json!({
+                                        "id": msg["id"],
+                                        "result": { "turn": { "id": "t1", "status": "inProgress", "items": [], "error": null } }
+                                    }),
+                                )
+                                .await;
+                                send_json(
+                                    &mut w,
+                                    json!({
+                                        "method": "item/autoApprovalReview/completed",
+                                        "params": {
+                                            "threadId": "codex-ov-thr",
+                                            "turnId": "t1",
+                                            "reviewId": "rev-e2e-1",
+                                            "decisionSource": "agent",
+                                            "completedAtMs": 1000,
+                                            "action": { "type": "execve", "command": ["git", "push"] },
+                                            "review": {
+                                                "status": "denied",
+                                                "riskLevel": "high",
+                                                "rationale": "Push requires approval"
+                                            }
+                                        }
+                                    }),
+                                )
+                                .await;
+                                send_json(
+                                    &mut w,
+                                    json!({
+                                        "method": "turn/completed",
+                                        "params": { "threadId": "codex-ov-thr", "turn": { "id": "t1", "status": "completed", "items": [], "error": null } }
+                                    }),
+                                )
+                                .await;
+                            }
+                            "thread/approveGuardianDeniedAction" => {
+                                *slot.lock().unwrap() = Some(msg["params"].clone());
+                                send_json(&mut w, json!({ "id": msg["id"], "result": {} })).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let opts = nc_codex::SessionOptions {
+                    cwd: req.cwd,
+                    add_dirs: vec![],
+                    model: req.model,
+                    permission_mode: req.permission_mode,
+                    resume_session_id: req.resume.then_some(req.session_id),
+                    client_name: "nix3code".into(),
+                    mcp_servers: req.mcp_servers,
+                };
+                let (session, events) =
+                    nc_codex::CodexSession::start(transport, opts, None).await?;
+                Ok((Arc::new(session) as Arc<dyn AgentSession>, events))
+            })
+        }
+        fn check_auth<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a [(String, String)],
+        ) -> BoxFuture<'a, AgentResult<Option<AuthStatus>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn start_login<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a [(String, String)],
+        ) -> BoxFuture<'a, AgentResult<LoginHandle>> {
+            Box::pin(async { Err(nc_agent::Error::Refused("fake".into())) })
+        }
+    }
+
+    let providers: Vec<Arc<dyn Provider>> = vec![Arc::new(GuardianCodexProvider { override_slot })];
+    let engine = Engine::open_with_providers(config(home.clone()), providers).unwrap();
+    let account = engine
+        .add_account_for("codex", "Codex", None, None)
+        .unwrap();
+
+    // Send initial message with a composer file attachment (materialized privately outside SQLite).
+    let att = nc_protocol::wire::ops::Attachment {
+        name: "../../notes.txt".into(),
+        mime_type: "text/plain".into(),
+        data_b64: base64::engine::general_purpose::STANDARD.encode(b"secret note content"),
+    };
+    let (thread, _) = engine
+        .start_thread_with_attachments(
+            &project,
+            &[],
+            &account,
+            "gpt-5.4",
+            "Check this file",
+            &[att],
+            false,
+            Some("auto"),
+        )
+        .await
+        .unwrap();
+
+    let detail = wait_for(&engine, &thread, |d| {
+        d.turns.len() == 1 && d.turns[0].status == TurnStatus::Completed
+    })
+    .await;
+
+    // Attachment materialized under `<home>/attachments/<thread>/` with sanitized basename.
+    let att_dir = home.join("attachments").join(&thread);
+    let entries: Vec<_> = std::fs::read_dir(&att_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-notes.txt")
+    );
+    assert_eq!(std::fs::read(&entries[0]).unwrap(), b"secret note content");
+
+    // Guardian denial item was recorded with is_error=true and guardianEvent payload.
+    let review_item = detail
+        .items
+        .iter()
+        .find(|i| {
+            i.kind == ItemKind::ToolCall
+                && i.tool.as_ref().is_some_and(|t| t.name == "AutoReview")
+                && i.is_error
+        })
+        .expect("denied AutoReview item");
+    assert!(
+        review_item
+            .tool
+            .as_ref()
+            .unwrap()
+            .input
+            .get("guardianEvent")
+            .is_some()
+    );
+
+    // Invoke explicit owner override -> RPC reaches Codex and flips item to is_error=false.
+    engine
+        .override_guardian_denial(&thread, &review_item.id)
+        .await
+        .unwrap();
+    let ov_params = captured_override.lock().unwrap().clone().unwrap();
+    assert_eq!(ov_params["threadId"], "codex-ov-thr");
+    assert_eq!(ov_params["event"]["id"], "rev-e2e-1");
+
+    let updated = engine.thread(&thread).unwrap().unwrap();
+    let updated_item = updated
+        .items
+        .iter()
+        .find(|i| i.id == review_item.id)
+        .unwrap();
+    assert!(!updated_item.is_error);
+
+    // Deleting the thread cleans up its private attachments directory.
+    engine.delete_thread(&thread).await.unwrap();
+    assert!(!att_dir.exists());
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

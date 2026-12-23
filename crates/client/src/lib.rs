@@ -600,20 +600,50 @@ impl Client {
 
     /// Start a turn. Returns its id.
     pub async fn send(&self, thread_id: &str, text: &str) -> Result<String> {
+        self.send_with_attachments(thread_id, text, &[]).await
+    }
+
+    /// Start a turn (or queue) with optional file/image attachments.
+    pub async fn send_with_attachments(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[ops::Attachment],
+    ) -> Result<String> {
         self.created(
             "thread.send",
-            json!({ "thread_id": thread_id, "text": text }),
+            json!({ "thread_id": thread_id, "text": text, "attachments": attachments }),
         )
         .await
     }
 
     /// Interrupt a running turn (if any) and run `text` next.
     pub async fn steer(&self, thread_id: &str, text: &str) -> Result<String> {
+        self.steer_with_attachments(thread_id, text, &[]).await
+    }
+
+    /// Steer with optional file/image attachments.
+    pub async fn steer_with_attachments(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[ops::Attachment],
+    ) -> Result<String> {
         self.created(
             "thread.steer",
-            json!({ "thread_id": thread_id, "text": text }),
+            json!({ "thread_id": thread_id, "text": text, "attachments": attachments }),
         )
         .await
+    }
+
+    /// Explicitly override a Codex guardian denial recorded on `item_id`.
+    pub async fn override_guardian_denial(&self, thread_id: &str, item_id: &str) -> Result<()> {
+        self.call(
+            "thread.override_guardian",
+            json!({ "thread_id": thread_id, "item_id": item_id }),
+        )
+        .await
+        .map(drop)
     }
 
     /// Edit a queued message's text.

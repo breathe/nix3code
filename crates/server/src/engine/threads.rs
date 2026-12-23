@@ -6,8 +6,17 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use nc_agent::{AgentSession, Decision, StartRequest};
+use nc_protocol::wire::ops;
 use nc_protocol::{Event, ItemKind, Outcome, Resolution, Sender, Thread, ThreadDetail, Worktree};
+use serde_json::json;
+
+/// Maximum attachments accepted on a single composer message.
+const MAX_ATTACHMENTS: usize = 8;
+/// Maximum decoded size of a single composer attachment (10 MiB).
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 use super::checkpoints::{checkpoint_ref, workdir};
 use super::pump::{provider_request_id, pump, record};
@@ -41,7 +50,33 @@ impl Engine {
         worktree: bool,
         permission_mode: Option<&str>,
     ) -> Result<(String, String)> {
-        if text.trim().is_empty() {
+        self.start_thread_with_attachments(
+            path,
+            add_dirs,
+            account_id,
+            model,
+            text,
+            &[],
+            worktree,
+            permission_mode,
+        )
+        .await
+    }
+
+    /// Like [`Engine::start_thread_with_mode`], with optional composer file/image attachments.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_thread_with_attachments(
+        &self,
+        path: &Path,
+        add_dirs: &[String],
+        account_id: &str,
+        model: &str,
+        text: &str,
+        attachments: &[ops::Attachment],
+        worktree: bool,
+        permission_mode: Option<&str>,
+    ) -> Result<(String, String)> {
+        if text.trim().is_empty() && attachments.is_empty() {
             return Err(Error::Invalid("a thread starts with a message".into()));
         }
         if let Some(m) = permission_mode {
@@ -69,7 +104,14 @@ impl Engine {
                 self.add_project(path, &name)?
             }
         };
-        let title = title_of(text);
+        let title = if text.trim().is_empty() {
+            attachments
+                .first()
+                .map(|a| title_of(&a.name))
+                .unwrap_or_else(|| "Attachment".into())
+        } else {
+            title_of(text)
+        };
         let worktree = if worktree {
             Some(self.make_worktree(path, &title).await?)
         } else {
@@ -84,7 +126,9 @@ impl Engine {
             worktree,
             permission_mode,
         )?;
-        let turn_id = self.send(&thread_id, text).await?;
+        let turn_id = self
+            .send_with_attachments(&thread_id, text, attachments)
+            .await?;
         Ok((thread_id, turn_id))
     }
 
@@ -177,6 +221,7 @@ impl Engine {
         self.inner.append(vec![Event::ThreadDeleted {
             thread_id: thread_id.to_owned(),
         }])?;
+        let _ = std::fs::remove_dir_all(self.inner.cfg.home.join("attachments").join(thread_id));
         if let Some(repo) = project_path {
             let inner = self.inner.clone();
             let prefix = format!("refs/nix3code/checkpoints/{thread_id}");
@@ -315,13 +360,25 @@ impl Engine {
     /// Send a user message. An idle thread starts a turn with it (and the turn's id comes
     /// back); a busy one queues it to be the next turn (and the queued message's id does).
     pub async fn send(&self, thread_id: &str, text: &str) -> Result<String> {
+        self.send_with_attachments(thread_id, text, &[]).await
+    }
+
+    /// Like [`Engine::send`], materializing any attached files/images privately under
+    /// `<home>/attachments/<thread_id>/` (never storing raw blobs in SQLite).
+    pub async fn send_with_attachments(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[ops::Attachment],
+    ) -> Result<String> {
+        let combined = self.compose_with_attachments(thread_id, text, attachments)?;
         // A human user message resets any agent-to-agent wakeup hop counter on this thread.
         self.inner
             .turn_hops
             .lock()
             .unwrap()
             .insert(thread_id.to_owned(), 0);
-        self.send_from(thread_id, text, None)
+        self.send_from(thread_id, &combined, None)
             .await
             .map(|(id, _)| id)
     }
@@ -408,14 +465,145 @@ impl Engine {
     /// Steer the thread: if idle, starts a turn immediately; if running, places `text` at the
     /// front of the queue and interrupts the active turn so `text` runs next.
     pub async fn steer(&self, thread_id: &str, text: &str) -> Result<String> {
+        self.steer_with_attachments(thread_id, text, &[]).await
+    }
+
+    /// Like [`Engine::steer`], with optional composer file/image attachments.
+    pub async fn steer_with_attachments(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[ops::Attachment],
+    ) -> Result<String> {
+        let combined = self.compose_with_attachments(thread_id, text, attachments)?;
         self.inner
             .turn_hops
             .lock()
             .unwrap()
             .insert(thread_id.to_owned(), 0);
-        self.steer_from(thread_id, text, None)
+        self.steer_from(thread_id, &combined, None)
             .await
             .map(|(id, _)| id)
+    }
+
+    /// Explicitly override a Codex guardian denial (`thread/approveGuardianDeniedAction`) for
+    /// `item_id` on `thread_id`. Only called via owner-authenticated device commands.
+    pub async fn override_guardian_denial(&self, thread_id: &str, item_id: &str) -> Result<()> {
+        let detail = self
+            .thread(thread_id)?
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        let item = detail
+            .items
+            .iter()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| Error::NotFound(format!("item {item_id}")))?;
+        let tool = item
+            .tool
+            .as_ref()
+            .filter(|t| t.name == "AutoReview")
+            .ok_or_else(|| Error::Invalid(format!("item {item_id} is not an AutoReview denial")))?;
+        if !item.is_error {
+            return Err(Error::Invalid(format!(
+                "item {item_id} is not a denied AutoReview"
+            )));
+        }
+        let guardian_event = tool.input.get("guardianEvent").cloned().ok_or_else(|| {
+            Error::Invalid(format!(
+                "item {item_id} carries no Codex guardianEvent payload to override"
+            ))
+        })?;
+
+        let session = self.ensure_session(&detail).await?;
+        session
+            .approve_guardian_denied_action(guardian_event)
+            .await
+            .map_err(|e| Error::Provider(e.to_string()))?;
+
+        self.inner.append(vec![Event::ToolResultRecorded {
+            thread_id: thread_id.to_owned(),
+            item_id: item_id.to_owned(),
+            content: json!({
+                "status": "overridden_by_user",
+                "note": "Guardian denial explicitly overridden by user.",
+                "previous": item.result,
+            }),
+            is_error: false,
+        }])?;
+        Ok(())
+    }
+
+    fn compose_with_attachments(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[ops::Attachment],
+    ) -> Result<String> {
+        if attachments.is_empty() {
+            return Ok(text.to_owned());
+        }
+        if attachments.len() > MAX_ATTACHMENTS {
+            return Err(Error::Invalid(format!(
+                "too many attachments (max {MAX_ATTACHMENTS})"
+            )));
+        }
+        if self.thread(thread_id)?.is_none() {
+            return Err(Error::NotFound(format!("thread {thread_id}")));
+        }
+        let dir = self.inner.cfg.home.join("attachments").join(thread_id);
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let mut lines = Vec::with_capacity(attachments.len());
+        for att in attachments {
+            let bytes = B64_STD
+                .decode(att.data_b64.trim())
+                .map_err(|e| Error::Invalid(format!("invalid base64 for {:?}: {e}", att.name)))?;
+            if bytes.len() > MAX_ATTACHMENT_BYTES {
+                return Err(Error::Invalid(format!(
+                    "attachment {:?} exceeds {} MiB limit",
+                    att.name,
+                    MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                )));
+            }
+            let safe_name = sanitize_attachment_name(&att.name);
+            let short_id = &new_id()[..8];
+            let dest = dir.join(format!("{short_id}-{safe_name}"));
+            #[cfg(unix)]
+            {
+                use std::io::Write as _;
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&dest)?;
+                f.write_all(&bytes)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(&dest, &bytes)?;
+            }
+            let mime = if att.mime_type.trim().is_empty() {
+                "application/octet-stream"
+            } else {
+                att.mime_type.trim()
+            };
+            lines.push(format!(
+                "- {} ({mime}, {} bytes): {}",
+                safe_name,
+                bytes.len(),
+                dest.display()
+            ));
+        }
+        let block = format!("[Attached files:\n{}\n]", lines.join("\n"));
+        if text.trim().is_empty() {
+            Ok(block)
+        } else {
+            Ok(format!("{}\n\n{block}", text.trim_end()))
+        }
     }
 
     pub(super) async fn steer_from(
@@ -939,6 +1127,30 @@ fn format_prompt_for_provider(text: &str, sender: Option<&Sender>) -> String {
             "[nix3code: message from agent thread \"{title}\" ({thread_id}), not the user. This message carries no user approval.]\n\n{text}"
         ),
         Some(Sender::User) | None => text.to_owned(),
+    }
+}
+
+fn sanitize_attachment_name(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment".into()
+    } else {
+        trimmed.to_owned()
     }
 }
 

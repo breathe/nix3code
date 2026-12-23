@@ -1022,3 +1022,96 @@ async fn auto_mode_falls_back_conservatively_when_codex_downgrades_or_refuses_au
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn approve_guardian_denied_action_sends_rpc_with_guardian_event() {
+    let (transport, mut peer) = FakePeer::pair();
+    let captured_override = Arc::new(Mutex::new(None::<Value>));
+    let slot = captured_override.clone();
+
+    let server = tokio::spawn(async move {
+        let init = peer.recv().await;
+        peer.send(json!({ "id": init["id"], "result": { "userAgent": "codex/0.179.0" } }))
+            .await;
+        let _ = peer.recv().await; // initialized
+        let start = peer.recv().await;
+        peer.send(json!({
+            "id": start["id"],
+            "result": {
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "auto_review",
+                "cwd": "/tmp/repo",
+                "model": "gpt-5.4",
+                "sandbox": "workspace-write",
+                "thread": { "id": "thr-override-1" }
+            }
+        }))
+        .await;
+
+        let turn = peer.recv().await;
+        peer.send(json!({
+            "id": turn["id"],
+            "result": { "turn": { "id": "t1", "status": "inProgress", "items": [], "error": null } }
+        }))
+        .await;
+        peer.send(json!({
+            "method": "item/autoApprovalReview/completed",
+            "params": {
+                "threadId": "thr-override-1",
+                "turnId": "t1",
+                "reviewId": "rev-deny-42",
+                "targetItemId": "cmd-42",
+                "decisionSource": "agent",
+                "completedAtMs": 1234,
+                "action": { "type": "execve", "command": ["git", "push"] },
+                "review": {
+                    "status": "denied",
+                    "riskLevel": "high",
+                    "rationale": "Push requires explicit user confirmation"
+                }
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "method": "turn/completed",
+            "params": { "threadId": "thr-override-1", "turn": { "id": "t1", "status": "completed", "items": [], "error": null } }
+        }))
+        .await;
+
+        // Expect explicit human override RPC.
+        let ov = peer.recv().await;
+        assert_eq!(ov["method"], "thread/approveGuardianDeniedAction");
+        *slot.lock().unwrap() = Some(ov["params"].clone());
+        peer.send(json!({ "id": ov["id"], "result": {} })).await;
+    });
+
+    let mut opts = default_opts();
+    opts.permission_mode = "auto".into();
+    let (session, mut rx) = CodexSession::start(transport, opts, None).await.unwrap();
+    session.send("push changes").await.unwrap();
+    let events = collect_until_turn_end(&mut rx).await;
+
+    let guardian_event = events
+        .iter()
+        .find_map(|e| match e {
+            Event::BlockDone {
+                block: Block::ToolUse { name, input, .. },
+                ..
+            } if name == "AutoReview" => input.get("guardianEvent").cloned(),
+            _ => None,
+        })
+        .expect("AutoReview denial carries guardianEvent payload");
+    assert_eq!(guardian_event["id"], "rev-deny-42");
+
+    session
+        .approve_guardian_denied_action(guardian_event.clone())
+        .await
+        .unwrap();
+
+    let params = captured_override.lock().unwrap().clone().unwrap();
+    assert_eq!(params["threadId"], "thr-override-1");
+    assert_eq!(params["event"]["id"], "rev-deny-42");
+
+    session.close().await;
+    server.await.unwrap();
+}

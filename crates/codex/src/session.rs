@@ -411,6 +411,8 @@ struct Shared {
     session_id: Mutex<String>,
     effective_mode: Mutex<String>,
     turn_errors: Mutex<Vec<String>>,
+    /// Verbatim `GuardianAssessmentEvent` payloads captured from `codex/event/guardian_assessment`.
+    guardian_events: Mutex<HashMap<String, Value>>,
 }
 
 /// One live `codex app-server --stdio` session.
@@ -446,6 +448,7 @@ impl CodexSession {
             session_id: Mutex::new(String::new()),
             effective_mode: Mutex::new(opts.permission_mode.clone()),
             turn_errors: Mutex::default(),
+            guardian_events: Mutex::default(),
         });
 
         let reader_shared = shared.clone();
@@ -486,6 +489,7 @@ impl CodexSession {
             session_id: Mutex::new(String::new()),
             effective_mode: Mutex::new("default".into()),
             turn_errors: Mutex::default(),
+            guardian_events: Mutex::default(),
         });
         let reader_shared = shared.clone();
         let reader_task = tokio::spawn(async move {
@@ -782,6 +786,26 @@ impl AgentSession for CodexSession {
 
             let reply = build_approval_reply(&pending.kind, decision);
             write_frame(&self.shared, &wire::response_ok(pending.rpc_id, reply)).await
+        })
+    }
+
+    fn approve_guardian_denied_action<'a>(&'a self, event: Value) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let thread_id = self.shared.session_id.lock().unwrap().clone();
+            if thread_id.is_empty() {
+                return Err(Error::Closed);
+            }
+            let _ = rpc_call(
+                &self.shared,
+                "thread/approveGuardianDeniedAction",
+                json!({
+                    "threadId": thread_id,
+                    "event": event,
+                }),
+                STARTUP_TIMEOUT,
+            )
+            .await?;
+            Ok(())
         })
     }
 
@@ -1343,6 +1367,17 @@ fn handle_notification(shared: &Shared, method: &str, params: Value) {
                 _ => {}
             }
         }
+        "codex/event/guardian_assessment" => {
+            if let Some(msg) = params.get("msg")
+                && let Some(id) = msg.get("id").and_then(Value::as_str)
+            {
+                shared
+                    .guardian_events
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), msg.clone());
+            }
+        }
         "item/autoApprovalReview/started" => {
             let review_id = params["reviewId"].as_str().unwrap_or("");
             tracing::debug!(review_id = %review_id, "codex auto_review started");
@@ -1352,6 +1387,7 @@ fn handle_notification(shared: &Shared, method: &str, params: Value) {
             let review = &params["review"];
             let status = review["status"].as_str().unwrap_or("unknown");
             let risk_level = review["riskLevel"].as_str();
+            let user_authorization = review["userAuthorization"].as_str();
             let rationale = review["rationale"].as_str();
             let action = params.get("action").cloned().unwrap_or(Value::Null);
             let is_error = status != "approved";
@@ -1360,12 +1396,33 @@ fn handle_notification(shared: &Shared, method: &str, params: Value) {
                 None => status.to_owned(),
             };
             let tool_id = format!("auto_review_{review_id}");
-            let input = json!({
-                "summary": summary,
-                "status": status,
-                "riskLevel": risk_level,
-                "action": action,
-            });
+            let mut input_obj = Map::new();
+            input_obj.insert("summary".into(), json!(summary));
+            input_obj.insert("status".into(), json!(status));
+            input_obj.insert("riskLevel".into(), json!(risk_level));
+            input_obj.insert("action".into(), action.clone());
+            if status == "denied" {
+                let guardian_event = shared
+                    .guardian_events
+                    .lock()
+                    .unwrap()
+                    .remove(review_id)
+                    .unwrap_or_else(|| {
+                        json!({
+                            "id": review_id,
+                            "target_item_id": params.get("targetItemId").cloned().unwrap_or(Value::Null),
+                            "turn_id": params["turnId"].as_str().unwrap_or(""),
+                            "status": status,
+                            "risk_level": risk_level,
+                            "user_authorization": user_authorization,
+                            "rationale": rationale,
+                            "decision_source": params.get("decisionSource").cloned().unwrap_or(Value::Null),
+                            "action": action,
+                        })
+                    });
+                input_obj.insert("guardianEvent".into(), guardian_event);
+            }
+            let input = Value::Object(input_obj);
             let output = json!({
                 "status": status,
                 "riskLevel": risk_level,

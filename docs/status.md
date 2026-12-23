@@ -16,10 +16,9 @@ shrink to nothing.
   wired yet.
 - **First-class native `auto` permission mode.** Wired across `nc-protocol`, `nc-agent`,
   `nc-claude`, `nc-codex`, `nc-acp`, `nc-server`, `nc-client`, `nc-ffi`, Iced, and SwiftUI
-  (with separate explicit `bypassPermissions`, honest unavailability fallback to `default`,
-  and Codex `item/autoApprovalReview/completed` + denial surfacing). Still missing: a UI
-  action to explicitly invoke Codex's `thread/approveGuardianDeniedAction` when the human
-  chooses to override a guardian denial.
+  (with separate explicit `bypassPermissions`, fail-closed unavailability fallback to
+  `default`, Codex `item/autoApprovalReview/completed` + denial surfacing, and explicit human
+  override via `thread/approveGuardianDeniedAction`).
 - **Server-managed Nix devShell, confinement & high-authority MCP grants.** Part 1 (cached
   host-side `provable shell-env` resolution, automatic re-observation across turns and PTYs,
   protected-key/domain-isolation ordering) and Part 2a (host-side git hook/fsmonitor
@@ -32,8 +31,9 @@ shrink to nothing.
 
 ## Daily-driver capabilities
 
-- **Composer extras.** "Always allow" rule suggestions and composer file/image attachments
-  are not built yet (`@`-mention file search and `/` slash commands are live).
+- **Composer extras.** `@`-mention file search, `/` slash commands, and composer file/image
+  attachments (private per-thread storage outside SQLite, Iced & SwiftUI pickers) are live;
+  persistent "Always allow" rule suggestions await Part 2b OS confinement / grant semantics.
 - **Agent orchestration & MCP.** Stage 1 is live on `POST /v1/mcp`: server-stamped
   `User | Agent` sender provenance across protocol/store/UI (Iced & SwiftUI), `thread_list`,
   `thread_search`, compact `thread_read` (`messages` / `activity` / `raw`), `thread_send`

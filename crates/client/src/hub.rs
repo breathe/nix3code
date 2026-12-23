@@ -445,9 +445,50 @@ impl Hub {
         c.send(thread_id, text).await
     }
 
+    pub async fn send_with_attachments(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[crate::view::AttachmentInput],
+    ) -> Result<String> {
+        let c = self.host_of(thread_id)?.client.clone();
+        let wire: Vec<nc_protocol::wire::ops::Attachment> = attachments
+            .iter()
+            .map(|a| nc_protocol::wire::ops::Attachment {
+                name: a.name.clone(),
+                mime_type: a.mime_type.clone(),
+                data_b64: a.data_b64.clone(),
+            })
+            .collect();
+        c.send_with_attachments(thread_id, text, &wire).await
+    }
+
     pub async fn steer(&self, thread_id: &str, text: &str) -> Result<String> {
         let c = self.host_of(thread_id)?.client.clone();
         c.steer(thread_id, text).await
+    }
+
+    pub async fn steer_with_attachments(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[crate::view::AttachmentInput],
+    ) -> Result<String> {
+        let c = self.host_of(thread_id)?.client.clone();
+        let wire: Vec<nc_protocol::wire::ops::Attachment> = attachments
+            .iter()
+            .map(|a| nc_protocol::wire::ops::Attachment {
+                name: a.name.clone(),
+                mime_type: a.mime_type.clone(),
+                data_b64: a.data_b64.clone(),
+            })
+            .collect();
+        c.steer_with_attachments(thread_id, text, &wire).await
+    }
+
+    pub async fn override_guardian_denial(&self, thread_id: &str, item_id: &str) -> Result<()> {
+        let c = self.host_of(thread_id)?.client.clone();
+        c.override_guardian_denial(thread_id, item_id).await
     }
 
     pub async fn edit_queued(&self, thread_id: &str, message_id: &str, text: &str) -> Result<()> {

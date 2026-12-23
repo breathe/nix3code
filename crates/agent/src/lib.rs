@@ -272,6 +272,17 @@ pub trait AgentSession: Send + Sync {
     /// Answer an open permission request.
     fn respond<'a>(&'a self, request_id: &'a str, decision: Decision) -> BoxFuture<'a, Result<()>>;
 
+    /// Explicitly override a provider-native guardian denial (e.g. Codex
+    /// `thread/approveGuardianDeniedAction`). Providers without guardian override return
+    /// [`Error::Refused`].
+    fn approve_guardian_denied_action<'a>(&'a self, _event: Value) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::Refused(
+                "this provider does not support guardian denial override".into(),
+            ))
+        })
+    }
+
     /// Close stdin and wait briefly for the process to exit gracefully.
     fn close(&self) -> BoxFuture<'_, ()>;
 

@@ -1,9 +1,10 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Actions a pure thread view can invoke, decoupled from `AppModel` for offline `#Preview`s.
 struct ThreadActions {
-    var send: (String) -> Void = { _ in }
-    var steer: (String) -> Void = { _ in }
+    var send: (String, [AttachmentInput]) -> Void = { _, _ in }
+    var steer: (String, [AttachmentInput]) -> Void = { _, _ in }
     var interrupt: () -> Void = {}
     var editQueued: (String, String) -> Void = { _, _ in }
     var moveQueued: (String, UInt32) -> Void = { _, _ in }
@@ -12,6 +13,7 @@ struct ThreadActions {
     var respond: (String, Bool) -> Void = { _, _ in }
     var answerQuestions: (String, [String: String]) -> Void = { _, _ in }
     var answerSecret: (String, String?) -> Void = { _, _ in }
+    var overrideGuardian: (String) -> Void = { _ in }
     var rename: (String) -> Void = { _ in }
     var pin: (Bool) -> Void = { _ in }
     var archive: () -> Void = {}
@@ -31,8 +33,8 @@ struct ThreadDetailView: View {
         ThreadContentView(
             thread: thread,
             actions: ThreadActions(
-                send: { model.send($0) },
-                steer: { model.steer($0) },
+                send: { model.send($0, attachments: $1) },
+                steer: { model.steer($0, attachments: $1) },
                 interrupt: { model.interrupt() },
                 editQueued: { model.editQueued($0, text: $1) },
                 moveQueued: { model.moveQueued($0, to: $1) },
@@ -41,6 +43,7 @@ struct ThreadDetailView: View {
                 respond: { model.respond($0, allow: $1) },
                 answerQuestions: { model.respondQuestions($0, answers: $1) },
                 answerSecret: { model.respondSecret($0, secret: $1) },
+                overrideGuardian: { model.overrideGuardianDenial($0) },
                 rename: { model.renameThread(thread.id, title: $0) },
                 pin: { model.pinThread(thread.id, pinned: $0) },
                 archive: { model.archiveThread(thread.id, archived: true) },
@@ -82,6 +85,7 @@ struct ThreadContentView: View {
                                 onRespond: actions.respond,
                                 onAnswerQuestions: actions.answerQuestions,
                                 onAnswerSecret: actions.answerSecret,
+                                onOverrideGuardian: actions.overrideGuardian,
                                 onRollback: { actions.rollback(turn.id) },
                                 onLoadDiff: { await actions.loadDiff(turn.id) }
                             )
@@ -255,6 +259,7 @@ struct TurnSection: View {
     var onRespond: (String, Bool) -> Void = { _, _ in }
     var onAnswerQuestions: (String, [String: String]) -> Void = { _, _ in }
     var onAnswerSecret: (String, String?) -> Void = { _, _ in }
+    var onOverrideGuardian: (String) -> Void = { _ in }
     var onRollback: () -> Void = {}
     var onLoadDiff: () async -> [FileDiffView]? = { [] }
     @State private var confirmingRollback = false
@@ -271,7 +276,8 @@ struct TurnSection: View {
                     request: requests.first { $0.itemId == item.id && $0.state == .pending },
                     onRespond: onRespond,
                     onAnswerQuestions: onAnswerQuestions,
-                    onAnswerSecret: onAnswerSecret
+                    onAnswerSecret: onAnswerSecret,
+                    onOverrideGuardian: onOverrideGuardian
                 )
             }
             // Approvals not tied to a shown tool call.
@@ -430,6 +436,7 @@ struct ItemRow: View {
     var onRespond: (String, Bool) -> Void = { _, _ in }
     var onAnswerQuestions: (String, [String: String]) -> Void = { _, _ in }
     var onAnswerSecret: (String, String?) -> Void = { _, _ in }
+    var onOverrideGuardian: (String) -> Void = { _ in }
 
     var body: some View {
         switch item.kind {
@@ -467,6 +474,17 @@ struct ItemRow: View {
         case .tool:
             VStack(alignment: .leading, spacing: 6) {
                 ToolRow(item: item)
+                if item.canOverrideGuardian {
+                    HStack(spacing: 8) {
+                        Button("Override & Allow") { onOverrideGuardian(item.id) }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                        Text("Explicitly approve this guardian-denied action.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if let request {
                     RequestCard(
                         request: request,
@@ -699,6 +717,7 @@ struct ComposerBox<Choices: View>: View {
     let prompt: String
     let running: Bool
     let canSend: Bool
+    var allowEmptyText: Bool = false
     let send: () -> Void
     let stop: () -> Void
     var steer: (() -> Void)? = nil
@@ -752,15 +771,15 @@ struct ComposerBox<Choices: View>: View {
     }
 
     private var ready: Bool {
-        canSend && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        canSend && (allowEmptyText || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 }
 
 struct ThreadComposer: View {
     let running: Bool
     let info: ThreadInfo
-    var onSend: (String) -> Void = { _ in }
-    var onSteer: (String) -> Void = { _ in }
+    var onSend: (String, [AttachmentInput]) -> Void = { _, _ in }
+    var onSteer: (String, [AttachmentInput]) -> Void = { _, _ in }
     var onInterrupt: () -> Void = {}
     var onSetMode: (String) -> Void = { _ in }
     var onRename: (String) -> Void = { _ in }
@@ -770,6 +789,8 @@ struct ThreadComposer: View {
     var onSearchFiles: (String) async -> [String] = { _ in [] }
     @State private var text = ""
     @State private var mentions: [String] = []
+    @State private var attachments: [AttachmentInput] = []
+    @State private var pickingFiles = false
 
     /// Active `@query` token at the end of the composer, if any.
     private var mentionQuery: String? {
@@ -823,17 +844,54 @@ struct ThreadComposer: View {
                     }
                 }
             }
+            if !attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(attachments.enumerated()), id: \.offset) { idx, att in
+                            HStack(spacing: 4) {
+                                Label(att.name, systemImage: "paperclip")
+                                    .font(.caption)
+                                Button {
+                                    attachments.remove(at: idx)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+            }
             ComposerBox(
                 text: $text,
                 prompt: "Reply… (@ to mention a file, / for commands)",
                 running: running,
                 canSend: true,
+                allowEmptyText: !attachments.isEmpty,
                 send: send,
                 stop: onInterrupt,
                 steer: steer
             ) {
+                Button { pickingFiles = true } label: {
+                    Image(systemName: "paperclip")
+                }
+                .buttonStyle(.plain)
+                .help("Attach file or image")
                 Text("\(info.accountName) · \(info.modelName)").font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 PermissionModeMenu(mode: info.permissionMode, disabled: running, onSelect: onSetMode)
+            }
+            .fileImporter(
+                isPresented: $pickingFiles,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                if case .success(let urls) = result {
+                    attachFiles(urls)
+                }
             }
         }
         .frame(maxWidth: 860)
@@ -862,9 +920,23 @@ struct ThreadComposer: View {
         mentions = []
     }
 
+    private func attachFiles(_ urls: [URL]) {
+        for url in urls where attachments.count < 8 {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url), data.count <= 10 * 1024 * 1024 else { continue }
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            attachments.append(AttachmentInput(
+                name: url.lastPathComponent,
+                mimeType: mime,
+                dataB64: data.base64EncodedString()
+            ))
+        }
+    }
+
     private func send() {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let action = parseSlashCommand(input: trimmed) {
+        if attachments.isEmpty, let action = parseSlashCommand(input: trimmed) {
             text = ""
             mentions = []
             switch action {
@@ -877,14 +949,16 @@ struct ThreadComposer: View {
             }
             return
         }
-        onSend(trimmed)
+        onSend(trimmed, attachments)
         text = ""
         mentions = []
+        attachments = []
     }
 
     private func steer() {
-        onSteer(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        onSteer(text.trimmingCharacters(in: .whitespacesAndNewlines), attachments)
         text = ""
         mentions = []
+        attachments = []
     }
 }

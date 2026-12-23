@@ -142,14 +142,38 @@ final class AppModel {
         }
     }
 
-    func send(_ text: String) {
+    func send(_ text: String, attachments: [AttachmentInput] = []) {
         guard let core, let id = selection else { return }
-        Task { await run { _ = try await core.send(threadId: id, text: text) } }
+        Task {
+            await run {
+                if attachments.isEmpty {
+                    _ = try await core.send(threadId: id, text: text)
+                } else {
+                    _ = try await core.sendWithAttachments(threadId: id, text: text, attachments: attachments)
+                }
+            }
+        }
     }
 
-    func steer(_ text: String) {
+    func steer(_ text: String, attachments: [AttachmentInput] = []) {
         guard let core, let id = selection else { return }
-        Task { await run { _ = try await core.steer(threadId: id, text: text) } }
+        Task {
+            await run {
+                if attachments.isEmpty {
+                    _ = try await core.steer(threadId: id, text: text)
+                } else {
+                    _ = try await core.steerWithAttachments(threadId: id, text: text, attachments: attachments)
+                }
+            }
+        }
+    }
+
+    func overrideGuardianDenial(_ itemId: String) {
+        guard let core, let id = selection else { return }
+        Task {
+            await run { try await core.overrideGuardianDenial(threadId: id, itemId: itemId) }
+            if selection == id { thread = core.thread(id: id) }
+        }
     }
 
     func editQueued(_ messageId: String, text: String) {

@@ -158,6 +158,14 @@ pub fn view_item_card<'a>(
                 .padding([1, 6]),
         );
     }
+    if item.can_override_guardian {
+        hdr = hdr.push(
+            button(text("Override & Allow").size(10))
+                .on_press(Message::OverrideGuardianDenial(item.id.clone()))
+                .padding([1, 7])
+                .style(button::danger),
+        );
+    }
 
     let mut cur = SegmentCursor::new(idx, selection);
     let body: Element<'a, Message> = match item.kind {

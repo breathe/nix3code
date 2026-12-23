@@ -112,10 +112,14 @@ pub enum Message {
     SubmitQuestionAnswers(String),
     SecretDraftChanged(String, String),
     SubmitSecret(String),
+    OverrideGuardianDenial(String),
     WithdrawQueued(String),
 
-    // Multiline composer & slash/@ helpers
+    // Multiline composer, attachments & slash/@ helpers
     ComposerAction(text_editor::Action),
+    AttachmentPathChanged(String),
+    AddAttachment,
+    RemoveAttachment(usize),
     SubmitComposer,
     ApplySlashCommand(String),
     InsertFileMention(String),
@@ -175,8 +179,11 @@ pub struct App {
     pub question_answers: HashMap<(String, String), String>,
 
     pub composer: text_editor::Content,
+    pub attachment_path_draft: String,
+    pub pending_attachments: Vec<nc_client::view::AttachmentInput>,
     pub mention_suggestions: Vec<String>,
     pub submitted_messages: Vec<String>,
+    pub overridden_guardian_items: Vec<String>,
     pub last_copied: Option<String>,
 
     pub terminal_drawer_open: bool,
@@ -240,8 +247,11 @@ impl App {
             secret_drafts: HashMap::new(),
             question_answers: HashMap::new(),
             composer: text_editor::Content::new(),
+            attachment_path_draft: String::new(),
+            pending_attachments: Vec::new(),
             mention_suggestions: Vec::new(),
             submitted_messages: Vec::new(),
+            overridden_guardian_items: Vec::new(),
             last_copied: None,
             terminal_drawer_open: false,
             terminals: Vec::new(),
@@ -710,6 +720,26 @@ impl App {
                         .map(|()| "Secret delivered in memory.".into())
                 })
             }
+            Message::OverrideGuardianDenial(item_id) => {
+                self.overridden_guardian_items.push(item_id.clone());
+                if let Some(t) = &mut self.thread
+                    && let Some(slot) = t.items.iter_mut().find(|i| i.id == item_id)
+                {
+                    let mut updated = (**slot).clone();
+                    updated.is_error = false;
+                    updated.can_override_guardian = false;
+                    updated.result = Some("Overridden by user".into());
+                    *slot = Arc::new(updated);
+                }
+                let Some(thread_id) = self.selected_thread_id.clone() else {
+                    return Task::none();
+                };
+                self.hub_task(move |hub| async move {
+                    hub.override_guardian_denial(&thread_id, &item_id)
+                        .await
+                        .map(|()| "Guardian denial overridden.".into())
+                })
+            }
             Message::WithdrawQueued(message_id) => {
                 let Some(thread_id) = self.selected_thread_id.clone() else {
                     return Task::none();
@@ -755,25 +785,87 @@ impl App {
                 self.mention_suggestions.clear();
                 Task::none()
             }
+            Message::AttachmentPathChanged(p) => {
+                self.attachment_path_draft = p;
+                Task::none()
+            }
+            Message::AddAttachment => {
+                let raw = self.attachment_path_draft.trim().to_owned();
+                if raw.is_empty() {
+                    return Task::none();
+                }
+                if self.pending_attachments.len() >= 8 {
+                    self.status_banner = Some("Maximum 8 attachments per message.".into());
+                    return Task::none();
+                }
+                let path = std::path::PathBuf::from(&raw);
+                match std::fs::read(&path) {
+                    Ok(bytes) if bytes.len() <= 10 * 1024 * 1024 => {
+                        use base64::Engine as _;
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("attachment")
+                            .to_owned();
+                        let mime_type = guess_mime(&name).to_owned();
+                        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        self.pending_attachments
+                            .push(nc_client::view::AttachmentInput {
+                                name,
+                                mime_type,
+                                data_b64,
+                            });
+                        self.attachment_path_draft.clear();
+                    }
+                    Ok(_) => {
+                        self.status_banner = Some("Attachment exceeds 10 MiB limit.".into());
+                    }
+                    Err(e) => {
+                        self.status_banner = Some(format!("Cannot attach {raw}: {e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::RemoveAttachment(idx) => {
+                if idx < self.pending_attachments.len() {
+                    self.pending_attachments.remove(idx);
+                }
+                Task::none()
+            }
             Message::SubmitComposer => {
                 let body = self.composer.text().trim().to_owned();
-                if body.is_empty() {
+                let attachments = std::mem::take(&mut self.pending_attachments);
+                if body.is_empty() && attachments.is_empty() {
                     return Task::none();
                 }
                 self.composer = text_editor::Content::new();
                 self.mention_suggestions.clear();
 
                 // First check shared Rust slash commands (`/plan`, `/pin`, `/terminal`, ...).
-                if let Some(action) = parse_slash_command(&body) {
+                if attachments.is_empty()
+                    && let Some(action) = parse_slash_command(&body)
+                {
                     return self.dispatch_slash_action(action);
                 }
 
-                self.submitted_messages.push(body.clone());
+                let recorded = if attachments.is_empty() {
+                    body.clone()
+                } else {
+                    let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
+                    format!("{body} [attachments: {}]", names.join(", "))
+                };
+                self.submitted_messages.push(recorded);
                 let Some(thread_id) = self.selected_thread_id.clone() else {
                     return Task::none();
                 };
                 self.hub_task(move |hub| async move {
-                    hub.send(&thread_id, &body).await.map(|_| String::new())
+                    if attachments.is_empty() {
+                        hub.send(&thread_id, &body).await.map(|_| String::new())
+                    } else {
+                        hub.send_with_attachments(&thread_id, &body, &attachments)
+                            .await
+                            .map(|_| String::new())
+                    }
                 })
             }
 
@@ -1396,6 +1488,32 @@ impl App {
             col = col.push(mrow);
         }
 
+        // Composer attachments bar (chips + local path attach)
+        if !self.pending_attachments.is_empty() {
+            let mut chips = Row::new().spacing(6).align_y(iced::Alignment::Center);
+            for (idx, att) in self.pending_attachments.iter().enumerate() {
+                chips = chips.push(
+                    button(text(format!("📎 {} ×", att.name)).size(11))
+                        .on_press(Message::RemoveAttachment(idx))
+                        .padding([2, 7]),
+                );
+            }
+            col = col.push(chips);
+        }
+        let attach_row = row![
+            text_input("Attach file/image path…", &self.attachment_path_draft)
+                .on_input(Message::AttachmentPathChanged)
+                .on_submit(Message::AddAttachment)
+                .size(11)
+                .width(Length::Fill),
+            button(text("Attach").size(11))
+                .on_press(Message::AddAttachment)
+                .padding([3, 8]),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+        col = col.push(attach_row);
+
         // Multiline composer (Enter submits, Shift+Enter inserts newline)
         let editor = text_editor(&self.composer)
             .id("composer")
@@ -1653,6 +1771,25 @@ fn replace_at_query(text: &str, path: &str) -> String {
         format!("{}@{path} ", &text[..idx])
     } else {
         format!("{text}@{path} ")
+    }
+}
+
+fn guess_mime(name: &str) -> &'static str {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "md" => "text/markdown",
+        "txt" | "log" | "rs" | "swift" | "nix" | "toml" => "text/plain",
+        _ => "application/octet-stream",
     }
 }
 

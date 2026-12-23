@@ -44,6 +44,7 @@ fn make_item(id: usize, kind_idx: u8, text: String) -> Arc<ItemView> {
         result: (kind == ItemKindView::Tool).then_some(text),
         is_error: false,
         sender_label: None,
+        can_override_guardian: false,
     })
 }
 

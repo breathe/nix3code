@@ -65,6 +65,7 @@ pub const OPERATIONS: &[&str] = &[
     "thread.queue.move",
     "thread.unqueue",
     "thread.interrupt",
+    "thread.override_guardian",
     "turn.diff",
     "turn.rollback",
     "request.respond",
