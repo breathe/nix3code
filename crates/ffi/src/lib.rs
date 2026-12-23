@@ -255,9 +255,17 @@ impl Core {
         Ok(checked.into())
     }
 
-    pub async fn start_sign_in(&self, host_id: String, account_id: String) -> Result<String> {
+    pub async fn start_sign_in(
+        &self,
+        host_id: String,
+        account_id: String,
+    ) -> Result<LoginChallenge> {
         let hub = self.hub.clone();
-        Ok(on_runtime(async move { hub.start_sign_in(&host_id, &account_id).await }).await?)
+        Ok(
+            on_runtime(async move { hub.start_sign_in(&host_id, &account_id).await })
+                .await?
+                .into(),
+        )
     }
 
     pub async fn finish_sign_in(
@@ -777,6 +785,21 @@ impl From<view::DomainCheckView> for DomainCheckView {
         DomainCheckView {
             authorities: v.authorities.into_iter().map(Into::into).collect(),
             available: v.available,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LoginChallenge {
+    pub url: String,
+    pub user_code: Option<String>,
+}
+
+impl From<view::LoginChallenge> for LoginChallenge {
+    fn from(v: view::LoginChallenge) -> Self {
+        Self {
+            url: v.url,
+            user_code: v.user_code,
         }
     }
 }

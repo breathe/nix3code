@@ -60,6 +60,27 @@ pub fn find_url(line: &str) -> Option<&str> {
         .find(|w| w.starts_with("https://"))
 }
 
+/// Extract Codex's one-time device authorization code (e.g. `H9VO-8EXVE`) from a line of
+/// `codex login --device-auth` output.
+pub fn find_device_code(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.contains(' ') {
+        return None;
+    }
+    let (a, b) = trimmed.split_once('-')?;
+    if a.len() >= 3
+        && b.len() >= 3
+        && a.bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && b.bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 /// Drives the pinned `codex` CLI (`codex app-server --stdio`) as a [`Provider`].
 pub struct CodexProvider {
     /// Absolute path to the pinned `codex` binary.
@@ -212,23 +233,69 @@ impl Provider for CodexProvider {
             let mut child = cmd.spawn()?;
             let stdin = child.stdin.take().expect("piped stdin");
             let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-            let url = tokio::time::timeout(AUTH_TIMEOUT, async {
+            let (url, user_code) = tokio::time::timeout(AUTH_TIMEOUT, async {
+                let mut url: Option<String> = None;
+                let mut code: Option<String> = None;
                 while let Ok(Some(line)) = stdout.next_line().await {
-                    if let Some(u) = find_url(&line) {
-                        return Some(u.to_owned());
+                    if url.is_none()
+                        && let Some(u) = find_url(&line)
+                    {
+                        url = Some(u.to_owned());
+                    }
+                    if code.is_none()
+                        && let Some(c) = find_device_code(&line)
+                    {
+                        code = Some(c.to_owned());
+                    }
+                    if url.is_some() && code.is_some() {
+                        break;
                     }
                 }
-                None
+                (url, code)
             })
             .await
-            .map_err(|_| Error::Timeout)?
-            .ok_or_else(|| Error::Refused("codex login gave no sign-in page".into()))?;
+            .map_err(|_| Error::Timeout)?;
+            let url =
+                url.ok_or_else(|| Error::Refused("codex login gave no sign-in page".into()))?;
+            let user_code = user_code.ok_or_else(|| {
+                Error::Refused("codex login --device-auth gave no one-time device code".into())
+            })?;
             Ok(LoginHandle {
                 url,
+                user_code: Some(user_code),
                 child,
                 stdin,
                 _stdout: stdout,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_codex_device_auth_output() {
+        let sample = "\nWelcome to Codex [v0.179.0]\n\
+OpenAI's command-line coding agent\n\n\
+Follow these steps to sign in with ChatGPT using device code authorization:\n\n\
+1. Open this link in your browser and sign in to your account\n\
+   https://auth.openai.com/codex/device\n\n\
+2. Enter this one-time code (expires in 15 minutes)\n\
+   H9VO-8EXVE\n\n\
+Continue only if you started this login in Codex.\n";
+        let mut url = None;
+        let mut code = None;
+        for line in sample.lines() {
+            if url.is_none() {
+                url = find_url(line);
+            }
+            if code.is_none() {
+                code = find_device_code(line);
+            }
+        }
+        assert_eq!(url, Some("https://auth.openai.com/codex/device"));
+        assert_eq!(code, Some("H9VO-8EXVE"));
     }
 }

@@ -794,3 +794,35 @@ fn evidence_panel_renders_overview_hold_banner_five_states_and_judgement() {
     });
     assert!(app.evidence_detail.is_none());
 }
+
+#[test]
+fn accounts_modal_renders_device_code_and_paste_code_flows() {
+    use nc_client::view::LoginChallenge;
+
+    let mut app = App::from_views(sample_hosts(), Some(sample_shell()), None);
+    let _ = app.update(Message::OpenAccountsModal);
+
+    // 1. Codex device-code flow shows one-time code + Copy Code + "I've signed in".
+    let _ = app.update(Message::AccountSignInStarted(Ok(LoginChallenge {
+        url: "https://auth.openai.com/codex/device".into(),
+        user_code: Some("H9VO-8EXVE".into()),
+    })));
+    let mut sim = Simulator::with_size(Settings::default(), Size::new(1280.0, 900.0), app.view());
+    assert!(
+        sim.find("Provider Logins (fresh isolated accounts)")
+            .is_ok()
+    );
+    assert!(sim.find("One-time code: H9VO-8EXVE").is_ok());
+    assert!(sim.find("I've signed in").is_ok());
+    assert!(sim.find("Finish Sign-In").is_err());
+    drop(sim);
+
+    // 2. Claude/Antigravity paste-code flow shows code input + "Finish Sign-In".
+    let _ = app.update(Message::AccountSignInStarted(Ok(LoginChallenge {
+        url: "https://accounts.google.com/o/oauth2/auth".into(),
+        user_code: None,
+    })));
+    let mut sim2 = Simulator::with_size(Settings::default(), Size::new(1280.0, 900.0), app.view());
+    assert!(sim2.find("Finish Sign-In").is_ok());
+    assert!(sim2.find("I've signed in").is_err());
+}

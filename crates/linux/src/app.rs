@@ -15,8 +15,8 @@ use iced::widget::{
 use iced::{Background, Border, Color, Element, Font, Length, Subscription, Task, keyboard};
 use nc_client::view::{
     ConnectionState, EvidenceOverviewPanel, EvidenceSectionPanel, FileDiffView, HostView,
-    NewThread, SharedThreadView, ShellView, SlashAction, TerminalInfoView, TerminalView,
-    ThreadState, parse_slash_command, slash_commands,
+    LoginChallenge, NewThread, SharedThreadView, ShellView, SlashAction, TerminalInfoView,
+    TerminalView, ThreadState, parse_slash_command, slash_commands,
 };
 use nc_client::{Hub, HubChange, PendingEnrollment};
 
@@ -46,6 +46,16 @@ pub enum Modal {
         permission_mode: String,
         worktree: bool,
         prompt: String,
+    },
+    Accounts {
+        host_id: String,
+        provider: String,
+        label: String,
+        signing_in_account_id: Option<String>,
+        challenge: Option<LoginChallenge>,
+        code_draft: String,
+        status: Option<String>,
+        busy: bool,
     },
 }
 
@@ -150,6 +160,20 @@ pub enum Message {
     NewThreadWorktreeToggled(bool),
     NewThreadPromptChanged(String),
     SubmitNewThread,
+    OpenAccountsModal,
+    AccountsHostChanged(String),
+    AccountsProviderChanged(String),
+    AccountsLabelChanged(String),
+    SubmitAddAccount,
+    AccountAdded(Result<(String, String), String>),
+    StartAccountSignIn {
+        host_id: String,
+        account_id: String,
+    },
+    AccountSignInStarted(Result<LoginChallenge, String>),
+    AccountSignInCodeChanged(String),
+    FinishAccountSignIn,
+    AccountSignInFinished(Result<bool, String>),
     CloseModal,
 
     // Global keyboard/modifier shortcut hooks
@@ -1152,6 +1176,251 @@ impl App {
                     Message::ThreadStarted,
                 )
             }
+            Message::OpenAccountsModal => {
+                let host_id = self
+                    .thread
+                    .as_ref()
+                    .map(|t| t.info.host_id.clone())
+                    .or_else(|| self.hosts.first().map(|h| h.id.clone()))
+                    .unwrap_or_default();
+                let provider = self
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == host_id)
+                    .and_then(|h| h.catalog.as_ref())
+                    .and_then(|c| c.providers.first())
+                    .map(|p| p.kind.clone())
+                    .unwrap_or_else(|| "claude".into());
+                self.modal = Modal::Accounts {
+                    host_id,
+                    provider,
+                    label: String::new(),
+                    signing_in_account_id: None,
+                    challenge: None,
+                    code_draft: String::new(),
+                    status: None,
+                    busy: false,
+                };
+                Task::none()
+            }
+            Message::AccountsHostChanged(id) => {
+                if let Modal::Accounts {
+                    host_id,
+                    signing_in_account_id,
+                    challenge,
+                    code_draft,
+                    status,
+                    ..
+                } = &mut self.modal
+                {
+                    *host_id = id;
+                    *signing_in_account_id = None;
+                    *challenge = None;
+                    code_draft.clear();
+                    *status = None;
+                }
+                Task::none()
+            }
+            Message::AccountsProviderChanged(p) => {
+                if let Modal::Accounts { provider, .. } = &mut self.modal {
+                    *provider = p;
+                }
+                Task::none()
+            }
+            Message::AccountsLabelChanged(l) => {
+                if let Modal::Accounts { label, .. } = &mut self.modal {
+                    *label = l;
+                }
+                Task::none()
+            }
+            Message::SubmitAddAccount => {
+                let (host_id, provider, label) = match &mut self.modal {
+                    Modal::Accounts {
+                        host_id,
+                        provider,
+                        label,
+                        status,
+                        busy,
+                        ..
+                    } => {
+                        let trimmed = label.trim().to_owned();
+                        if trimmed.is_empty() {
+                            *status = Some("Enter a name for this login.".into());
+                            return Task::none();
+                        }
+                        *busy = true;
+                        *status = Some("Creating isolated login…".into());
+                        (host_id.clone(), provider.clone(), trimmed)
+                    }
+                    _ => return Task::none(),
+                };
+                let Some(hub) = self.hub.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        let id = hub
+                            .add_account(&host_id, &provider, &label, None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok((host_id, id))
+                    },
+                    Message::AccountAdded,
+                )
+            }
+            Message::AccountAdded(res) => match res {
+                Ok((host_id, account_id)) => {
+                    if let Some(hub) = &self.hub {
+                        self.shell = hub.shell();
+                    }
+                    self.update(Message::StartAccountSignIn {
+                        host_id,
+                        account_id,
+                    })
+                }
+                Err(e) => {
+                    if let Modal::Accounts { status, busy, .. } = &mut self.modal {
+                        *busy = false;
+                        *status = Some(format!("Add login failed: {e}"));
+                    }
+                    Task::none()
+                }
+            },
+            Message::StartAccountSignIn {
+                host_id,
+                account_id,
+            } => {
+                if let Modal::Accounts {
+                    signing_in_account_id,
+                    challenge,
+                    code_draft,
+                    status,
+                    busy,
+                    ..
+                } = &mut self.modal
+                {
+                    *signing_in_account_id = Some(account_id.clone());
+                    *challenge = None;
+                    code_draft.clear();
+                    *busy = true;
+                    *status = Some("Starting sign-in on host…".into());
+                }
+                let Some(hub) = self.hub.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        hub.start_sign_in(&host_id, &account_id)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::AccountSignInStarted,
+                )
+            }
+            Message::AccountSignInStarted(res) => {
+                if let Modal::Accounts {
+                    challenge,
+                    status,
+                    busy,
+                    ..
+                } = &mut self.modal
+                {
+                    *busy = false;
+                    match res {
+                        Ok(ch) => {
+                            *challenge = Some(ch);
+                            *status = None;
+                        }
+                        Err(e) => {
+                            *challenge = None;
+                            *status = Some(format!("Sign-in failed to start: {e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::AccountSignInCodeChanged(c) => {
+                if let Modal::Accounts { code_draft, .. } = &mut self.modal {
+                    *code_draft = c;
+                }
+                Task::none()
+            }
+            Message::FinishAccountSignIn => {
+                let (host_id, account_id, code) = match &mut self.modal {
+                    Modal::Accounts {
+                        host_id,
+                        signing_in_account_id: Some(account_id),
+                        challenge: Some(ch),
+                        code_draft,
+                        status,
+                        busy,
+                        ..
+                    } => {
+                        let code = if ch.user_code.is_some() {
+                            String::new()
+                        } else {
+                            code_draft.trim().to_owned()
+                        };
+                        if ch.user_code.is_none() && code.is_empty() {
+                            *status = Some("Paste the code from the sign-in page.".into());
+                            return Task::none();
+                        }
+                        *busy = true;
+                        *status = Some("Completing sign-in…".into());
+                        (host_id.clone(), account_id.clone(), code)
+                    }
+                    _ => return Task::none(),
+                };
+                let Some(hub) = self.hub.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        hub.finish_sign_in(&host_id, &account_id, &code)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::AccountSignInFinished,
+                )
+            }
+            Message::AccountSignInFinished(res) => {
+                if let Some(hub) = &self.hub {
+                    self.shell = hub.shell();
+                }
+                if let Modal::Accounts {
+                    signing_in_account_id,
+                    challenge,
+                    code_draft,
+                    status,
+                    busy,
+                    label,
+                    ..
+                } = &mut self.modal
+                {
+                    *busy = false;
+                    match res {
+                        Ok(true) => {
+                            *signing_in_account_id = None;
+                            *challenge = None;
+                            code_draft.clear();
+                            label.clear();
+                            *status = Some("Signed in!".into());
+                        }
+                        Ok(false) => {
+                            *challenge = None;
+                            *status = Some(
+                                "Provider did not complete sign-in yet. Click Sign in to try again."
+                                    .into(),
+                            );
+                        }
+                        Err(e) => {
+                            *challenge = None;
+                            *status = Some(format!("Sign-in failed: {e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
             Message::CloseModal => {
                 self.modal = Modal::None;
                 Task::none()
@@ -1381,27 +1650,43 @@ impl App {
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
-        let top_bar = row![
-            text("nix3code")
-                .size(15)
-                .color(Color::from_rgb(0.92, 0.95, 1.0)),
-            button(text("+ Host").size(10))
-                .on_press(Message::OpenEnrollModal)
-                .padding([3, 6]),
-            button(text("+ Thread").size(10))
-                .on_press(Message::OpenNewThreadModal)
-                .padding([3, 6]),
-            button(text("Evidence").size(10))
-                .on_press(Message::ToggleEvidencePanel)
-                .padding([3, 6])
-                .style(if self.evidence_open {
-                    button::primary
-                } else {
-                    button::secondary
-                }),
+        let top_bar = column![
+            row![
+                text("nix3code")
+                    .size(15)
+                    .color(Color::from_rgb(0.92, 0.95, 1.0))
+                    .width(Length::Fill),
+                button(text("+ Host").size(10))
+                    .on_press(Message::OpenEnrollModal)
+                    .padding([3, 6]),
+                button(text("+ Thread").size(10))
+                    .on_press(Message::OpenNewThreadModal)
+                    .padding([3, 6]),
+            ]
+            .spacing(4)
+            .align_y(iced::Alignment::Center),
+            row![
+                button(text("Logins").size(10))
+                    .on_press(Message::OpenAccountsModal)
+                    .padding([3, 8])
+                    .style(if matches!(self.modal, Modal::Accounts { .. }) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                button(text("Evidence").size(10))
+                    .on_press(Message::ToggleEvidencePanel)
+                    .padding([3, 8])
+                    .style(if self.evidence_open {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+            ]
+            .spacing(4)
+            .align_y(iced::Alignment::Center),
         ]
-        .spacing(4)
-        .align_y(iced::Alignment::Center);
+        .spacing(4);
 
         let mut hosts_col = Column::new().spacing(4);
         for h in &self.hosts {
@@ -1913,6 +2198,188 @@ impl App {
                     .spacing(8),
                 ]
                 .spacing(6);
+                Some(modal_box(col))
+            }
+            Modal::Accounts {
+                host_id,
+                provider,
+                label,
+                signing_in_account_id: _,
+                challenge,
+                code_draft,
+                status,
+                busy,
+            } => {
+                let mut col = Column::new().spacing(8).push(
+                    text("Provider Logins (fresh isolated accounts)")
+                        .size(15)
+                        .color(Color::from_rgb(0.94, 0.96, 1.0)),
+                );
+
+                // Host selector
+                if !self.hosts.is_empty() {
+                    let mut host_row = Row::new().spacing(6);
+                    for h in &self.hosts {
+                        let active = h.id == *host_id;
+                        host_row = host_row.push(
+                            button(text(&h.name).size(11))
+                                .on_press(Message::AccountsHostChanged(h.id.clone()))
+                                .padding([3, 8])
+                                .style(if active {
+                                    button::primary
+                                } else {
+                                    button::secondary
+                                }),
+                        );
+                    }
+                    col = col.push(host_row);
+                }
+
+                // Existing logins on the selected host
+                if let Some(shell) = &self.shell {
+                    for acct in shell.accounts.iter().filter(|a| a.host_id == *host_id) {
+                        let mut r = row![
+                            text(&acct.name)
+                                .size(12)
+                                .color(Color::from_rgb(0.92, 0.95, 1.0)),
+                            text(if acct.signed_in {
+                                acct.email.as_deref().unwrap_or("signed in")
+                            } else {
+                                "signed out"
+                            })
+                            .size(11)
+                            .color(if acct.signed_in {
+                                Color::from_rgb(0.36, 0.84, 0.50)
+                            } else {
+                                Color::from_rgb(0.95, 0.76, 0.32)
+                            })
+                            .width(Length::Fill),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center);
+                        if !acct.signed_in {
+                            r = r.push(
+                                button(text("Sign in").size(11))
+                                    .on_press(Message::StartAccountSignIn {
+                                        host_id: acct.host_id.clone(),
+                                        account_id: acct.id.clone(),
+                                    })
+                                    .padding([3, 8]),
+                            );
+                        }
+                        col = col.push(r);
+                    }
+                }
+
+                // Add fresh isolated login form
+                let providers: Vec<(String, String)> = self
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == *host_id)
+                    .and_then(|h| h.catalog.as_ref())
+                    .map(|c| {
+                        c.providers
+                            .iter()
+                            .map(|p| (p.kind.clone(), p.name.clone()))
+                            .collect()
+                    })
+                    .filter(|v: &Vec<_>| !v.is_empty())
+                    .unwrap_or_else(|| {
+                        vec![
+                            ("claude".into(), "Claude".into()),
+                            ("antigravity".into(), "Antigravity".into()),
+                            ("codex".into(), "Codex".into()),
+                        ]
+                    });
+                let mut prov_row = Row::new().spacing(6);
+                for (kind, name) in providers {
+                    let active = kind == *provider;
+                    prov_row = prov_row.push(
+                        button(text(name).size(11))
+                            .on_press(Message::AccountsProviderChanged(kind))
+                            .padding([3, 8])
+                            .style(if active {
+                                button::primary
+                            } else {
+                                button::secondary
+                            }),
+                    );
+                }
+                col = col.push(prov_row).push(
+                    row![
+                        text_input("Login name (e.g. personal, work)", label)
+                            .on_input(Message::AccountsLabelChanged)
+                            .on_submit(Message::SubmitAddAccount)
+                            .size(12)
+                            .width(Length::Fill),
+                        button(text("Add Login").size(12))
+                            .on_press(Message::SubmitAddAccount)
+                            .padding([4, 10]),
+                    ]
+                    .spacing(6),
+                );
+
+                // Interactive sign-in step (supports both paste-code and Codex device-code flows)
+                if let Some(ch) = challenge {
+                    col = col.push(
+                        row![
+                            text(format!("Sign-in URL: {}", ch.url))
+                                .size(11)
+                                .color(Color::from_rgb(0.45, 0.74, 0.96))
+                                .width(Length::Fill),
+                            button(text("Copy URL").size(10))
+                                .on_press(Message::CopyText(ch.url.clone()))
+                                .padding([3, 7]),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Alignment::Center),
+                    );
+                    if let Some(uc) = &ch.user_code {
+                        col = col
+                            .push(
+                                row![
+                                    text(format!("One-time code: {uc}"))
+                                        .size(14)
+                                        .font(Font::MONOSPACE)
+                                        .color(Color::from_rgb(0.45, 0.88, 0.55))
+                                        .width(Length::Fill),
+                                    button(text("Copy Code").size(10))
+                                        .on_press(Message::CopyText(uc.clone()))
+                                        .padding([3, 7]),
+                                ]
+                                .spacing(6)
+                                .align_y(iced::Alignment::Center),
+                            )
+                            .push(
+                                button(text("I've signed in").size(12))
+                                    .on_press(Message::FinishAccountSignIn)
+                                    .padding([5, 12]),
+                            );
+                    } else {
+                        col = col.push(
+                            row![
+                                text_input("Paste code from browser…", code_draft)
+                                    .on_input(Message::AccountSignInCodeChanged)
+                                    .on_submit(Message::FinishAccountSignIn)
+                                    .size(12)
+                                    .width(Length::Fill),
+                                button(text("Finish Sign-In").size(12))
+                                    .on_press(Message::FinishAccountSignIn)
+                                    .padding([4, 10]),
+                            ]
+                            .spacing(6),
+                        );
+                    }
+                }
+
+                if let Some(st) = status {
+                    col = col.push(text(st).size(11).color(Color::from_rgb(0.86, 0.90, 0.98)));
+                }
+                let mut close_btn = button(text("Close").size(12)).padding([5, 10]);
+                if !*busy {
+                    close_btn = close_btn.on_press(Message::CloseModal);
+                }
+                col = col.push(close_btn);
                 Some(modal_box(col))
             }
         }

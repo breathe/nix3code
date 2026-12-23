@@ -10,6 +10,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var editing: DomainDraft?
     @State private var addingLogin: HostView?
+    @State private var signingInAccount: AccountView?
 
     var body: some View {
         NavigationStack {
@@ -30,7 +31,9 @@ struct SettingsView: View {
                     }
                     Section("\(host.name): logins") {
                         ForEach(accounts(host), id: \.id) { account in
-                            LoginRow(account: account, domains: domains(host))
+                            LoginRow(account: account, domains: domains(host)) {
+                                signingInAccount = account
+                            }
                         }
                         Button { addingLogin = host } label: { Label("Add a login…", systemImage: "plus") }
                     }
@@ -44,6 +47,10 @@ struct SettingsView: View {
             }
             .sheet(item: $addingLogin) { host in
                 AddLoginSheet(host: host.id, hostName: host.name) { _ in }
+            }
+            .sheet(item: $signingInAccount) { account in
+                let provName = model.host(account.hostId)?.catalog?.providers.first { $0.kind == account.provider }?.name ?? account.provider
+                SignInView(host: account.hostId, account: account.id, name: account.name, providerName: provName)
             }
         }
         .panelSize(width: 560, height: 560)
@@ -63,6 +70,7 @@ struct SettingsView: View {
 }
 
 extension HostView: Identifiable {}
+extension AccountView: Identifiable {}
 
 private struct DomainRow: View {
     let domain: DomainView
@@ -93,6 +101,7 @@ private struct LoginRow: View {
     @Environment(AppModel.self) private var model
     let account: AccountView
     let domains: [DomainView]
+    var onSignIn: () -> Void = {}
 
     var body: some View {
         HStack {
@@ -102,6 +111,11 @@ private struct LoginRow: View {
                     .font(.caption).foregroundStyle(account.signedIn ? Color.secondary : Color.orange)
             }
             Spacer()
+            if !account.signedIn {
+                Button("Sign in", action: onSignIn)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
             Picker("Domain", selection: Binding(
                 get: { account.domainId ?? "" },
                 set: { model.assign(host: account.hostId, account: account.id, domain: $0.isEmpty ? nil : $0) }

@@ -599,8 +599,13 @@ async fn signing_a_login_in_with_the_code_from_its_page() {
     assert_eq!(e.shell().unwrap().accounts[0].signed_in, Some(false));
 
     // A wrong code leaves it signed out, and the attempt is over.
-    let url = e.login_start(&a).await.unwrap();
-    assert!(url.starts_with("https://claude.example/"), "{url}");
+    let started = e.login_start(&a).await.unwrap();
+    assert!(
+        started.url.starts_with("https://claude.example/"),
+        "{}",
+        started.url
+    );
+    assert!(started.user_code.is_none());
     assert!(!e.login_finish(&a, "wrong").await.unwrap().signed_in);
     assert!(e.login_finish(&a, "again").await.is_err());
 

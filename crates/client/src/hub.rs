@@ -368,9 +368,17 @@ impl Hub {
         Ok(domain_check_view(c.check_domain(domain_id).await?))
     }
 
-    pub async fn start_sign_in(&self, host_id: &str, account_id: &str) -> Result<String> {
+    pub async fn start_sign_in(
+        &self,
+        host_id: &str,
+        account_id: &str,
+    ) -> Result<crate::view::LoginChallenge> {
         let c = self.host(host_id)?.client.clone();
-        c.login_start(account_id).await
+        let started = c.login_start(account_id).await?;
+        Ok(crate::view::LoginChallenge {
+            url: started.url,
+            user_code: started.user_code,
+        })
     }
 
     pub async fn finish_sign_in(

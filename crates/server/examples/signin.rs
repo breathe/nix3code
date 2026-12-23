@@ -26,7 +26,8 @@ async fn main() {
     let a = e.add_account("scratch", None).unwrap();
     let state = e.check_account(&a).await.unwrap();
     println!("new login signed in: {}", state.signed_in);
-    let url = e.login_start(&a).await.unwrap();
+    let started = e.login_start(&a).await.unwrap();
+    let url = started.url;
     println!(
         "sign-in page: {}…",
         url.split('?').next().unwrap_or_default()

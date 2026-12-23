@@ -199,6 +199,14 @@ pub struct TerminalView {
     pub raw_b64: String,
 }
 
+/// A provider sign-in challenge: `user_code == None` means paste the code from the browser
+/// (Claude, Antigravity); `user_code == Some(code)` means enter `code` on `url` (Codex).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginChallenge {
+    pub url: String,
+    pub user_code: Option<String>,
+}
+
 /// A file or image attached to a composer message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentInput {

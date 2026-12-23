@@ -230,9 +230,12 @@ pub struct AuthStatus {
     pub email: Option<String>,
 }
 
-/// An interactive browser-code sign-in waiting for the user to paste back the code.
+/// An interactive browser sign-in waiting either for a pasted code (`user_code == None`,
+/// Claude & Antigravity) or for the user to approve a one-time device code in their browser
+/// (`user_code == Some(...)`, Codex).
 pub struct LoginHandle {
     pub url: String,
+    pub user_code: Option<String>,
     pub child: Child,
     pub stdin: ChildStdin,
     /// Held so the login process can keep writing without hitting EPIPE.

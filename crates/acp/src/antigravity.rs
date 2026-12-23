@@ -266,6 +266,7 @@ impl Provider for AntigravityProvider {
             .ok_or_else(|| Error::Refused("agy acp --login gave no sign-in page".into()))?;
             Ok(LoginHandle {
                 url,
+                user_code: None,
                 child,
                 stdin,
                 _stdout: stdout,

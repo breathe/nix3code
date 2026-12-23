@@ -217,6 +217,7 @@ impl Provider for LauncherClaudeProvider {
             })?;
             Ok(LoginHandle {
                 url,
+                user_code: None,
                 child,
                 stdin,
                 _stdout: lines,

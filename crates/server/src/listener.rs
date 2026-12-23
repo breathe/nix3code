@@ -634,9 +634,7 @@ async fn run(
         }
         "account.login.start" => {
             let a: ops::AccountLoginStart = args(&cmd.body)?;
-            ok(ops::LoginStarted {
-                url: e.login_start(&a.account_id).await?,
-            })
+            ok(e.login_start(&a.account_id).await?)
         }
         "account.login.finish" => {
             let a: ops::AccountLoginFinish = args(&cmd.body)?;

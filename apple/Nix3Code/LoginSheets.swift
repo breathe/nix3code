@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Add a login: a provider account under a name of your choosing. A new login then signs in.
+/// Add a fresh isolated provider login under `~/.nix3code/accounts/<id>` on the host, then sign in.
 struct AddLoginSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -9,8 +9,6 @@ struct AddLoginSheet: View {
     let added: (String) -> Void
     @State private var providerKind = ""
     @State private var label = ""
-    @State private var existing = ""
-    @State private var adopting = false
     /// The login just added, while it still has to sign in.
     @State private var signingIn: String?
 
@@ -46,7 +44,7 @@ struct AddLoginSheet: View {
     private var form: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(providers.count > 1 ? "Add a login" : "Add a \(providerName) login").font(.headline)
-            Text("A login is a \(providerName) account under a name you choose, such as “work” or “home”. Threads show it as \(providerName) (\(label.isEmpty ? "name" : label)).")
+            Text("Creates a fresh, isolated \(providerName) login on \(hostName) under a name you choose, such as “personal” or “work”. Threads show it as \(providerName) (\(label.isEmpty ? "name" : label)).")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             // Not a Form: on the phone that hides the field names and fills the sheet with grey.
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
@@ -64,23 +62,12 @@ struct AddLoginSheet: View {
                 }
                 GridRow {
                     Text("Name").gridColumnAlignment(.trailing)
-                    TextField("Name", text: $label, prompt: Text("work"))
+                    TextField("Name", text: $label, prompt: Text("personal"))
                         .accessibilityIdentifier("login.name")
-                }
-                if adopting {
-                    GridRow {
-                        Text("Folder")
-                        TextField("Folder", text: $existing, prompt: Text("a \(providerName) config folder on \(hostName)"))
-                            .accessibilityIdentifier("login.folder")
-                    }
                 }
             }
             .textFieldStyle(.roundedBorder)
             .noAutocapitalization()
-            if !adopting {
-                Button("Use a folder on \(hostName) that is already signed in…") { adopting = true }
-                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
-            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -102,27 +89,15 @@ struct AddLoginSheet: View {
 
     private func add() {
         Task {
-            let dir = existing.trimmingCharacters(in: .whitespaces)
-            guard let id = await model.addAccount(host: host, provider: activeProviderKind, label: label, configDir: dir.isEmpty ? nil : dir) else { return }
+            guard let id = await model.addAccount(host: host, provider: activeProviderKind, label: label, configDir: nil) else { return }
             added(id)
-            // The server checks a login as it adds it, and the answer follows the reply by a
-            // moment. An adopted folder may need nothing more.
-            var known: AccountView?
-            for _ in 0..<20 where known == nil {
-                known = model.shell?.accounts.first { $0.id == id }
-                if known == nil { try? await Task.sleep(for: .milliseconds(100)) }
-            }
-            if known?.signedIn == false {
-                signingIn = id
-            } else {
-                dismiss()
-            }
+            signingIn = id
         }
     }
 }
 
-/// Sign a login in to its provider. The host runs the provider's own sign-in; its page opens
-/// here, on whatever device this is, and ends with a code to paste back.
+/// Sign a login in to its provider. Supports both paste-code OAuth (`userCode == nil`, Claude &
+/// Antigravity) and browser device-code auth (`userCode != nil`, Codex).
 struct SignInView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -130,16 +105,38 @@ struct SignInView: View {
     let account: String
     let name: String
     var providerName = "Claude"
-    @State private var url: URL?
+    @State private var challenge: LoginChallenge?
     @State private var code = ""
+    @State private var copied = false
     @State private var working = false
     @State private var problem: String?
+
+    private var url: URL? { challenge.flatMap { URL(string: $0.url) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Sign in to \(name)").font(.headline)
-            Text("1. Open \(providerName)'s sign-in page and approve.\n2. It shows a code. Paste it here.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let userCode = challenge?.userCode {
+                Text("1. Open \(providerName)'s sign-in page in your browser.\n2. Enter this one-time code and approve, then click “I've signed in”.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Text(userCode)
+                        .font(.title3.monospaced().bold())
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                        .accessibilityIdentifier("signin.deviceCode")
+                    Button(copied ? "Copied" : "Copy code") {
+                        Platform.copy(userCode)
+                        copied = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else {
+                Text("1. Open \(providerName)'s sign-in page and approve.\n2. It shows a code. Paste it here.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let url {
                 HStack(spacing: 12) {
                     Link(destination: url) { Label("Open the sign-in page", systemImage: "safari") }
@@ -149,16 +146,24 @@ struct SignInView: View {
                         .labelStyle(.iconOnly)
                         .help("Open it on another device")
                 }
-                HStack(spacing: 8) {
-                    TextField("Code", text: $code, prompt: Text("Code from the page"))
-                        .textFieldStyle(.roundedBorder)
-                        .noAutocapitalization()
-                        .accessibilityIdentifier("signin.code")
-                        .onSubmit(finish)
-                    Button("Finish", action: finish)
+                if challenge?.userCode != nil {
+                    Button("I've signed in", action: finish)
+                        .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
-                        .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty || working)
+                        .disabled(working)
                         .accessibilityIdentifier("signin.finish")
+                } else {
+                    HStack(spacing: 8) {
+                        TextField("Code", text: $code, prompt: Text("Code from the page"))
+                            .textFieldStyle(.roundedBorder)
+                            .noAutocapitalization()
+                            .accessibilityIdentifier("signin.code")
+                            .onSubmit(finish)
+                        Button("Finish", action: finish)
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty || working)
+                            .accessibilityIdentifier("signin.finish")
+                    }
                 }
             } else if problem == nil {
                 HStack { ProgressView().controlSize(.small); Text("Asking the host to start…").foregroundStyle(.secondary) }
@@ -178,16 +183,17 @@ struct SignInView: View {
         .padding(20)
         .panelSize(width: 460, height: nil)
         .presentationDetents([.medium])
-        .task { if url == nil { start() } }
+        .task { if challenge == nil { start() } }
     }
 
     private func start() {
         problem = nil
-        url = nil
+        challenge = nil
         code = ""
+        copied = false
         Task {
             switch await model.startSignIn(host: host, account: account) {
-            case .success(let link): url = URL(string: link)
+            case .success(let ch): challenge = ch
             case .failure(let error): problem = error.message
             }
         }
@@ -195,17 +201,17 @@ struct SignInView: View {
 
     private func finish() {
         working = true
+        let submit = challenge?.userCode != nil ? "" : code
         Task {
-            let result = await model.finishSignIn(host: host, account: account, code: code)
+            let result = await model.finishSignIn(host: host, account: account, code: submit)
             working = false
             switch result {
             case .success(true): dismiss()
-            // The host's sign-in ends when it gets a code, right or wrong.
             case .success(false):
-                url = nil
-                problem = "\(providerName) didn't accept that code."
+                challenge = nil
+                problem = "\(providerName) didn't complete sign-in yet. Start again and confirm in your browser."
             case .failure(let error):
-                url = nil
+                challenge = nil
                 problem = error.message
             }
         }

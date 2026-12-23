@@ -193,10 +193,14 @@ pub mod ops {
         pub account_id: String,
     }
 
-    /// The page to sign in on, in any browser. It ends by showing a code.
+    /// The page to sign in on, in any browser. For paste-code providers (`user_code == None`),
+    /// the page ends by showing a code to paste back; for device-code providers (`user_code ==
+    /// Some(...)`, e.g. Codex), the user enters `user_code` on that page and confirms completion.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct LoginStarted {
         pub url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub user_code: Option<String>,
     }
 
     /// Hand the sign-in the code its page showed. → [`LoginState`]

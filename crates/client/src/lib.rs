@@ -425,13 +425,12 @@ impl Client {
         )
     }
 
-    /// Start the provider's sign-in for a login; returns the page to open.
-    pub async fn login_start(&self, account_id: &str) -> Result<String> {
-        let r: ops::LoginStarted = decode(
+    /// Start the provider's sign-in for a login; returns the page to open and optional device code.
+    pub async fn login_start(&self, account_id: &str) -> Result<ops::LoginStarted> {
+        decode(
             self.call("account.login.start", json!({ "account_id": account_id }))
                 .await?,
-        )?;
-        Ok(r.url)
+        )
     }
 
     /// Hand the sign-in the code its page showed.

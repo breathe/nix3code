@@ -267,9 +267,9 @@ impl Engine {
         }
     }
 
-    /// Start the provider's sign-in for a login and return the page to open. The process
-    /// waits for the code that page ends with; see [`Engine::login_finish`].
-    pub async fn login_start(&self, id: &str) -> Result<String> {
+    /// Start the provider's sign-in for a login and return the page to open (plus an optional
+    /// one-time device code for device-auth providers like Codex); see [`Engine::login_finish`].
+    pub async fn login_start(&self, id: &str) -> Result<ops::LoginStarted> {
         let account = self.account(id)?;
         let prov = self.inner.provider(&account.provider)?;
         let dir = Path::new(&account.config_dir);
@@ -277,27 +277,31 @@ impl Engine {
             .start_login(dir, &self.inner.cfg.env)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?;
-        let url = handle.url.clone();
+        let started = ops::LoginStarted {
+            url: handle.url.clone(),
+            user_code: handle.user_code.clone(),
+        };
         // Replacing an earlier attempt drops it, which kills its process.
         self.inner.logins.lock().await.insert(id.to_owned(), handle);
-        Ok(url)
+        Ok(started)
     }
 
-    /// Give the waiting sign-in its code, let it finish, and say whether the login is now
-    /// signed in.
+    /// Finish a waiting sign-in: for paste-code providers (`user_code == None`), write `code`
+    /// to stdin; for device-code providers (`user_code == Some(...)`), wait for the polling
+    /// login process to complete after the user approved in their browser. Then check status.
     pub async fn login_finish(&self, id: &str, code: &str) -> Result<ops::LoginState> {
         use tokio::io::AsyncWriteExt as _;
         let login = self.inner.logins.lock().await.remove(id);
         let Some(mut login) = login else {
-            return Err(Error::Invalid(
-                "no sign-in is waiting for a code; start again".into(),
-            ));
+            return Err(Error::Invalid("no sign-in is waiting; start again".into()));
         };
-        login
-            .stdin
-            .write_all(format!("{}\n", code.trim()).as_bytes())
-            .await?;
-        login.stdin.flush().await?;
+        if login.user_code.is_none() {
+            login
+                .stdin
+                .write_all(format!("{}\n", code.trim()).as_bytes())
+                .await?;
+            login.stdin.flush().await?;
+        }
         // It exits once it has stored the credentials (or refused the code).
         if tokio::time::timeout(AUTH_TIMEOUT, login.child.wait())
             .await

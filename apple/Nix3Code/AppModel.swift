@@ -345,7 +345,7 @@ final class AppModel {
     /// What went wrong, for a view that says so itself rather than through the app's alert.
     struct Failure: Error { let message: String }
 
-    func startSignIn(host: String, account: String) async -> Result<String, Failure> {
+    func startSignIn(host: String, account: String) async -> Result<LoginChallenge, Failure> {
         guard let core else { return .failure(Failure(message: "The app has no device key.")) }
         do { return .success(try await core.startSignIn(hostId: host, accountId: account)) } catch { return .failure(Failure(message: "\(error)")) }
     }
