@@ -3508,7 +3508,7 @@ dependencies = [
 [[package]]
 name = "provable-trust"
 version = "0.0.0"
-source = "git+https://github.com/breathe/provable?rev=bca0857876f6cdbaf8bb61095d72c824a1d38602#bca0857876f6cdbaf8bb61095d72c824a1d38602"
+source = "git+https://github.com/breathe/provable?rev=9f26daf1ca59cf32dce1d622e04494a4fe75b9ee#9f26daf1ca59cf32dce1d622e04494a4fe75b9ee"
 dependencies = [
  "serde",
  "serde_json",
