@@ -154,6 +154,63 @@ fn account_provider<'a>(shell: &'a Shell, account_id: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::NotFound(format!("account {account_id}")))
 }
 
+fn send_pair<'a>(
+    shell: &'a Shell,
+    caller_thread_id: &str,
+    target_thread_id: &str,
+) -> Result<(&'a Thread, &'a Thread)> {
+    let caller = shell
+        .threads
+        .iter()
+        .find(|t| t.id == caller_thread_id)
+        .ok_or_else(|| Error::NotFound(format!("thread {caller_thread_id}")))?;
+    let target = shell
+        .threads
+        .iter()
+        .find(|t| t.id == target_thread_id)
+        .ok_or_else(|| Error::NotFound(format!("thread {target_thread_id}")))?;
+
+    let caller_domain = thread_domain_id(shell, &caller.project_id);
+    let target_domain = thread_domain_id(shell, &target.project_id);
+    if caller_domain != target_domain {
+        return Err(Error::Invalid(format!(
+            "thread {target_thread_id} belongs to another authorization domain"
+        )));
+    }
+    if !reach_is_subset(shell, caller, target)? {
+        return Err(Error::Invalid(format!(
+            "thread {target_thread_id} can reach directories outside caller thread {caller_thread_id}"
+        )));
+    }
+
+    let caller_provider = account_provider(shell, &caller.account_id)?;
+    let target_provider = account_provider(shell, &target.account_id)?;
+    check_permission_bound(
+        caller_provider,
+        &caller.permission_mode,
+        target_provider,
+        &target.permission_mode,
+    )?;
+
+    Ok((caller, target))
+}
+
+fn review_pair<'a>(
+    shell: &'a Shell,
+    caller_id: &str,
+    target_id: &str,
+) -> Result<(&'a Thread, &'a Thread)> {
+    let (caller, target) = send_pair(shell, caller_id, target_id)?;
+    if caller.id == target.id
+        || caller.archived
+        || target.archived
+        || target.parent_thread_id.is_some()
+    {
+        return Err(Error::Invalid("request a review from a separate active peer; delegated children already notify their parent".into()));
+    }
+    Ok((caller, target))
+}
+
 type SendKey = (String, String, String);
 type SendWatchRx = tokio::sync::watch::Receiver<Option<std::result::Result<SendReceipt, String>>>;
 type SendWatchTx = tokio::sync::watch::Sender<Option<std::result::Result<SendReceipt, String>>>;
@@ -277,9 +334,9 @@ impl Inner {
             .insert(target.to_owned(), hop);
     }
 
-    /// Construct the parent's queue event while the engine holds its store
+    /// Construct a peer or parent queue event while the engine holds its store
     /// lock. The pump has flushed assistant text before reporting TurnEnded.
-    /// The same commit ends the child and records the result for recovery.
+    /// The same commit ends the turn and records the result for recovery.
     pub(super) fn completion_notice(
         &self,
         store: &nc_store::Store,
@@ -297,6 +354,44 @@ impl Inner {
         };
         if self.suppressed_wakeups.lock().unwrap().contains(turn_id) {
             return Ok(None);
+        }
+        if let Some((recipient, delivery)) = store.review_recipient(thread_id, turn_id)? {
+            let shell = store.shell()?;
+            // A refused return retires the binding without blocking TurnEnded.
+            let allowed = review_pair(&shell, &recipient, thread_id)
+                .and_then(|_| self.check_wakeup_budget(thread_id, &recipient));
+            let hop = match allowed {
+                Ok(hop) => hop,
+                Err(e) => {
+                    tracing::warn!(%turn_id,error=%e,"skipping review notice");
+                    return Ok(None);
+                }
+            };
+            let Some(detail) = store.thread(thread_id)? else {
+                return Ok(None);
+            };
+            if detail.thread.active_turn_id.as_deref() != Some(turn_id) {
+                return Ok(None);
+            }
+            let mut text = format!("Review of message {delivery} (turn {turn_id}) {outcome:?}.");
+            if matches!(outcome, nc_protocol::Outcome::Completed)
+                && let Some(summary) = last_assistant_summary_for_turn(&detail, Some(turn_id), 1500)
+            {
+                text.push_str("\n\n");
+                text.push_str(&summary);
+            }
+            return Ok(Some((
+                Event::MessageQueued {
+                    thread_id: recipient,
+                    message_id: new_id(),
+                    text,
+                    sender: Some(Sender::Agent {
+                        thread_id: thread_id.clone(),
+                        title: detail.thread.title,
+                    }),
+                },
+                hop,
+            )));
         }
         let Some(parent) = store.completion_parent(thread_id, turn_id)? else {
             return Ok(None);
@@ -453,6 +548,60 @@ impl Engine {
             .ok_or_else(|| Error::NotFound(format!("thread {target_thread_id}")))
     }
 
+    /// Register the return address and queue the request under one writer lock.
+    /// Only an authenticated caller with both send and read may opt in via MCP.
+    pub fn queue_review(
+        &self,
+        caller_id: &str,
+        target_id: &str,
+        message: &str,
+        request_id: &str,
+    ) -> Result<SendReceipt> {
+        let request_id = request_id.trim();
+        if request_id.is_empty() || message.trim().is_empty() {
+            return Err(Error::Invalid(
+                "review requires a message and client_request_id".into(),
+            ));
+        }
+        let mut store = self.inner.store.lock().unwrap();
+        let shell = store.shell()?;
+        let (caller, target) = review_pair(&shell, caller_id, target_id)?;
+        if let Some((id, delivery, review)) =
+            store.get_send_receipt(caller_id, target_id, request_id)?
+        {
+            if !review {
+                return Err(Error::Invalid(
+                    "client_request_id already used without notification".into(),
+                ));
+            }
+            return Ok(SendReceipt {
+                thread_id: target.id.clone(),
+                id,
+                delivery,
+                deduplicated: true,
+            });
+        }
+        let id = new_id();
+        let event = Event::MessageQueued {
+            thread_id: target.id.clone(),
+            message_id: id.clone(),
+            text: message.trim().to_owned(),
+            sender: Some(Sender::Agent {
+                thread_id: caller.id.clone(),
+                title: caller.title.clone(),
+            }),
+        };
+        self.inner
+            .append_locked(&mut store, vec![event], Some(request_id), true)?;
+        let _ = self.inner.idle.send(target.id.clone());
+        Ok(SendReceipt {
+            thread_id: target.id.clone(),
+            id,
+            delivery: "queued".into(),
+            deduplicated: false,
+        })
+    }
+
     /// Send a server-stamped agent message from `caller_thread_id` to `target_thread_id`.
     /// Enforces same authorization domain, target reach subset (anti-relay-laundering),
     /// fail-closed cross-provider permission bounds, idempotency via `client_request_id`,
@@ -503,13 +652,18 @@ impl Engine {
                 if let Some(rx) = inflight.get(key) {
                     Some(rx.clone())
                 } else {
-                    if let Some((id, delivery)) = self
+                    if let Some((id, delivery, review)) = self
                         .inner
                         .store
                         .lock()
                         .unwrap()
                         .get_send_receipt(&key.0, &key.1, &key.2)?
                     {
+                        if review {
+                            return Err(Error::Invalid(
+                                "client_request_id already used for a review".into(),
+                            ));
+                        }
                         return Ok(SendReceipt {
                             thread_id: target_thread_id.to_owned(),
                             id,
@@ -581,39 +735,7 @@ impl Engine {
         request_id: Option<&str>,
     ) -> Result<SendReceipt> {
         let shell = self.shell()?;
-        let caller = shell
-            .threads
-            .iter()
-            .find(|t| t.id == caller_thread_id)
-            .ok_or_else(|| Error::NotFound(format!("thread {caller_thread_id}")))?;
-        let target = shell
-            .threads
-            .iter()
-            .find(|t| t.id == target_thread_id)
-            .ok_or_else(|| Error::NotFound(format!("thread {target_thread_id}")))?;
-
-        let caller_domain = thread_domain_id(&shell, &caller.project_id);
-        let target_domain = thread_domain_id(&shell, &target.project_id);
-        if caller_domain != target_domain {
-            return Err(Error::Invalid(format!(
-                "thread {target_thread_id} belongs to another authorization domain"
-            )));
-        }
-        if !reach_is_subset(&shell, caller, target)? {
-            return Err(Error::Invalid(format!(
-                "thread {target_thread_id} can reach directories outside caller thread {caller_thread_id}"
-            )));
-        }
-
-        let caller_provider = account_provider(&shell, &caller.account_id)?;
-        let target_provider = account_provider(&shell, &target.account_id)?;
-        check_permission_bound(
-            caller_provider,
-            &caller.permission_mode,
-            target_provider,
-            &target.permission_mode,
-        )?;
-
+        let (caller, target) = send_pair(&shell, caller_thread_id, target_thread_id)?;
         let sender = Some(Sender::Agent {
             thread_id: caller.id.clone(),
             title: caller.title.clone(),

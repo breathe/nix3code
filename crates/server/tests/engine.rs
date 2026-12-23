@@ -1102,3 +1102,58 @@ async fn child_at_restart_limit_reports_one_interruption_to_parent() {
     );
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn peer_review_returns_only_the_resumed_answer_after_restart() {
+    let w = World::new("review-restart");
+    let fake = Fake::default();
+    fake.script(vec![Step::Hang("partial review".into())]);
+    let e = w.engine(&fake);
+    let primary = w.thread(&e);
+    let t = e.thread(&primary).unwrap().unwrap().thread;
+    let peer = e
+        .create_thread_with_mode(
+            &t.project_id,
+            &t.account_id,
+            "Peer",
+            "haiku",
+            &[],
+            None,
+            Some("plan"),
+        )
+        .unwrap();
+    let mut rx = e.subscribe();
+    let receipt = e
+        .queue_review(&primary, &peer, "please review", "review-1")
+        .unwrap();
+    until(&mut rx, "peer streaming", |ev| {
+        matches!(ev, Event::ItemTextAppended { .. })
+    })
+    .await;
+    drop(rx);
+    drop(e);
+
+    let resumed = Fake::default();
+    resumed.script(vec![Step::Text("final finding".into())]);
+    resumed.script(vec![Step::Text("received".into())]);
+    let e = w.engine(&resumed);
+    let mut rx = e.subscribe();
+    e.recover().await.unwrap();
+    until(
+        &mut rx,
+        "reply delivered",
+        |ev| matches!(ev,Event::TurnEnded{thread_id,..} if thread_id==&primary),
+    )
+    .await;
+    let retry = e
+        .queue_review(&primary, &peer, "please review", "review-1")
+        .unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(retry.id, receipt.id);
+    assert_eq!(e.thread(&primary).unwrap().unwrap().turns.len(), 1);
+    let prompts = resumed.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("final finding"));
+    assert!(!prompts[1].contains("partial review"));
+    e.shutdown().await;
+}

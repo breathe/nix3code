@@ -170,6 +170,17 @@ flowchart LR
   provenance (`User` vs. `Agent { thread_id, title }`) onto every turn event — never trusted
   from message content — so clients render peer relays distinctly and peer messages never carry
   user approval.
+- **Existing reviewers.** An agent with both read and send rights can request a single
+  return notice from an existing peer using `thread_send` with `mode="queue"`,
+  `notify_on_completion=true` and a fresh `client_request_id`. Retry with the same ID.
+  The server tracks the queued message through promotion and restart continuations.
+  At completion it rechecks the original direction's domain, reach and mode bounds,
+  applies wakeup limits and queues the outcome for the original caller. Only successful
+  turns include assistant text (up to 1,500 characters plus a truncation marker).
+  The receipt ID and final turn ID identify the answer. No reverse send right or
+  reusable token is issued. Linked children use their existing parent notification.
+  Editing or withdrawing the queued request, archiving or deleting either thread,
+  or setting either thread's permission mode retires the pending notice.
 - **Evidence panels & declarative fleets.** `nc-client` exposes data-driven Evidence Panels
   (`PanelView`: status matrix, stage graph, metrics, judgement detail) rendered natively by
   SwiftUI and Iced. Host overviews watch Provable's local `status.json` (`provable.status.v4`)

@@ -116,5 +116,8 @@ A receipt confirms that the server recorded the request. Provider execution can
 still fail or be interrupted. Recovery can itself stop between recording an
 interruption and starting its continuation. Cancellation suppression, hop counts
 and rate limits remain in memory. A notice blocked by a limit is logged and the
-result remains available through `task_status`. Persistent reviewer replies and
-the end-to-end trial remain open.
+result remains available through `task_status`. The [authenticated MCP test](../crates/server/tests/mcp.rs)
+now covers a requested Plan reply to an Auto caller, denial of unsolicited reverse
+messages and refusal of read-only and send-only tokens. The engine test checks
+that a restarted reviewer returns only the resumed result. The client relationship
+view and live end-to-end trial remain open.

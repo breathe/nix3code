@@ -459,11 +459,11 @@ fn a_receipt_conflict_rolls_back_the_log_queue_and_reorder() {
     assert_eq!(s.thread(T).unwrap().unwrap().queued[0].id, "two");
     assert_eq!(
         s.get_send_receipt("caller", T, "request").unwrap(),
-        Some(("one".into(), "queued".into()))
+        Some(("one".into(), "queued".into(), false))
     );
     assert_eq!(
         s.get_send_receipt("caller", T, "second").unwrap(),
-        Some(("two".into(), "steered".into()))
+        Some(("two".into(), "steered".into(), false))
     );
 }
 
@@ -503,4 +503,102 @@ fn a_queue_claim_requires_the_original_message_and_commits_with_its_turn() {
     let detail = s.thread(T).unwrap().unwrap();
     assert_eq!(detail.turns.len(), 1);
     assert!(detail.queued.is_empty());
+}
+
+fn queue_review(s: &mut Store) {
+    let mut caller = setup().pop().unwrap();
+    if let Event::ThreadCreated {
+        thread_id,
+        provider_session_id,
+        ..
+    } = &mut caller
+    {
+        *thread_id = "caller".into();
+        *provider_session_id = "s-caller".into();
+    }
+    s.append(1, &[caller]).unwrap();
+    s.append_delivery(
+        2,
+        &[Event::MessageQueued {
+            thread_id: T.into(),
+            message_id: "q".into(),
+            text: "write a.txt".into(),
+            sender: Some(nc_protocol::Sender::Agent {
+                thread_id: "caller".into(),
+                title: "Primary".into(),
+            }),
+        }],
+        Some("r"),
+        true,
+    )
+    .unwrap();
+}
+
+#[test]
+fn review_follows_promotion_and_restart_then_retires() {
+    let mut s = store();
+    queue_review(&mut s);
+    let mut batch = turn("original");
+    batch.push(Event::MessageUnqueued {
+        thread_id: T.into(),
+        message_id: "q".into(),
+    });
+    s.append(3, &batch).unwrap();
+    let end = |id: &str, cause: Option<&str>| Event::TurnEnded {
+        thread_id: T.into(),
+        turn_id: id.into(),
+        outcome: Outcome::Interrupted,
+        cause: cause.map(str::to_owned),
+        error: None,
+        cost_usd: None,
+    };
+    s.append(4, &[end("original", Some("server_restart"))])
+        .unwrap();
+    s.rebuild().unwrap();
+    let expected = Some(("caller".to_owned(), "q".to_owned()));
+    assert_eq!(s.review_recipient(T, "original").unwrap(), expected);
+    let mut resumed = turn("next");
+    if let Event::TurnStarted { continues, .. } = &mut resumed[0] {
+        *continues = Some("original".into());
+    }
+    s.append(5, &resumed).unwrap();
+    assert_eq!(s.review_recipient(T, "original").unwrap(), None);
+    assert_eq!(s.review_recipient(T, "next").unwrap(), expected);
+    s.append(6, &[end("next", None)]).unwrap();
+    s.rebuild().unwrap();
+    assert_eq!(s.review_recipient(T, "next").unwrap(), None);
+    assert!(s.get_send_receipt("caller", T, "r").unwrap().is_some());
+}
+
+#[test]
+fn editing_withdrawing_or_archiving_cancels_review() {
+    for event in [
+        Event::MessageEdited {
+            thread_id: T.into(),
+            message_id: "q".into(),
+            text: "changed".into(),
+        },
+        Event::MessageUnqueued {
+            thread_id: T.into(),
+            message_id: "q".into(),
+        },
+        Event::ThreadArchived {
+            thread_id: "caller".into(),
+            archived: true,
+        },
+        Event::ThreadModeSet {
+            thread_id: T.into(),
+            permission_mode: "plan".into(),
+        },
+        Event::ThreadArchived {
+            thread_id: T.into(),
+            archived: true,
+        },
+    ] {
+        let mut s = store();
+        queue_review(&mut s);
+        assert!(s.review_recipient(T, "q").unwrap().is_some());
+        s.append(3, &[event]).unwrap();
+        assert!(s.review_recipient(T, "q").unwrap().is_none());
+    }
 }

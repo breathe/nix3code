@@ -51,7 +51,9 @@ shrink to nothing.
   The server commits send receipts with intake, removes a queued message when its turn
   commits, and queues an eligible parent notice when the child finishes. Provider
   execution can still be interrupted after intake. Cancellation suppression and hop
-  accounting are process-local. See the [daily driver review](daily-driver-review.md)
+  accounting are process-local. One-shot replies from existing reviewers are live
+  through MCP. Clients display the returned agent message but lack a pending-review
+  indicator or a dedicated cancellation control. See the [daily driver review](daily-driver-review.md)
   for the persistent reviewer and recovery scenarios.
 - **Evidence panels & declarative fleets.** Single-host read-only Evidence panels are live
   across `nc-protocol`, `nc-server`, `nc-client`, `nc-ffi`, Iced, and SwiftUI (cached local

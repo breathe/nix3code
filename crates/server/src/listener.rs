@@ -319,7 +319,7 @@ async fn upgrade(
 
 impl Server {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn authorize_request(
+    fn authorize(
         &self,
         token: &str,
         proof: &Proof,
@@ -330,11 +330,20 @@ impl Server {
         op: &Operation,
         now: u64,
     ) -> Result<(), Refusal> {
-        self.authorize(token, proof, method, path, body, peer, op, now)
+        self.authorize_request(
+            token,
+            proof,
+            method,
+            path,
+            body,
+            peer,
+            std::slice::from_ref(op),
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn authorize(
+    pub(crate) fn authorize_request(
         &self,
         token: &str,
         proof: &Proof,
@@ -342,7 +351,7 @@ impl Server {
         path: &str,
         body: &[u8],
         peer: &Peer,
-        op: &Operation,
+        ops: &[Operation],
         now: u64,
     ) -> Result<(), Refusal> {
         let revoked = |ids: &[Vec<u8>]| {
@@ -357,7 +366,7 @@ impl Server {
                 .unwrap_or(true)
         };
         self.verifier
-            .authorize(token, proof, method, path, body, peer, op, &revoked, now)
+            .authorize_all(token, proof, method, path, body, peer, ops, &revoked, now)
             .map(drop)
     }
 

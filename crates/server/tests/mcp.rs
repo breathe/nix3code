@@ -2029,3 +2029,108 @@ async fn mcp_stage1_idempotency_persists_across_restart_and_races_and_summaries_
     engine2.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn requested_plan_review_returns_once_without_granting_reverse_send() {
+    let w = world("peer-review").await;
+    let e = &w.server.engine;
+    let dir = w.dir.join("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = e.add_project(&dir, "repo").unwrap();
+    let a = e.add_account("test", None).unwrap();
+    let primary = e
+        .create_thread_with_mode(&p, &a, "Primary", "haiku", &[], None, Some("auto"))
+        .unwrap();
+    let peer = e
+        .create_thread_with_mode(&p, &a, "Reviewer", "haiku", &[], None, Some("plan"))
+        .unwrap();
+    let grant = w
+        .server
+        .mint_agent_run(&primary, Duration::from_secs(60))
+        .unwrap();
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "thread_send",
+            "arguments": {
+                "thread_id": peer, "message": "review this", "client_request_id": "r1",
+                "mode": "queue", "notify_on_completion": true
+            }
+        }
+    });
+    for (field, value) in [("mode", json!("auto")), ("client_request_id", json!("  "))] {
+        let mut invalid = request.clone();
+        invalid["params"]["arguments"][field] = value;
+        let (_, result) = post_mcp(w.addr, &grant.key, &grant.token, &primary, invalid).await;
+        assert_eq!(result["result"]["isError"], true);
+    }
+    for op in ["mcp.thread.send", "mcp.thread.read"] {
+        let token = attenuate(
+            &grant.token,
+            w.server.authority.public(),
+            &[Restriction::Operations(vec![op.into()])],
+        )
+        .unwrap();
+        assert_eq!(
+            post_mcp(w.addr, &grant.key, &token, &primary, request.clone())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert!(e.thread(&peer).unwrap().unwrap().queued.is_empty());
+    w.fake.script(vec![Step::Text("specific finding".into())]);
+    w.fake.script(vec![Step::Text("received".into())]);
+    let mut rx = e.subscribe();
+    let (status, result) =
+        post_mcp(w.addr, &grant.key, &grant.token, &primary, request.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = result["result"]["structuredContent"]["id"]
+        .as_str()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let nc_server::Push::Event(stored) = rx.recv().await.unwrap()
+                && matches!(stored.event, nc_protocol::Event::TurnEnded { thread_id, .. } if thread_id == primary)
+            {
+                break;
+            }
+        }
+    }).await.unwrap();
+    let (_, retry) = post_mcp(w.addr, &grant.key, &grant.token, &primary, request).await;
+    assert_eq!(retry["result"]["structuredContent"]["deduplicated"], true);
+    assert_eq!(retry["result"]["structuredContent"]["id"], id);
+    assert!(
+        e.send_to_thread(
+            &primary,
+            &peer,
+            "retry as ordinary send",
+            "queue",
+            Some("r1")
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("already used for a review")
+    );
+    let prompts = w.fake.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts[1].contains("specific finding")
+            && prompts[1].contains(id)
+            && prompts[1].contains("no user approval")
+    );
+    assert!(matches!(
+        &e.thread(&primary).unwrap().unwrap().turns[0].sender,
+        Some(nc_protocol::Sender::Agent { thread_id, .. }) if thread_id == &peer
+    ));
+    assert!(
+        e.send_to_thread(&peer, &primary, "unsolicited", "queue", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cannot exceed")
+    );
+    assert!(e.queue_review(&peer, &primary, "reverse", "r2").is_err());
+    e.shutdown().await;
+}

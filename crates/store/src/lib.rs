@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/013_orchestration.sql"),
     include_str!("migrations/014_send_receipts.sql"),
     include_str!("migrations/015_grants.sql"),
+    include_str!("migrations/016_review.sql"),
 ];
 
 #[derive(Debug)]
@@ -168,11 +169,26 @@ impl Store {
         events: &[Event],
         request_id: Option<&str>,
     ) -> Result<u64> {
+        self.append_delivery(at, events, request_id, false)
+    }
+
+    pub fn append_delivery(
+        &mut self,
+        at: i64,
+        events: &[Event],
+        request_id: Option<&str>,
+        review: bool,
+    ) -> Result<u64> {
+        if review && (request_id.is_none() || !matches!(events, [Event::MessageQueued { .. }])) {
+            return invariant("a review requires a queued receipt");
+        }
         let tx = self.conn.transaction()?;
         // A checkpoint may take long enough for a queued prompt to be edited,
         // moved or withdrawn. Claim only the same head that we prepared.
         if let [
-            Event::TurnStarted { thread_id, .. },
+            Event::TurnStarted {
+                thread_id, turn_id, ..
+            },
             Event::ItemStarted { text, .. },
             ..,
             Event::MessageUnqueued {
@@ -188,6 +204,7 @@ impl Store {
             if target != thread_id || current != Some(true) {
                 return invariant("queue head changed before turn start");
             }
+            move_review(&tx, thread_id, message_id, turn_id)?;
         }
         let mut seq = 0;
         for e in events {
@@ -197,6 +214,42 @@ impl Store {
             )?;
             seq = tx.last_insert_rowid() as u64;
             apply(&tx, seq, at, e)?;
+            // Receipt state is already current during rebuild, so only advance
+            // it on live writes. Promotion moved the binding before unqueue.
+            match e {
+                Event::MessageEdited {
+                    thread_id,
+                    message_id,
+                    ..
+                }
+                | Event::MessageUnqueued {
+                    thread_id,
+                    message_id,
+                } => move_review(&tx, thread_id, message_id, "")?,
+                Event::TurnStarted {
+                    thread_id,
+                    turn_id,
+                    continues: Some(prev),
+                    ..
+                } => move_review(&tx, thread_id, prev, turn_id)?,
+                Event::TurnEnded {
+                    thread_id,
+                    turn_id,
+                    cause,
+                    ..
+                } if !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown")) => {
+                    move_review(&tx, thread_id, turn_id, "")?
+                }
+                Event::ThreadDeleted { thread_id }
+                | Event::ThreadArchived {
+                    thread_id,
+                    archived: true,
+                }
+                | Event::ThreadModeSet { thread_id, .. } => {
+                    tx.execute("UPDATE mcp_send_receipts SET review_binding='' WHERE review_binding <> '' AND (caller_thread_id=?1 OR target_thread_id=?1)",[thread_id])?;
+                }
+                _ => {}
+            }
         }
         if let Some(request_id) = request_id {
             use nc_protocol::Sender;
@@ -243,9 +296,9 @@ impl Store {
             // Never ignore a conflict: a losing writer must roll back its events too.
             tx.execute(
                 "INSERT INTO mcp_send_receipts
-                 (caller_thread_id,target_thread_id,client_request_id,delivery_id,delivery,created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
-                params![caller,target,request_id,id,delivery,at],
+                 (caller_thread_id,target_thread_id,client_request_id,delivery_id,delivery,created_at,review_binding)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![caller,target,request_id,id,delivery,at,review.then_some(id)],
             )?;
         }
         tx.commit()?;
@@ -273,14 +326,14 @@ impl Store {
         caller_thread_id: &str,
         target_thread_id: &str,
         client_request_id: &str,
-    ) -> Result<Option<(String, String)>> {
+    ) -> Result<Option<(String, String, bool)>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT delivery_id, delivery FROM mcp_send_receipts \
+                "SELECT delivery_id, delivery, review_binding IS NOT NULL FROM mcp_send_receipts \
                  WHERE caller_thread_id = ?1 AND target_thread_id = ?2 AND client_request_id = ?3",
                 params![caller_thread_id, target_thread_id, client_request_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)),
             )
             .optional()?)
     }
@@ -500,6 +553,12 @@ impl Store {
             domains,
             threads,
         })
+    }
+
+    /// The receipt's delivery id stays stable even as the turn changes.
+    pub fn review_recipient(&self, target: &str, turn: &str) -> Result<Option<(String, String)>> {
+        Ok(self.conn.query_row("SELECT caller_thread_id,delivery_id FROM mcp_send_receipts WHERE target_thread_id=?1 AND review_binding=?2 AND review_binding<>''",
+        params![target,turn],|r| Ok((r.get(0)?,r.get(1)?))).optional()?)
     }
 
     /// Read only the information needed to enqueue a linked child's result.
@@ -1201,4 +1260,9 @@ fn excerpt(text: &str, needle_lower: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+fn move_review(tx: &Transaction<'_>, target: &str, from: &str, to: &str) -> Result<()> {
+    tx.execute("UPDATE mcp_send_receipts SET review_binding=?3 WHERE target_thread_id=?1 AND review_binding=?2 AND review_binding<>''",params![target,from,to])?;
+    Ok(())
 }

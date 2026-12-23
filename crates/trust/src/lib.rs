@@ -512,6 +512,35 @@ impl Verifier {
         revoked: &dyn Fn(&[Vec<u8>]) -> bool,
         now: u64,
     ) -> Result<Grant, Refusal> {
+        self.authorize_all(
+            token,
+            proof,
+            method,
+            path,
+            body,
+            peer,
+            std::slice::from_ref(op),
+            revoked,
+            now,
+        )
+    }
+
+    /// Check the possession proof once, then evaluate each required right
+    /// separately. Combining operation facts would allow existential checks
+    /// to be satisfied by just one of the rights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_all(
+        &self,
+        token: &str,
+        proof: &Proof,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        peer: &Peer,
+        ops: &[Operation],
+        revoked: &dyn Fn(&[Vec<u8>]) -> bool,
+        now: u64,
+    ) -> Result<Grant, Refusal> {
         let token = parse(token, self.root)?;
         let ids = token.revocation_identifiers();
         if revoked(&ids) {
@@ -519,6 +548,23 @@ impl Verifier {
         }
         let binding = ids.last().cloned().unwrap_or_default();
         self.check_proof(proof, method, path, body, &binding, now)?;
+        let (first, rest) = ops
+            .split_first()
+            .ok_or_else(|| Refusal::Denied("missing operation".into()))?;
+        let grant = Self::evaluate(&token, proof, peer, first, now)?;
+        for op in rest {
+            Self::evaluate(&token, proof, peer, op, now)?;
+        }
+        Ok(grant)
+    }
+
+    fn evaluate(
+        token: &Biscuit,
+        proof: &Proof,
+        peer: &Peer,
+        op: &Operation,
+        now: u64,
+    ) -> Result<Grant, Refusal> {
         if !OPERATIONS.contains(&op.name.as_str()) {
             return Err(Refusal::UnknownOperation(op.name.clone()));
         }
@@ -552,7 +598,7 @@ impl Verifier {
             })
             .code_with_params(facts, params, HashMap::new())
             .and_then(|b| b.code(POLICY))
-            .and_then(|b| b.build(&token))
+            .and_then(|b| b.build(token))
             .map_err(token_err)?;
         authorizer
             .authorize()

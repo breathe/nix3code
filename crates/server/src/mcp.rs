@@ -193,6 +193,13 @@ pub(crate) async fn handle(
         name: op_name.into(),
         thread: caller_thread.clone(),
     };
+    let mut ops = vec![op];
+    if op_name == "mcp.thread.send" && req.params["arguments"]["notify_on_completion"] == true {
+        ops.push(Operation {
+            name: "mcp.thread.read".into(),
+            thread: caller_thread.clone(),
+        });
+    }
     if let Err(e) = server.authorize_request(
         &token,
         &proof,
@@ -200,7 +207,7 @@ pub(crate) async fn handle(
         MCP_PATH,
         &body,
         &peer,
-        &op,
+        &ops,
         unix_now(),
     ) {
         return (StatusCode::UNAUTHORIZED, e.to_string()).into_response();
@@ -353,10 +360,23 @@ async fn dispatch_tool(
                 .ok_or_else(|| "missing message".to_owned())?;
             let mode = args["mode"].as_str().unwrap_or("auto");
             let client_request_id = args["client_request_id"].as_str();
-            let receipt = e
-                .send_to_thread(caller_thread, target, message, mode, client_request_id)
-                .await
-                .map_err(|err| err.to_string())?;
+            let receipt = match args.get("notify_on_completion") {
+                Some(Value::Bool(true)) if mode == "queue" => e.queue_review(
+                    caller_thread,
+                    target,
+                    message,
+                    client_request_id.unwrap_or_default(),
+                ),
+                Some(Value::Bool(true)) => {
+                    return Err("notify_on_completion requires queue mode".into());
+                }
+                None | Some(Value::Bool(false)) => {
+                    e.send_to_thread(caller_thread, target, message, mode, client_request_id)
+                        .await
+                }
+                _ => return Err("notify_on_completion must be boolean".into()),
+            }
+            .map_err(|err| err.to_string())?;
             serde_json::to_value(receipt).map_err(|err| err.to_string())
         }
         "thread_set_title" => {
@@ -511,7 +531,8 @@ fn tool_definitions() -> Value {
                     "thread_id": { "type": "string" },
                     "message": { "type": "string" },
                     "mode": { "type": "string", "enum": ["auto", "queue", "steer"] },
-                    "client_request_id": { "type": "string" }
+                    "client_request_id": { "type": "string" },
+                    "notify_on_completion": {"type":"boolean","description":"For an existing peer, use queue mode and a fresh client_request_id to receive one server-stamped result for this turn. Requires read and send. Linked children already notify their parent."}
                 },
                 "required": ["thread_id", "message"]
             }
