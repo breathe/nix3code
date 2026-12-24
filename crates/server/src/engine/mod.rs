@@ -366,6 +366,7 @@ pub(super) struct Inner {
     pub(super) cfg: Config,
     pub(super) providers: Vec<Arc<dyn Provider>>,
     pub(super) store: Mutex<Store>,
+    pub(crate) admission_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
     /// Events and deltas on one channel, so every subscriber sees them in the order they happened.
     pub(super) pushes: broadcast::Sender<Push>,
     /// Live provider sessions, by thread.
@@ -455,6 +456,7 @@ impl Engine {
                 cfg,
                 providers,
                 store: Mutex::new(store),
+                admission_cancels: Mutex::default(),
                 pushes: broadcast::channel(8192).0,
                 runs: Mutex::default(),
                 mcp_factory: Mutex::default(),
@@ -599,6 +601,7 @@ impl Engine {
                 tracing::warn!(thread = %thread.id, "not continuing: too many restarts in a row");
             }
         }
+        self.recover_admissions()?;
         // Messages queued before the stop still get their turn.
         for thread in self.shell()?.threads {
             let _ = self.inner.idle.send(thread.id);

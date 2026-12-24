@@ -53,19 +53,14 @@ T3 comparison points in the sibling checkout are
 The useful behaviors are retry coalescing, tracked completion delivery and waiting
 until delegated work settles. Keep nix3code's existing event store and trust model.
 
-## Next milestone — leave a build running
+## Leave a build running
 
-The [MCP bridge](../crates/server/src/mcp.rs) awaits each response before
-processing the next input. [Provable operations](../crates/server/src/provable_ops.rs)
-wait for command output with a 15-minute limit. One long admission can therefore
-block status or messaging through that bridge. A resumed conversation does not
-prove the underlying operation finished.
-
-Start with one commit-pinned admission. Return a durable operation ID, surface
-progress and cancellation, and reconcile against Provable's run and admission
-records after restart. Report an unknown outcome explicitly. Never blindly repeat
-a publication. Verify that another MCP request completes while the admission runs.
-Use that experience before generalizing to arbitrary background commands.
+The [MCP bridge](../crates/server/src/mcp.rs) still processes requests in order.
+[Admissions](../crates/server/src/admissions.rs) now return a task receipt after
+launch. In a live trial, request status on that bridge while the build runs, then
+restart the server and compare the result with the named Provable attempt.
+Check that a cancellation racing publication reports what actually landed.
+Proving remains synchronous.
 
 ## Trial and exit criteria
 

@@ -15,6 +15,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+mod admissions;
+pub use admissions::Admission;
 mod trust;
 
 pub use trust::{Device, ENROLLMENT_TTL_MS, Enrollment};
@@ -36,6 +38,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/014_send_receipts.sql"),
     include_str!("migrations/015_grants.sql"),
     include_str!("migrations/016_review.sql"),
+    include_str!("migrations/017_admissions.sql"),
 ];
 
 #[derive(Debug)]
@@ -217,12 +220,7 @@ impl Store {
             {
                 return invariant("a promotion must start its turn in the same batch");
             }
-            tx.execute(
-                "INSERT INTO events (at, thread_id, type, data) VALUES (?1, ?2, ?3, ?4)",
-                params![at, e.thread_id(), e.kind(), serde_json::to_string(e)?],
-            )?;
-            seq = tx.last_insert_rowid() as u64;
-            apply(&tx, seq, at, e)?;
+            seq = append_event(&tx, at, e)?;
             // Receipts survive rebuilds. Advance them only on live writes.
             match e.review_change() {
                 Some(nc_protocol::ReviewChange::Bind { reviewer, from, to }) => {
@@ -741,6 +739,16 @@ impl Store {
 }
 
 /// Fold one event into the projections.
+fn append_event(tx: &Transaction, at: i64, e: &Event) -> Result<u64> {
+    tx.execute(
+        "INSERT INTO events (at, thread_id, type, data) VALUES (?1, ?2, ?3, ?4)",
+        params![at, e.thread_id(), e.kind(), serde_json::to_string(e)?],
+    )?;
+    let seq = tx.last_insert_rowid() as u64;
+    apply(tx, seq, at, e)?;
+    Ok(seq)
+}
+
 fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
     if let Some(thread_id) = e.thread_id()
         && !matches!(e, Event::ThreadCreated { .. })

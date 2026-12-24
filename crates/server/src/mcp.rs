@@ -120,6 +120,8 @@ fn mcp_operation_for(method: &str, params: &Value) -> Result<&'static str, Strin
                 "request_secret" => Ok("mcp.secret.request"),
                 "provable_prove" => Ok("mcp.provable.prove"),
                 "provable_admit" => Ok("mcp.provable.admit"),
+                "provable_admission_status" => Ok("mcp.provable.admission.status"),
+                "provable_admission_cancel" => Ok("mcp.provable.admission.cancel"),
                 other => Err(format!("unknown MCP tool {other}")),
             }
         }
@@ -462,6 +464,23 @@ async fn dispatch_tool(
                 .map_err(|err| err.to_string())?;
             serde_json::to_value(res).map_err(|err| err.to_string())
         }
+        "provable_admission_status" | "provable_admission_cancel" => {
+            let id = match args["task_id"].as_str() {
+                Some(id) => id.to_owned(),
+                None if name == "provable_admission_status" => {
+                    let key = args["client_request_id"]
+                        .as_str()
+                        .ok_or("missing task_id or client_request_id")?;
+                    e.with_store(|s| s.admission_for(caller_thread, key.trim()))
+                        .map_err(|e| e.to_string())?
+                        .ok_or("unknown admission request")?
+                        .id
+                }
+                None => return Err("missing task_id".into()),
+            };
+            e.admission_status(caller_thread, &id, name == "provable_admission_cancel")
+                .map_err(|e| e.to_string())
+        }
         "provable_admit" => {
             let target = args["target"]
                 .as_str()
@@ -475,7 +494,16 @@ async fn dispatch_tool(
                 .map(|s| Duration::from_secs(s.clamp(1, 600)))
                 .unwrap_or(crate::provable_ops::APPROVAL_TIMEOUT);
             let res = e
-                .run_provable_admit(caller_thread, target, rev, wait_secs, timeout)
+                .run_provable_admit(
+                    caller_thread,
+                    target,
+                    rev,
+                    wait_secs,
+                    args["client_request_id"]
+                        .as_str()
+                        .ok_or("missing client_request_id")?,
+                    timeout,
+                )
                 .await
                 .map_err(|err| err.to_string())?;
             serde_json::to_value(res).map_err(|err| err.to_string())
@@ -614,17 +642,28 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "provable_admit",
-            "description": "Run commit-pinned `provable admit --rev <sha> <target>` on the host. Refuses mutable worktree admissions; requires human approval naming the exact commit SHA, deployment impact, and any privileged flake declaration changes.",
+            "description": "Request approval for a commit-pinned background admission and return its task_id. Use a unique client_request_id and reuse it on retry. Continue working while the gate runs. A completion message will be queued. Unknown status never authorizes a retry.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string" },
                     "rev": { "type": "string" },
+                    "client_request_id":{"type":"string","minLength":1,"maxLength":128},
                     "wait_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
                 },
-                "required": ["target", "rev"]
+                "required": ["target", "rev","client_request_id"]
             }
+        },
+        {
+            "name":"provable_admission_status",
+            "description":"Read your task by task_id or recover a lost receipt with client_request_id. A final result reports the outcome, channel and branch observations and available Provable run IDs.",
+            "inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"client_request_id":{"type":"string"}}}
+        },
+        {
+            "name":"provable_admission_cancel",
+            "description":"Ask your live admission process to stop. Publication may already have happened. Check final status.",
+            "inputSchema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}
         }
     ])
 }

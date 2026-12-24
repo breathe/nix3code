@@ -58,7 +58,15 @@ case "${{1:-}}" in
     echo "provable prove ok: $*"
     ;;
   admit)
-    echo "provable admit ok: $*"
+    trap 'echo stopped >> "{log}"; exit 130' TERM
+    echo "$3" > '{log}.sha'
+    echo "$5" > '{log}.started'
+    i=0
+    while [ ! -f '{log}.finish' ]; do i=$((i+1)); [ "$i" -lt 2000000 ] || exit 2; done
+    ;;
+  show)
+    read -r sha < '{log}.sha'
+    echo '{{"schema":"provable.attempt_shown.v1","state":"ended","began":{{"name":"'"$4"'","commit":"'"$sha"'","target":"main"}},"end":{{"came":"admitted","channel":"yes","branch":"yes","runs":["check-1","build-2"]}}}}'
     ;;
   *)
     echo "unexpected subcommand: $*" >&2
@@ -174,13 +182,20 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
     );
     assert!(
         engine
-            .run_provable_admit(&tid, "main", "worktree", None, Duration::from_secs(5))
+            .run_provable_admit(
+                &tid,
+                "main",
+                "worktree",
+                None,
+                "bad",
+                Duration::from_secs(5)
+            )
             .await
             .is_err()
     );
     assert!(
         engine
-            .run_provable_admit(&tid, "--evil", "HEAD", None, Duration::from_secs(5))
+            .run_provable_admit(&tid, "--evil", "HEAD", None, "bad", Duration::from_secs(5))
             .await
             .is_err()
     );
@@ -305,6 +320,7 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
                 "main",
                 "HEAD",
                 Some(300),
+                "admission-one",
                 Duration::from_secs(10),
             )
             .await
@@ -328,18 +344,186 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
     engine.respond(&tid, &req_admit.id, true).await.unwrap();
 
     let admit = admit_task.await.unwrap().unwrap();
-    assert!(admit.ok);
-    assert_eq!(admit.rev.as_deref(), Some(base_sha.as_str()));
-    let final_log = std::fs::read_to_string(&log_file).unwrap();
-    assert!(
-        final_log.contains(&format!("ARGS:admit --rev {base_sha} --wait 300 main")),
-        "expected exact commit-pinned admit args, got:\n{final_log}"
+    let id = admit["task_id"].as_str().unwrap();
+    assert_eq!(admit["rev"], base_sha);
+    assert!(engine.admission_status("other", id, false).is_err());
+    let retry = engine
+        .run_provable_admit(
+            &tid,
+            "main",
+            "HEAD",
+            Some(300),
+            "admission-one",
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry["task_id"], id);
+    assert_eq!(
+        engine.admission_status(&tid, id, false).unwrap()["state"],
+        "running"
     );
+    std::fs::write(dir.join("provable.log.finish"), "").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = engine.admission_status(&tid, id, false).unwrap();
+            if state["state"] == "ended" {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["result"]["runs"], json!(["check-1", "build-2"]));
+    assert_eq!(engine.thread(&tid).unwrap().unwrap().queued.len(), 1);
+    let final_log = std::fs::read_to_string(&log_file).unwrap();
+    assert_eq!(final_log.matches("ARGS:admit ").count(), 1);
+    assert!(final_log.contains(&format!(
+        "ARGS:admit --rev {base_sha} --attempt {id} --wait 300 main"
+    )));
     assert!(
         !hook_marker.exists(),
         "repository hook must never have executed"
     );
 
+    // A late cancellation must not override an observed successful landing.
+    std::fs::remove_file(dir.join("provable.log.finish")).unwrap();
+    let eng = engine.clone();
+    let owner = tid.clone();
+    let second = tokio::spawn(async move {
+        eng.run_provable_admit(
+            &owner,
+            "main",
+            "HEAD",
+            None,
+            "cancel",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+    });
+    let approval = wait_for_request(&engine, &tid, "ProvableAdmit").await;
+    engine.respond(&tid, &approval.id, true).await.unwrap();
+    let task = second.await.unwrap();
+    let task_id = task["task_id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while std::fs::read_to_string(dir.join("provable.log.started"))
+            .unwrap_or_default()
+            .trim()
+            != task_id
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(engine.admission_status("other", task_id, true).is_err());
+    assert_eq!(
+        engine.admission_status(&tid, task_id, true).unwrap()["state"],
+        "cancel_requested"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = engine.admission_status(&tid, task_id, false).unwrap();
+            if state["state"] == "ended" {
+                assert_eq!(state["result"]["branch"], "yes");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        std::fs::read_to_string(&log_file)
+            .unwrap()
+            .contains("stopped")
+    );
     engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn restart_observes_one_shared_attempt_without_resubmitting() {
+    let dir = std::env::temp_dir().join(format!("nc-recover-admission-{}", uuid::Uuid::new_v4()));
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_run(&repo, &["init", "-b", "main"]);
+    let cfg = Config {
+        home: dir.join("home"),
+        claude: "/nix/store/fake/bin/claude".into(),
+        git: nc_server::testkit::git(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let fake = Fake::default();
+    let open = || Engine::open(cfg.clone(), Arc::new(FakeLauncher(fake.clone()))).unwrap();
+    let e = open();
+    let project = e.add_project(&repo, "project").unwrap();
+    let account = e.add_account("test", None).unwrap();
+    let thread = |title| e.create_thread(&project, &account, title, "haiku").unwrap();
+    let first = thread("Primary");
+    let other = thread("Watcher");
+    drop(e);
+    let mut store = nc_store::Store::open(&cfg.home.join("state.sqlite")).unwrap();
+    let mut job = nc_store::Admission {
+        id: "original".into(),
+        project,
+        cwd: repo.to_string_lossy().into_owned(),
+        target: "main".into(),
+        rev: "a".repeat(40),
+        owner: first.clone(),
+        started: 1,
+        state: "starting".into(),
+        result: None,
+    };
+    assert!(store.claim_admission(&job, "req").unwrap().1);
+    job.owner = other.clone();
+    job.id = "join".into();
+    let (joined, launch) = store.claim_admission(&job, "req").unwrap();
+    assert!(!launch);
+    assert_eq!(joined.id, "original");
+    job.rev = "b".repeat(40);
+    assert!(store.claim_admission(&job, "different").is_err());
+    drop(store);
+    let bin = dir.join("provable");
+    let log = dir.join("log");
+    write_fake_provable(&bin, &log);
+    std::fs::write(dir.join("log.sha"), format!("{}\n", joined.rev)).unwrap();
+    let e = open();
+    e.set_provable(bin.clone());
+    fake.script(vec![Step::Text("received".into())]);
+    fake.script(vec![Step::Text("received".into())]);
+    e.recover().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fake.prompts().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for t in [&first, &other] {
+        assert_eq!(
+            e.admission_status(t, "original", false).unwrap()["result"]["came"],
+            "admitted"
+        );
+    }
+    assert!(
+        fake.prompts()
+            .iter()
+            .all(|s| s.contains("original") && s.contains("no user approval"))
+    );
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(!calls.contains("ARGS:admit"));
+    assert_eq!(
+        calls
+            .matches("ARGS:show attempt main original --json")
+            .count(),
+        1
+    );
+    assert!(e.with_store(|s| s.open_admissions().unwrap()).is_empty());
+    e.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

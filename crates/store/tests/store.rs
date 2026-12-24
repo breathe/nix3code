@@ -624,3 +624,52 @@ fn editing_withdrawing_or_archiving_cancels_review() {
         assert!(s.review_recipient(T, "q").unwrap().is_none());
     }
 }
+
+#[test]
+fn admission_completion_is_atomic_and_replay_safe() {
+    let mut s = store();
+    let job = nc_store::Admission {
+        id: "task".into(),
+        project: "p".into(),
+        cwd: "/src/app".into(),
+        target: "main".into(),
+        rev: "a".repeat(40),
+        owner: T.into(),
+        started: 1,
+        state: "starting".into(),
+        result: None,
+    };
+    assert!(s.claim_admission(&job, "key").unwrap().1);
+    let notice = Event::MessageQueued {
+        thread_id: T.into(),
+        review: false,
+        message_id: "notice".into(),
+        text: "result".into(),
+        sender: None,
+    };
+    let result = json!({"came":"admitted"});
+    let before = s.last_seq().unwrap();
+    assert!(
+        s.finish_admission("task", &result, 3, vec![notice.clone(), notice.clone()])
+            .is_err()
+    );
+    assert_eq!(s.last_seq().unwrap(), before);
+    assert!(s.admission_for(T, "key").unwrap().unwrap().result.is_none());
+    assert_eq!(
+        s.finish_admission("task", &result, 4, vec![notice.clone()])
+            .unwrap()
+            .len(),
+        1
+    );
+    s.rebuild().unwrap();
+    assert!(
+        s.finish_admission("task", &result, 5, vec![notice])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s.admission_for(T, "key").unwrap().unwrap().result,
+        Some(result)
+    );
+    assert_eq!(s.thread(T).unwrap().unwrap().queued.len(), 1);
+}

@@ -139,6 +139,16 @@ flowchart LR
 
 ## Durability, worktrees & turn checkpoints
 
+- **Admission tasks.** Before launching an approved publication, the server persists a
+  task ID and uses it as Provable's attempt name. A thread can recover its receipt by
+  client request ID. Concurrent approved requests for the same project, target and
+  commit share the task. Completion and the watchers' queued notices commit together.
+  Restart resumes observation by name, target and commit. It never repeats the admission.
+- **Evidence.** One attempt can reference several check and build runs. Provable reports
+  those links at settlement. A sample describes a step in a particular run up to a cursor.
+  Process traces audit declared inputs within the observer's coverage. Neither a sample
+  nor a trace establishes a pass or publication. Keep the attempt outcome, channel
+  publication and branch landing separate, and preserve unknown observations.
 - **Event-sourced turns.** Every user message, streamed item, tool call/result, approval,
   queue mutation, canonical session binding (`SessionBound`), and checkpoint is logged.
 - **Restart recovery.** On server start, turns left running are closed as interrupted and

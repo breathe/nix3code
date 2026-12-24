@@ -91,6 +91,8 @@ pub const OPERATIONS: &[&str] = &[
     "mcp.secret.request",
     "mcp.provable.prove",
     "mcp.provable.admit",
+    "mcp.provable.admission.status",
+    "mcp.provable.admission.cancel",
     "grant.list",
     "grant.revoke",
 ];
@@ -110,6 +112,8 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "mcp.secret.request",
     "mcp.provable.prove",
     "mcp.provable.admit",
+    "mcp.provable.admission.status",
+    "mcp.provable.admission.cancel",
 ];
 
 /// The rights of an owner's enrolled device: everything, so a server that gains an operation

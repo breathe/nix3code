@@ -29,7 +29,7 @@ use crate::engine::{Engine, Error, Result};
 
 /// Maximum time to wait for a human approval response on a boundary operation.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
-/// Maximum time to wait for `provable prove` / `provable admit` subprocesses.
+/// Maximum time to wait for synchronous proof checks.
 const PROVABLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// Maximum stdout/stderr tail retained in structured MCP results.
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -76,7 +76,7 @@ pub struct DeclarationDiff {
     pub requires_approval: bool,
 }
 
-/// Structured output returned by `provable_prove` and `provable_admit`.
+/// Structured output returned by `provable_prove`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvableRunResult {
     pub ok: bool,
@@ -548,12 +548,19 @@ impl Engine {
         target: &str,
         rev: &str,
         wait_secs: Option<u32>,
+        request_id: &str,
         timeout: Duration,
-    ) -> Result<ProvableRunResult> {
+    ) -> Result<Value> {
         let provable_bin = self.inner.devshell.provable_path().ok_or_else(|| {
             Error::Invalid("provable binary is not configured on this server".into())
         })?;
         validate_target_name(target)?;
+        let request_id = request_id.trim();
+        if request_id.is_empty() || request_id.len() > 128 || target.contains('/') {
+            return Err(Error::Invalid(
+                "expected a plain target and client_request_id of 1–128 bytes".into(),
+            ));
+        }
         validate_rev_input(rev)?;
 
         let (cwd, project_id, domain_id, active_turn_id) =
@@ -582,7 +589,21 @@ impl Engine {
         .await
         .map_err(|e| Error::Invalid(format!("rev resolution failed: {e}")))??;
 
-        let grant_id = self
+        // Resolve HEAD in the calling worktree, but keep attempt records in
+        // the project checkout so deleting that worktree cannot erase them.
+        let cwd = self
+            .shell()?
+            .projects
+            .into_iter()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| Error::NotFound("admission project".into()))?
+            .path;
+        if let Some(previous) =
+            self.with_store(|s| s.admission_for(caller_thread_id, request_id))?
+        {
+            return self.replay_admission(&previous, target, &full_sha);
+        }
+        self
             .authorize_boundary_op(
                 caller_thread_id,
                 &active_turn_id,
@@ -595,7 +616,7 @@ impl Engine {
                     "target": target,
                     "rev": &full_sha,
                     "subject": &subject,
-                    "cwd": cwd.to_string_lossy(),
+                    "cwd": &cwd,
                     "warning": "Admission moves the signed channel, pushes the branch, and triggers deployment on follower machines.",
                     "declaration_diff": &diff,
                 }),
@@ -606,26 +627,21 @@ impl Engine {
             )
             .await?;
 
-        let mut args: Vec<String> = vec!["admit".into(), "--rev".into(), full_sha.clone()];
-        if let Some(w) = wait_secs {
-            args.push("--wait".into());
-            args.push(w.clamp(1, 3600).to_string());
+        if self.inner.active_turn(caller_thread_id).as_deref() != Some(&active_turn_id) {
+            return Err(Error::NotRunning("admission request expired".into()));
         }
-        args.push(target.to_owned());
-
-        let (ok, exit_code, stdout_tail, stderr_tail) =
-            run_provable_host(&provable_bin, &cwd, &args, &self.inner.cfg.env).await?;
-
-        Ok(ProvableRunResult {
-            ok,
-            exit_code,
-            target: Some(target.to_owned()),
-            rev: Some(full_sha),
-            grant_id,
-            declaration_diff: diff,
-            stdout_tail,
-            stderr_tail,
-        })
+        let job = nc_store::Admission {
+            id: super::engine::new_id(),
+            project: project_id,
+            cwd,
+            target: target.into(),
+            rev: full_sha,
+            owner: caller_thread_id.into(),
+            started: super::engine::now_ms(),
+            state: "starting".into(),
+            result: None,
+        };
+        self.launch_admission(job, request_id, &provable_bin, wait_secs)
     }
 
     fn boundary_thread_context(

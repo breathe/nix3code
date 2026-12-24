@@ -285,6 +285,8 @@ async fn mcp_end_to_end_tools_domain_isolation_and_secret_privacy() {
     assert!(names.contains(&"task_status"));
     assert!(names.contains(&"task_cancel"));
     assert!(names.contains(&"request_secret"));
+    assert!(names.contains(&"provable_admission_status"));
+    assert!(names.contains(&"provable_admission_cancel"));
 
     // 2. thread_set_title updates caller's own thread title
     let (st, res) = post_mcp(
