@@ -604,3 +604,68 @@ async fn review_links_track_only_the_requested_turn_on_live_and_late_clients() {
     .await;
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn admissions_follow_the_watching_thread_across_reconnect() {
+    let w = World::new("watched-admission", &Fake::default()).await;
+    let path = w.dir.join("project");
+    let project = w.engine.add_project(&path, "Test").unwrap();
+    let account = w.engine.add_account("Personal", None).unwrap();
+    let watching = w
+        .engine
+        .create_thread(&project, &account, "Watching", "haiku")
+        .unwrap();
+    let unrelated = w
+        .engine
+        .create_thread(&project, &account, "Other", "haiku")
+        .unwrap();
+    let mut store = nc_store::Store::open(&w.dir.join("home/state.sqlite")).unwrap();
+    let job = nc_store::Admission {
+        id: "test-task".into(),
+        project,
+        cwd: path.to_string_lossy().into_owned(),
+        target: "main".into(),
+        rev: "b".repeat(40),
+        owner: watching.clone(),
+        started: 1,
+        state: "starting".into(),
+        result: None,
+    };
+    store.claim_admission(&job, "once").unwrap();
+    store.claim_admission(&job, "retry").unwrap();
+    store.admission_progress(&job.id, "running").unwrap();
+    let client = w.enrolled("desktop").await;
+    client.start();
+    until("connected", || client.shell()).await;
+    client.open_thread(&unrelated).await.unwrap();
+    client.open_thread(&watching).await.unwrap();
+    let rows = |id: &str| {
+        client
+            .thread_shared(id, "host", "Mac", None)
+            .map(|t| t.admissions)
+    };
+    let active = until("active task", || rows(&watching).filter(|r| !r.is_empty())).await;
+    assert_eq!(active.len(), 1);
+    assert!(active[0].contains("main · bbbbbbbb · running"));
+    assert!(rows(&unrelated).unwrap().is_empty());
+    w.stop().await;
+    store
+        .finish_admission(
+            &job.id,
+            &json!({"came":"not_published","channel":"yes","branch":"no"}),
+            2,
+            vec![],
+        )
+        .unwrap();
+    let w = w.serve().await;
+    until("recovered result", || {
+        rows(&watching).filter(|r| {
+            r.first()
+                .is_some_and(|s| s.contains("Published yes") && s.contains("Landed no"))
+        })
+    })
+    .await;
+    assert!(rows(&unrelated).unwrap().is_empty());
+    client.stop();
+    w.engine.shutdown().await;
+}

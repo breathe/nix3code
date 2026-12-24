@@ -487,6 +487,7 @@ pub enum SlashAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadView {
+    pub admissions: Vec<String>,
     pub id: String,
     pub title: String,
     pub info: ThreadInfo,
@@ -504,6 +505,7 @@ pub struct ThreadView {
 /// native Rust clients avoid cloning and re-parsing thousands of items on each streaming delta.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedThreadView {
+    pub admissions: Vec<String>,
     pub id: String,
     pub title: String,
     pub info: ThreadInfo,
@@ -520,6 +522,7 @@ impl SharedThreadView {
     /// Materialize an owned [`ThreadView`] (used by UniFFI and callers that want owned items).
     pub fn to_thread_view(&self) -> ThreadView {
         ThreadView {
+            admissions: self.admissions.clone(),
             id: self.id.clone(),
             title: self.title.clone(),
             info: self.info.clone(),
@@ -979,6 +982,7 @@ pub fn thread_view_cached(
 ) -> SharedThreadView {
     cache.prune(&d.items);
     SharedThreadView {
+        admissions: vec![],
         id: d.thread.id.clone(),
         title: d.thread.title.clone(),
         info: thread_info(&d.thread, shell, host_id, host_name, catalog),
@@ -1928,10 +1932,71 @@ pub fn evidence_detail_panel(
     }
 }
 
+/// Only the attempt reports publication. A finished run may still be waiting
+/// for other machines or the gate.
+pub(crate) fn admission_summary(task: &serde_json::Value) -> Option<String> {
+    let rev: String = task["rev"].as_str()?.chars().take(8).collect();
+    let result = &task["result"];
+    let state = result["came"].as_str().or_else(|| task["state"].as_str())?;
+    let mut parts = vec![format!(
+        "{} · {rev} · {}",
+        task["target"].as_str()?,
+        state.replace('_', " ")
+    )];
+    for run in task["runs"].as_array().into_iter().flatten() {
+        let label = match run["command"].as_str() {
+            Some("build") => "Build",
+            Some("admit" | "take") => "Checks",
+            _ => "Run",
+        };
+        let mut summary = format!("{label} {}", run["state"].as_str()?.replace('_', " "));
+        if let Some(steps) = run["steps"].as_array() {
+            let failed = steps.iter().find(|s| s["state"] == "Failed");
+            let pending = steps.iter().find(|s| s["state"].is_null());
+            if let Some(step) = failed.or(pending)
+                && let Some(name) = step["step"].as_str()
+            {
+                summary.push_str(&format!(" · {name}"));
+                if failed.is_some() {
+                    summary.push_str(" failed");
+                }
+            }
+        }
+        parts.push(summary);
+    }
+    for (key, label) in [("channel", "Published"), ("branch", "Landed")] {
+        if let Some(value) = result[key].as_str() {
+            parts.push(format!("{label} {value}"));
+        }
+    }
+    if task["progress"] == "unavailable" || task["unread"] == true || result["unread"] == true {
+        parts.push("Progress incomplete".into());
+    }
+    if let Some(schema) = task["schema"].as_str() {
+        parts.push(format!("{schema} · upgrade required"));
+    }
+    Some(parts.join("  •  "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn admission_rows_preserve_failures_and_avoid_inferring_publication() {
+        let row = admission_summary(&json!({
+            "target":"main","rev":"1234567890","state":"running","unread":true,
+            "runs":[{"command":"admit","state":"ended","steps":[
+                {"step":"a","state":null},{"step":"tests","state":"Failed"}]},
+                {"command":"build","state":"running","steps":[{"step":"server","state":null}]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            row,
+            "main · 12345678 · running  •  Checks ended · tests failed  •  Build running · server  •  Progress incomplete"
+        );
+    }
 
     #[test]
     fn evidence_detail_panel_preserves_confined_variants_and_shortens_keys() {

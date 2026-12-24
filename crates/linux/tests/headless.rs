@@ -157,6 +157,7 @@ fn build_large_thread(item_count: usize) -> SharedThreadView {
     }
 
     SharedThreadView {
+        admissions: vec!["main · abc1234 · running".into()],
         id: "t-main".into(),
         title: "Build Linux Iced client".into(),
         info: sample_info(),

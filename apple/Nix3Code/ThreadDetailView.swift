@@ -72,6 +72,17 @@ struct ThreadContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             ThreadHeader(info: thread.info, host: thread.info.hostName)
+            if let latest = thread.admissions.first {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Provable · " + latest).fontWeight(.medium)
+                    ForEach(Array(thread.admissions.dropFirst().enumerated()), id: \.offset) { _, task in
+                        Text(task).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    }
+                }
+                .font(.caption.monospacedDigit())
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+            }
             Divider()
             ScrollViewReader { scroll in
                 ScrollView {

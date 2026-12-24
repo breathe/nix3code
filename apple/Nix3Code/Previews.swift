@@ -197,6 +197,7 @@ enum PreviewFixtures {
     ]
 
     static let richThread = ThreadView(
+        admissions: ["main · 9e74b7bc · running  •  Checks running · clippy"],
         id: "t-waiting",
         title: "Run migration & verify rollback",
         info: macInfo,

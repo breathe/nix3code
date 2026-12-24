@@ -1499,6 +1499,7 @@ pub fn parse_slash_command(input: String) -> Option<SlashAction> {
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ThreadView {
+    pub admissions: Vec<String>,
     pub id: String,
     pub title: String,
     pub info: ThreadInfo,
@@ -1514,6 +1515,7 @@ pub struct ThreadView {
 impl From<view::ThreadView> for ThreadView {
     fn from(v: view::ThreadView) -> Self {
         ThreadView {
+            admissions: v.admissions,
             id: v.id,
             title: v.title,
             info: v.info.into(),

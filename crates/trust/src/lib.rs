@@ -39,6 +39,7 @@ pub const OPERATIONS: &[&str] = &[
     "connect",
     "shell.subscribe",
     "thread.subscribe",
+    "thread.admissions",
     "thread.unsubscribe",
     "project.add",
     "account.add",

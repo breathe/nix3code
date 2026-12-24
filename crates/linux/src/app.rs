@@ -2039,6 +2039,10 @@ impl App {
             col = col.push(req_el);
         }
 
+        for task in &thread.admissions {
+            col = col.push(text(format!("Provable · {task}")).size(13));
+        }
+
         // Queued messages
         if let Some(q_el) = view_queued_strip(&thread.queued) {
             col = col.push(q_el);

@@ -118,3 +118,18 @@ that a restarted reviewer returns only the resumed result. The [two-client test]
 checks the same sidebar links on a live connection and a fresh subscription.
 The [Iced simulator](../crates/linux/tests/headless.rs) exercises navigation
 in both directions. The live end-to-end trial remains open.
+
+## First live review, 24 December 2026
+
+A temporary nc-client device enrolled on the Mac over the ordinary owner approval
+path. It started a Plan review with the signed-in Claude account under Seatbelt,
+received the answer through the thread subscription and was revoked. The reviewer
+found that inline Provable calls could block interrupts and that failed polls
+could leave stale rows. Refreshes now run outside the connection loop and failed
+reads clear the rows. A signed-client fixture checks reconnection, request
+deduplication and separation of watched and unrelated threads.
+
+The device received full owner rights. A recurring external reviewer needs a
+narrower grant for sending and reading one designated thread, with explicit
+provenance for the external agent. Keep the approval path independent of it.
+A real phone handoff, production restart and multi-provider trial remain open.

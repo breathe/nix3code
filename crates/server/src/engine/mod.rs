@@ -366,6 +366,7 @@ pub(super) struct Inner {
     pub(super) cfg: Config,
     pub(super) providers: Vec<Arc<dyn Provider>>,
     pub(super) store: Mutex<Store>,
+    pub(crate) admission_views: Mutex<HashMap<String, crate::admissions::Snapshot>>,
     pub(crate) admission_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
     /// Events and deltas on one channel, so every subscriber sees them in the order they happened.
     pub(super) pushes: broadcast::Sender<Push>,
@@ -456,6 +457,7 @@ impl Engine {
                 cfg,
                 providers,
                 store: Mutex::new(store),
+                admission_views: Mutex::default(),
                 admission_cancels: Mutex::default(),
                 pushes: broadcast::channel(8192).0,
                 runs: Mutex::default(),

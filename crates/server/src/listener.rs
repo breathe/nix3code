@@ -599,6 +599,10 @@ async fn run(
             subs.threads.insert(a.thread_id, detail.thread.last_seq);
             ok(detail)
         }
+        "thread.admissions" => {
+            let a: ops::ThreadSubscribe = args(&cmd.body)?;
+            ok(e.admission_rows(&a.thread_id)?)
+        }
         "thread.unsubscribe" => {
             let a: ops::ThreadUnsubscribe = args(&cmd.body)?;
             subs.threads.remove(&a.thread_id);

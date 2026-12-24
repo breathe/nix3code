@@ -292,7 +292,65 @@ fn parse(job: &Admission, v: &Value) -> Observation {
     )
 }
 
+pub(crate) struct Snapshot {
+    requested: std::time::Instant,
+    progress: Option<Value>,
+}
+
 impl Engine {
+    // WebSocket commands share the read loop with approvals and interrupts.
+    // Always answer from SQLite plus a recent observation, refreshing off-loop.
+    pub(crate) fn admission_rows(&self, thread: &str) -> Result<Vec<Value>> {
+        let ids = self.with_store(|s| s.thread_admissions(thread))?;
+        let mut rows = Vec::new();
+        for id in ids {
+            let mut row = self.admission_status(thread, &id, false)?;
+            if row["result"].is_null() && row["state"] != "unsupported_schema" {
+                let mut cache = self.inner.admission_views.lock().unwrap();
+                cache.retain(|_, entry| entry.requested.elapsed() < Duration::from_secs(20));
+                if let Some(progress) = cache.get(&id).and_then(|s| s.progress.as_ref()) {
+                    for field in ["runs", "unread", "progress"] {
+                        if let Some(value) = progress.get(field) {
+                            row[field] = value.clone();
+                        }
+                    }
+                } else {
+                    row["progress"] = json!("refreshing");
+                }
+                if cache
+                    .get(&id)
+                    .is_none_or(|s| s.requested.elapsed() >= Duration::from_secs(4))
+                {
+                    let requested = std::time::Instant::now();
+                    cache
+                        .entry(id.clone())
+                        .or_insert(Snapshot {
+                            requested,
+                            progress: None,
+                        })
+                        .requested = requested;
+                    let engine = self.clone();
+                    let thread = thread.to_owned();
+                    tokio::spawn(async move {
+                        let read = engine.admission_progress(&thread, &id, None);
+                        let progress = tokio::time::timeout(Duration::from_secs(3), read)
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_else(|| json!({"progress":"unavailable"}));
+                        if let Some(entry) =
+                            engine.inner.admission_views.lock().unwrap().get_mut(&id)
+                        {
+                            entry.progress = Some(progress);
+                        }
+                    });
+                }
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
     pub(crate) fn replay_admission(
         &self,
         job: &Admission,

@@ -108,6 +108,7 @@ struct State {
 /// An open thread: the last snapshot plus folded events, text streamed ahead of the log, and
 /// cached rendered [`crate::view::ItemView`]s for finalized items.
 struct Open {
+    admissions: Vec<String>,
     detail: Option<ThreadDetail>,
     live: HashMap<String, String>,
     view_cache: crate::view::ItemViewCache,
@@ -201,6 +202,7 @@ struct Inner {
     state: Mutex<State>,
     conn: Mutex<Option<conn::Handle>>,
     dirty: Mutex<Dirty>,
+    admissions_changed: Notify,
     notify: Arc<Notify>,
     changes: Mutex<Option<mpsc::UnboundedReceiver<Change>>>,
     changes_tx: mpsc::UnboundedSender<Change>,
@@ -227,6 +229,7 @@ impl Client {
             state: Mutex::default(),
             conn: Mutex::default(),
             dirty: Mutex::default(),
+            admissions_changed: Notify::new(),
             notify: Arc::new(Notify::new()),
             changes: Mutex::new(Some(changes)),
             changes_tx,
@@ -326,7 +329,7 @@ impl Client {
         let shell = state.shell.as_ref();
         let open = state.threads.get_mut(id)?;
         let detail = open.detail.as_ref()?;
-        Some(crate::view::thread_view_cached(
+        let mut view = crate::view::thread_view_cached(
             detail,
             &open.live,
             &mut open.view_cache,
@@ -334,7 +337,9 @@ impl Client {
             host_id,
             host_name,
             catalog,
-        ))
+        );
+        view.admissions.clone_from(&open.admissions);
+        Some(view)
     }
 
     /// Follow a thread: its snapshot now (if online) and its events from then on, also after
@@ -347,6 +352,7 @@ impl Client {
             .threads
             .entry(id.to_owned())
             .or_insert_with(|| Open {
+                admissions: vec![],
                 detail: None,
                 live: HashMap::new(),
                 view_cache: crate::view::ItemViewCache::default(),
@@ -1077,6 +1083,41 @@ impl Inner {
         Ok(())
     }
 
+    // One refresh loop per connection. Reconnect and opening a thread both
+    // trigger an immediate read. Closing the last thread stops polling.
+    async fn follow_admissions(&self, h: &conn::Handle) {
+        loop {
+            let ids: Vec<_> = self.state.lock().unwrap().threads.keys().cloned().collect();
+            if ids.is_empty() {
+                self.admissions_changed.notified().await;
+                continue;
+            }
+            let mut active = false;
+            for id in ids {
+                let rows: Vec<_> = match h.call("thread.admissions", json!({"thread_id":id})).await
+                {
+                    Ok(Value::Array(tasks)) => {
+                        active |= tasks.iter().any(|t| t["result"].is_null());
+                        tasks.iter().filter_map(view::admission_summary).collect()
+                    }
+                    _ => vec![],
+                };
+                let mut state = self.state.lock().unwrap();
+                if let Some(open) = state.threads.get_mut(&id)
+                    && open.admissions != rows
+                {
+                    open.admissions = rows;
+                    drop(state);
+                    self.mark(|d| {
+                        d.threads.insert(id);
+                    });
+                }
+            }
+            let delay = Duration::from_secs(if active { 5 } else { 15 });
+            let _ = tokio::time::timeout(delay, self.admissions_changed.notified()).await;
+        }
+    }
+
     async fn subscribe_thread(&self, h: &conn::Handle, id: &str) -> Result<()> {
         let detail: ThreadDetail = decode(
             h.call("thread.subscribe", json!({ "thread_id": id }))
@@ -1084,11 +1125,13 @@ impl Inner {
         )?;
         let mut s = self.state.lock().unwrap();
         if let Some(open) = s.threads.get_mut(id) {
+            open.admissions.clear();
             open.detail = Some(detail);
             open.live.clear();
             open.view_cache.clear();
         }
         drop(s);
+        self.admissions_changed.notify_one();
         self.mark(|d| {
             d.threads.insert(id.to_owned());
         });
@@ -1208,7 +1251,10 @@ async fn supervise(inner: Arc<Inner>) {
                     *inner.conn.lock().unwrap() = Some(handle.clone());
                     inner.set_connection(Connection::Online, None);
                     backoff = Duration::from_millis(250);
-                    handle.closed().await;
+                    tokio::select! {
+                        _ = handle.closed() => {},
+                        _ = inner.follow_admissions(&handle) => {},
+                    }
                     *inner.conn.lock().unwrap() = None;
                 }
                 inner.set_connection(Connection::Offline, None);

@@ -20,7 +20,11 @@ shrink to nothing.
   `default`, Codex `item/autoApprovalReview/completed` + denial surfacing, and explicit human
   override via `thread/approveGuardianDeniedAction`).
 - **Background admissions.** `provable_admit` requires a stable `client_request_id` and
-  returns a task receipt. Use `provable_admission_status` with that key or the task ID.
+  returns a task receipt. SwiftUI and Iced show up to three watched admissions in
+  the open thread, active first. The signed `thread.admissions` command returns
+  durable status and cached run observations. Live details refresh in the background.
+  The summaries cover local runs. They do not report remote worker progress.
+  Use `provable_admission_status` with that key or the task ID.
   Only the initiating thread with cancellation authority can signal a live owned child.
   Restart restores observation only. An unresolved attempt blocks another launch for
   that project and target until reconciled. An unsupported attempt schema pauses

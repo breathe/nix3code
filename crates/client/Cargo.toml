@@ -20,6 +20,7 @@ tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+nc-store = { path = "../store" }
 nc-claude = { path = "../claude" }
 nc-server = { path = "../server" }
 proptest = { workspace = true }

@@ -2589,6 +2589,7 @@ dependencies = [
  "nc-claude",
  "nc-protocol",
  "nc-server",
+ "nc-store",
  "nc-trust",
  "proptest",
  "pulldown-cmark",
