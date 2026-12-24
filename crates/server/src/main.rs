@@ -50,6 +50,15 @@ async fn main() {
         ["devices", "list"] => devices_list(),
         ["devices", "approve", code] => devices_approve(code),
         ["devices", "revoke", key] => devices_revoke(key),
+        ["grants", "external", thread, key] => (|| -> Result<(), Error> {
+            let key = hex::decode(key)?;
+            let grant = store()?.grant_external(thread, &key, now_ms())?;
+            println!(
+                "Granted {} for 30 minutes on thread {}. Revoke with nix3code grants revoke {}",
+                grant.id, thread, grant.id
+            );
+            Ok(())
+        })(),
         ["grants", "list"] => grants_list(),
         ["grants", "revoke", id] => grants_revoke(id),
         ["turns"] => turns(),
@@ -62,7 +71,7 @@ async fn main() {
         ["mcp-bridge"] => nc_server::mcp::run_bridge().await,
         _ => {
             eprintln!(
-                "usage: nix3code serve [--port N] [--owner LOGIN] [--config PATH] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants list | grants revoke <id> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
+                "usage: nix3code serve [--port N] [--owner LOGIN] [--config PATH] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants external <thread> <public-key> | grants list | grants revoke <id> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
             );
             std::process::exit(2);
         }

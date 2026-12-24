@@ -355,8 +355,12 @@
           cargoBuildFlags = [
             "-p"
             "nc-server"
+            "-p"
+            "nc-client"
             "--bin"
             "nix3code"
+            "--bin"
+            "nix3code-agent"
           ];
           NIX3CODE_PINNED_CLAUDE = "${(agents pkgs).claude}/bin/claude";
           NIX3CODE_PINNED_AGY = "${(agents pkgs).antigravity}/bin/agy";

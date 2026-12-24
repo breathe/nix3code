@@ -133,3 +133,27 @@ The device received full owner rights. A recurring external reviewer needs a
 narrower grant for sending and reading one designated thread, with explicit
 provenance for the external agent. Keep the approval path independent of it.
 A real phone handoff, production restart and multi-provider trial remain open.
+
+## External review and shell recovery
+
+The [external connector](external-agent.md) now provides a scoped alternative to
+enrolling a temporary owner device. Exercise the next live review through it.
+
+The first Claude review used the server-resolved environment. No Claude hook
+configuration or hook events were evident. This does not establish how another
+account or checkout behaves. The server reobserves the shell at turn boundaries.
+An evaluation error currently replaces the cache entry with an empty overlay and
+a diagnostic, leaving the provider on the base environment.
+
+The next trial should edit a shell declaration mid-turn, then run a newly declared
+tool, introduce a syntax error and repair it. Target behavior:
+
+- Refresh at the next new project command. Leave existing processes and interactive
+  shells alone. Identify what shell each command used.
+- Report a failed refresh to the agent with a bounded diagnostic. Keep the broken
+  edit available for repair. Never silently use the host toolchain.
+- Allow an explicit repair command in the last successful shell for the same
+  checkout. Reapply current confinement and authority constraints. Never restore
+  an old credential environment. Offer a retry even with an unchanged declaration.
+- After successful evaluation, switch subsequent commands to the repaired shell.
+  Run this test with each provider without depending on its project hooks.

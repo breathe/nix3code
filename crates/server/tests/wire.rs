@@ -509,3 +509,119 @@ async fn a_client_sets_domains_and_assigns_logins() {
     assert_eq!(refused.0, ErrorCode::BadRequest, "{}", refused.1);
     assert!(refused.1.contains("the oss domain"), "{}", refused.1);
 }
+
+#[tokio::test]
+async fn external_is_thread_bound_revocable_and_never_user_input() {
+    let fake = Fake::default();
+    fake.script(vec![Step::Text("reviewed".into())]);
+    let w = world("external", &fake).await;
+    let e = &w.engine;
+    let project = e.add_project(&w.dir.join("project"), "Test").unwrap();
+    let account = e.add_account("test", None).unwrap();
+    let id = e
+        .create_thread(&project, &account, "review", "haiku")
+        .unwrap();
+    let other = e
+        .create_thread(&project, &account, "private", "haiku")
+        .unwrap();
+    let key = FileKey::generate();
+    let public = key.public_key();
+    let bytes = key.to_bytes();
+    let mut pending = connect(w.addr, key, None).await.unwrap();
+    let scope = json!({"thread_id":id});
+    assert!(
+        pending
+            .call("external.claim", scope.clone())
+            .await
+            .unwrap()
+            .is_null()
+    );
+    let grant = e
+        .with_store(|s| s.grant_external(&id, &public, now_ms()))
+        .unwrap();
+    assert!(
+        e.with_store(|s| s.grant_external(&other, &public, now_ms()))
+            .is_err()
+    );
+    assert_eq!(
+        e.with_store(|s| s.external_expiry(&id, &public, grant.expires_at))
+            .unwrap(),
+        None
+    );
+    let token = pending
+        .call("external.claim", scope.clone())
+        .await
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        connect(w.addr, FileKey::generate(), Some(token.clone()))
+            .await
+            .is_err()
+    );
+    let mut c = connect(w.addr, FileKey::from_bytes(&bytes).unwrap(), Some(token))
+        .await
+        .unwrap();
+    for op in [
+        "shell.subscribe",
+        "thread.subscribe",
+        "thread.send",
+        "thread.mode",
+        "request.respond",
+        "terminal.open",
+        "grant.list",
+        "external.claim",
+    ] {
+        assert_eq!(
+            c.call(op, scope.clone()).await.unwrap_err().0,
+            ErrorCode::Unauthorized,
+            "{op}"
+        );
+    }
+    for op in ["external.read", "external.send"] {
+        assert_eq!(
+            c.call(op, json!({"thread_id":other})).await.unwrap_err().0,
+            ErrorCode::Unauthorized
+        );
+    }
+    let mut body =
+        json!({"thread_id":id,"request_id":"first","text":"review this","sender":"user"});
+    assert!(c.call("external.send", body.clone()).await.is_err());
+    body.as_object_mut().unwrap().remove("sender");
+    let receipt = c.call("external.send", body.clone()).await.unwrap();
+    assert_eq!(receipt, c.call("external.send", body).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let page = c.call("external.read", scope.clone()).await.unwrap();
+            if page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["text"] == "reviewed")
+            {
+                assert_eq!(page["items"][0]["sender"]["thread_id"], grant.id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let prompts = fake.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("external agent") && prompts[0].contains("no user approval"));
+    e.revoke_grant(&grant.id).unwrap();
+    assert_eq!(
+        c.call("external.read", scope.clone()).await.unwrap_err().0,
+        ErrorCode::Unauthorized
+    );
+    assert!(
+        pending
+            .call("external.claim", scope)
+            .await
+            .unwrap()
+            .is_null()
+    );
+    e.shutdown().await;
+}

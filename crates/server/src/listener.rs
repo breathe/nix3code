@@ -1,6 +1,8 @@
 //! The WebSocket listener. Every connection is checked at the upgrade and every command after
 //! it, by the one policy in `nc-trust`; a connection without a token may only enroll.
 
+mod external;
+
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -583,6 +585,9 @@ async fn run(
 
     let e = &server.engine;
     match cmd.op.as_str() {
+        "external.claim" | "external.read" | "external.send" => {
+            external::handle(server, caller, cmd)
+        }
         "enroll.start" => enroll_start(server, caller, args(&cmd.body)?),
         "enroll.poll" => enroll_poll(server, caller, args(&cmd.body)?),
         "shell.subscribe" => {

@@ -38,6 +38,8 @@ const POLICY_TIME: Duration = Duration::from_secs(1);
 pub const OPERATIONS: &[&str] = &[
     "connect",
     "shell.subscribe",
+    "external.read",
+    "external.send",
     "thread.subscribe",
     "thread.admissions",
     "thread.unsubscribe",
@@ -122,7 +124,7 @@ pub const AGENT_OPERATIONS: &[&str] = &[
 pub const ALL_RIGHTS: &[&str] = &["*"];
 
 /// What a device without a token may do: enroll, nothing else.
-pub const ENROLL_OPERATIONS: &[&str] = &["enroll.start", "enroll.poll"];
+pub const ENROLL_OPERATIONS: &[&str] = &["enroll.start", "enroll.poll", "external.claim"];
 
 /// The one authorizer policy.
 pub const POLICY: &str = r#"

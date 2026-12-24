@@ -6,6 +6,7 @@
 pub mod config_file;
 mod conn;
 pub mod diff;
+pub mod external;
 pub mod hub;
 pub mod markdown;
 pub mod term;

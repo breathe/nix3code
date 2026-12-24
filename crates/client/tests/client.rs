@@ -669,3 +669,45 @@ async fn admissions_follow_the_watching_thread_across_reconnect() {
     client.stop();
     w.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn external_connector_claims_only_its_grant_and_reads_visible_messages() {
+    let fake = Fake::default();
+    fake.script(vec![Step::Text("answer".into())]);
+    let w = World::new("external-client", &fake).await;
+    let e = &w.engine;
+    let project = e.add_project(&w.dir.join("project"), "Project").unwrap();
+    let account = e.add_account("test", None).unwrap();
+    let id = e
+        .create_thread(&project, &account, "review", "haiku")
+        .unwrap();
+    let mut agent = nc_client::external::External::new(w.addr.to_string(), id.clone());
+    assert!(!agent.connect().await.unwrap());
+    let grant = e
+        .with_store(|s| {
+            s.grant_external(
+                &id,
+                &hex::decode(agent.public_key()).unwrap(),
+                (unix_now() * 1000) as i64,
+            )
+        })
+        .unwrap();
+    assert!(agent.connect().await.unwrap());
+    let receipt = agent.send("one", "question").await.unwrap();
+    assert!(receipt["message_id"].is_string());
+    until("provider reply", || {
+        e.thread(&id)
+            .ok()??
+            .items
+            .into_iter()
+            .find(|i| i.text == "answer")
+    })
+    .await;
+    assert!(agent.connect().await.unwrap());
+    let page = agent.read(1).await.unwrap();
+    assert_eq!(page["items"][0]["text"], "answer");
+    e.revoke_grant(&grant.id).unwrap();
+    assert!(agent.send("two", "should fail").await.is_err());
+    assert!(!agent.connect().await.unwrap());
+    e.shutdown().await;
+}

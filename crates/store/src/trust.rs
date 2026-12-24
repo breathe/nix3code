@@ -154,3 +154,65 @@ impl Store {
         Ok(false)
     }
 }
+
+impl Store {
+    /// Owner-side approval only. A public key can be authorized once, so
+    /// reauthorizing cannot revive an old token or change its destination.
+    pub fn grant_external(
+        &self,
+        thread: &str,
+        key: &[u8],
+        now: i64,
+    ) -> Result<crate::CapabilityGrant> {
+        if key.len() != 33 || !matches!(key[0], 2 | 3) {
+            return crate::invariant("expected a compressed P-256 public key");
+        }
+        let shell = self.shell()?;
+        let Some(t) = shell.threads.iter().find(|t| t.id == thread && !t.archived) else {
+            return crate::invariant("no active thread");
+        };
+        let Some(p) = shell.projects.iter().find(|p| p.id == t.project_id) else {
+            return crate::invariant("missing project");
+        };
+        let grant = crate::CapabilityGrant {
+            id: format!("external:{}", hex::encode(key)),
+            thread_id: t.id.clone(),
+            project_id: p.id.clone(),
+            domain_id: shell.domain_of(&p.path).map(|d| d.id.clone()),
+            operation: "external".into(),
+            target: Some(t.permission_mode.clone()),
+            max_uses: None,
+            uses: 0,
+            created_at: now,
+            expires_at: now + 30 * 60 * 1000,
+            revoked_at: None,
+        };
+        self.insert_grant(&grant)?;
+        Ok(grant)
+    }
+
+    pub fn external_expiry(&self, thread: &str, key: &[u8], now: i64) -> Result<Option<i64>> {
+        let id = format!("external:{}", hex::encode(key));
+        let Some(g) = self.list_grants(Some(thread))?.into_iter().find(|g| {
+            g.id == id && g.operation == "external" && g.revoked_at.is_none() && g.expires_at > now
+        }) else {
+            return Ok(None);
+        };
+        let shell = self.shell()?;
+        let Some(t) = shell.threads.iter().find(|t| {
+            t.id == thread
+                && !t.archived
+                && t.project_id == g.project_id
+                && Some(&t.permission_mode) == g.target.as_ref()
+        }) else {
+            return Ok(None);
+        };
+        let Some(p) = shell.projects.iter().find(|p| p.id == t.project_id) else {
+            return Ok(None);
+        };
+        Ok(
+            (shell.domain_of(&p.path).map(|d| &d.id) == g.domain_id.as_ref())
+                .then_some(g.expires_at),
+        )
+    }
+}

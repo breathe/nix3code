@@ -2680,6 +2680,7 @@ dependencies = [
 name = "nc-store"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "nc-protocol",
  "proptest",
  "rusqlite",
