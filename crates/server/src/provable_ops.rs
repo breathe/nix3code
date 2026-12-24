@@ -310,7 +310,7 @@ pub(crate) fn validate_target_name(target: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_check_name(check: &str) -> Result<()> {
+pub(crate) fn validate_check_name(check: &str) -> Result<()> {
     if check.is_empty()
         || check.starts_with('-')
         || !check

@@ -105,7 +105,7 @@ impl Store {
     pub fn admission_progress(&self, id: &str, state: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE admissions SET state=?2 WHERE id=?1 AND result IS NULL
-             AND state<>?2 AND (state<>'cancel_requested' OR ?2='unknown')",
+             AND state<>?2 AND (state<>'cancel_requested' OR ?2='unknown' OR ?2 GLOB 'unsupported_schema:*')",
             params![id, state],
         )?;
         Ok(())

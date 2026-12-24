@@ -64,7 +64,16 @@ case "${{1:-}}" in
     i=0
     while [ ! -f '{log}.finish' ]; do i=$((i+1)); [ "$i" -lt 2000000 ] || exit 2; done
     ;;
+  sample)
+    [ "$*" = "sample clippy --run check-1 --after 7 --lines 0" ] || exit 2
+    echo '{{"run":"check-1","check":"clippy","step":"running","log_bytes":351,"log_events":8,"events":[{{"by":"command","index":8,"event":{{"kind":"test","name":"private"}}}}],"log":"private","tail":"private"}}'
+    ;;
   show)
+    if [ -f '{log}.shown' ]; then
+        read -r shown < '{log}.shown'
+        echo "$shown"
+        exit 0
+    fi
     read -r sha < '{log}.sha'
     echo '{{"schema":"provable.attempt_shown.v1","state":"ended","began":{{"name":"'"$4"'","commit":"'"$sha"'","target":"main"}},"end":{{"came":"admitted","channel":"yes","branch":"yes","runs":["check-1","build-2"]}}}}'
     ;;
@@ -494,6 +503,59 @@ async fn restart_observes_one_shared_attempt_without_resubmitting() {
     std::fs::write(dir.join("log.sha"), format!("{}\n", joined.rev)).unwrap();
     let e = open();
     e.set_provable(bin.clone());
+    let record = dir.join("log.shown");
+    let mut shown = serde_json::json!({
+        "schema":"provable.attempt_shown.v2", "state":"running",
+        "began":{"name":"original","target":"main","commit":joined.rev},
+        "runs":[{"run":"check-1","command":"admit","state":"running","steps":[{"step":"clippy","state":null}],"started":"2026-12-24T00:32:06.998Z"}]
+    });
+    std::fs::write(&record, format!("{shown}\n")).unwrap();
+    let read = |t| e.admission_progress(t, "original", Some(("check-1", "clippy", 7)));
+    assert!(read("stranger").await.is_err());
+    assert!(
+        e.admission_progress(&first, "original", Some(("unrelated", "clippy", 7)))
+            .await
+            .is_err()
+    );
+    assert!(
+        e.admission_progress(&first, "original", Some(("check-1", "../x", 7)))
+            .await
+            .is_err()
+    );
+    let live = read(&other).await.unwrap();
+    assert_eq!(live["runs"][0]["state"], "running");
+    assert_eq!(live["runs"][0]["steps"][0]["step"], "clippy");
+    assert_eq!(live["sample"]["next_after"], 8);
+    assert_eq!(live["sample"]["events"][0]["kind"], "test");
+    assert!(!live.to_string().contains("private"));
+    shown["schema"] = serde_json::json!("provable.attempt_shown.v9");
+    std::fs::write(&record, format!("{shown}\n")).unwrap();
+    e.recover().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = e.admission_status(&first, "original", false).unwrap();
+            if status["state"] == "unsupported_schema" {
+                assert_eq!(status["schema"], shown["schema"]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .matches("ARGS:sample")
+            .count(),
+        1
+    );
+    e.shutdown().await;
+    drop(e);
+    std::fs::remove_file(record).unwrap();
+    std::fs::write(&log, "").unwrap();
+    let e = open();
+    e.set_provable(bin);
     fake.script(vec![Step::Text("received".into())]);
     fake.script(vec![Step::Text("received".into())]);
     e.recover().await.unwrap();

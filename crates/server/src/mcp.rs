@@ -478,7 +478,29 @@ async fn dispatch_tool(
                 }
                 None => return Err("missing task_id".into()),
             };
-            e.admission_status(caller_thread, &id, name == "provable_admission_cancel")
+            if name == "provable_admission_cancel" {
+                return e
+                    .admission_status(caller_thread, &id, true)
+                    .map_err(|e| e.to_string());
+            }
+            let sample = match (
+                args["run"].as_str(),
+                args["check"].as_str(),
+                args.get("after"),
+            ) {
+                (None, None, None) => None,
+                (Some(run), Some(check), after) => Some((
+                    run,
+                    check,
+                    match after {
+                        Some(n) => n.as_u64().ok_or("after must be a nonnegative integer")?,
+                        None => 0,
+                    },
+                )),
+                _ => return Err("sampling requires both run and check".into()),
+            };
+            e.admission_progress(caller_thread, &id, sample)
+                .await
                 .map_err(|e| e.to_string())
         }
         "provable_admit" => {
@@ -657,8 +679,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name":"provable_admission_status",
-            "description":"Read your task by task_id or recover a lost receipt with client_request_id. A final result reports the outcome, channel and branch observations and available Provable run IDs.",
-            "inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"client_request_id":{"type":"string"}}}
+            "description":"Read your task by task_id or recover a lost receipt with client_request_id. Read runs while active or result.runs after completion. Include a linked run ID and check name for a progress sample. Pass sample.next_after as after to resume. Samples do not establish publication.",
+            "inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"client_request_id":{"type":"string"},"run":{"type":"string"},"check":{"type":"string"},"after":{"type":"integer","minimum":0}}}
         },
         {
             "name":"provable_admission_cancel",

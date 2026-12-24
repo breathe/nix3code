@@ -6,6 +6,7 @@ use nc_protocol::{Event, Sender};
 use nc_store::Admission;
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, sync::atomic::Ordering, time::Duration};
+use tokio::io::AsyncReadExt;
 use tokio::{process::Command, sync::oneshot};
 
 fn command(bin: &Path, job: &Admission, engine: &Engine) -> Command {
@@ -23,28 +24,219 @@ fn command(bin: &Path, job: &Admission, engine: &Engine) -> Command {
     cmd
 }
 
+// Both commands read project-controlled records. Bound the response before parsing it.
+async fn read_json(mut cmd: Command) -> std::result::Result<Value, Option<i32>> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| None)?;
+        let mut bytes = Vec::new();
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        child
+            .stdout
+            .take()
+            .ok_or(None)?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| None)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(None);
+        }
+        let exit = child.wait().await.map_err(|_| None)?;
+        if !exit.success() {
+            return Err(exit.code());
+        }
+        serde_json::from_slice(&bytes).map_err(|_| None)
+    })
+    .await
+    .map_err(|_| None)?
+}
+
+async fn show(
+    bin: &Path,
+    job: &Admission,
+    engine: &Engine,
+) -> std::result::Result<Value, Option<i32>> {
+    let mut cmd = command(bin, job, engine);
+    cmd.args(["show", "attempt", &job.target, &job.id, "--json"]);
+    read_json(cmd).await
+}
+
+fn run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn timestamp(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| {
+        s.len() <= 40
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || b"T:+-.Z".contains(&b))
+    })
+}
+
+// Expose progress, never log content, arbitrary event payloads or host paths.
+fn sample_summary(v: &Value, run: &str, check: &str, after: u64) -> Result<Value> {
+    if v["run"] != run
+        || v["check"] != check
+        || !matches!(
+            v["step"].as_str(),
+            Some("not started" | "running" | "ended" | "reused")
+        )
+    {
+        return Err(Error::Invalid("unrecognized Provable sample".into()));
+    }
+    let events = v["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["index"].as_u64().is_some_and(|i| i > after))
+        .take(64)
+        .map(|e| {
+            let by = e["by"]
+                .as_str()
+                .filter(|s| matches!(*s, "provable" | "command"));
+            let kind = e["event"]["kind"].as_str().filter(|s| {
+                matches!(
+                    *s,
+                    "step"
+                        | "wait"
+                        | "reused"
+                        | "test"
+                        | "metric"
+                        | "fetch"
+                        | "service"
+                        | "command"
+                )
+            });
+            json!({"index": e["index"].as_u64(), "at": timestamp(&e["at"]),
+                   "by": by, "kind": kind, "unreadable": !e["unreadable"].is_null()})
+        })
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"run":run,"check":check,"at":timestamp(&v["at"]),"step":v["step"],
+        "state":step_state(&v["state"]),
+        "log_bytes":v["log_bytes"].as_u64(),"log_events":v["log_events"].as_u64(),
+        "next_after":events.last().and_then(|e| e["index"].as_u64()).unwrap_or(after),
+        "events":events,"removed":!v["removed"].is_null(),
+        "reused_run":v["reused"]["run"].as_str().filter(|s| run_id(s))}),
+    )
+}
+
+fn step_state(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| {
+        matches!(
+            *s,
+            "Succeeded" | "Failed" | "Reused" | "Blocked" | "NotStarted" | "Uncertain"
+        )
+    })
+}
+
+fn step_name(name: &str) -> bool {
+    name.len() <= 255
+        && !matches!(name, "." | "..")
+        && crate::provable_ops::validate_check_name(name).is_ok()
+}
+
+fn run_link(r: &Value) -> Option<Value> {
+    let run = r["run"].as_str().filter(|s| run_id(s))?;
+    let command = r["command"]
+        .as_str()
+        .filter(|s| matches!(*s, "admit" | "build" | "take"));
+    let state = r["state"].as_str().filter(|s| {
+        matches!(
+            *s,
+            "beginning" | "running" | "ended" | "cut_short" | "stopped" | "unread"
+        )
+    })?;
+    let checks = r["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| step_name(s))
+        .collect::<Vec<_>>();
+    let steps = r["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let step = entry["step"].as_str().filter(|name| step_name(name))?;
+            Some(json!({"step": step, "state": step_state(&entry["state"])}))
+        })
+        .collect::<Vec<_>>();
+    Some(json!({
+        "run": run, "command": command, "state": state,
+        "started": timestamp(&r["started"]), "checks": checks, "steps": steps
+    }))
+}
+
+fn run_links(v: &Value) -> Vec<Value> {
+    if v["schema"] != "provable.attempt_shown.v2" {
+        return vec![];
+    }
+    v["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(run_link)
+        .collect()
+}
+
 fn status(job: &Admission) -> Value {
-    json!({"task_id":job.id,"target":job.target,"rev":job.rev,"started_at":job.started,
-        "state":job.state,"result":job.result})
+    let schema = job.state.strip_prefix("unsupported_schema:");
+    let mut value = json!({"task_id":job.id,"target":job.target,"rev":job.rev,"started_at":job.started,
+        "state":job.state,"result":job.result});
+    if let Some(schema) = schema {
+        value["state"] = json!("unsupported_schema");
+        value["schema"] = json!(schema);
+        value["action"] =
+            json!("Update the server and restart to resume observation. Do not resubmit.");
+    }
+    value
 }
 
 enum Observation {
     Running,
     Unknown,
+    Unsupported(String),
     Ended(Value),
 }
 
 // Attempt files reside in project state. Never forward arbitrary diagnostics,
 // paths, keys or PIDs to agents, or use a PID from disk to signal a process.
-fn parse(job: &Admission, v: &Value) -> Observation {
+fn validate_attempt(job: &Admission, v: &Value) -> std::result::Result<(), Observation> {
     let b = &v["began"];
-    if v["schema"] != "provable.attempt_shown.v1"
-        || b["name"] != job.id
-        || b["target"] != job.target
-        || b["commit"] != job.rev
-    {
-        return Observation::Unknown;
+    match v["schema"].as_str() {
+        Some("provable.attempt_shown.v1" | "provable.attempt_shown.v2") => {}
+        Some(name)
+            if name.len() <= 80
+                && name.starts_with("provable.attempt_shown.v")
+                && name["provable.attempt_shown.v".len()..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit()) =>
+        {
+            return Err(Observation::Unsupported(name.into()));
+        }
+        Some(_) => return Err(Observation::Unsupported("unrecognized".into())),
+        None => return Err(Observation::Unknown),
     }
+    if b["name"] != job.id || b["target"] != job.target || b["commit"] != job.rev {
+        return Err(Observation::Unknown);
+    }
+    Ok(())
+}
+
+fn parse(job: &Admission, v: &Value) -> Observation {
+    if let Err(issue) = validate_attempt(job, v) {
+        return issue;
+    }
+    let b = &v["began"];
     let end = &v["end"];
     match v["state"].as_str() {
         Some("running") if end.is_null() => return Observation::Running,
@@ -81,15 +273,22 @@ fn parse(job: &Admission, v: &Value) -> Observation {
             return Observation::Unknown;
         }
     }
-    let runs: Vec<_> = end["runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|s| s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        .collect();
+    let runs: Vec<_> = if v["schema"] == "provable.attempt_shown.v2" {
+        run_links(v)
+            .into_iter()
+            .map(|link| link["run"].clone())
+            .collect()
+    } else {
+        end["runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s.as_str().is_some_and(run_id))
+            .cloned()
+            .collect()
+    };
     Observation::Ended(
-        json!({"came":end["came"],"channel":end["channel"],"branch":end["branch"],"runs":runs}),
+        json!({"came":end["came"],"channel":end["channel"],"branch":end["branch"],"runs":runs,"unread":!v["unread"].is_null()}),
     )
 }
 
@@ -177,13 +376,82 @@ impl Engine {
         Ok(receipt)
     }
 
-    pub fn admission_status(&self, thread: &str, id: &str, cancel: bool) -> Result<Value> {
+    /// Fetch live observations only for watchers, and only on request. The
+    /// monitor remains the sole writer of terminal results.
+    pub async fn admission_progress(
+        &self,
+        thread: &str,
+        id: &str,
+        sample: Option<(&str, &str, u64)>,
+    ) -> Result<Value> {
+        let job = self.watched_admission(thread, id)?;
+        let bin = self.inner.devshell.provable_path();
+        let mut reply = status(&job);
+        let mut runs = reply["result"]["runs"].clone();
+        if job.result.is_none() && reply["state"] != "unsupported_schema" {
+            let shown = if let Some(bin) = &bin {
+                show(bin, &job, self).await.ok()
+            } else {
+                None
+            };
+            let v = shown.unwrap_or_default();
+            match validate_attempt(&job, &v) {
+                Err(Observation::Unsupported(schema)) => {
+                    let mut job = job.clone();
+                    job.state = format!("unsupported_schema:{schema}");
+                    reply = status(&job);
+                }
+                Err(_) => reply["progress"] = json!("unavailable"),
+                Ok(()) => {
+                    let links = run_links(&v);
+                    runs = json!(links.iter().map(|r| &r["run"]).collect::<Vec<_>>());
+                    reply["runs"] = Value::Array(links);
+                    reply["unread"] = json!(!v["unread"].is_null());
+                }
+            }
+        }
+        if let Some((run, check, after)) = sample {
+            if !run_id(run)
+                || !runs
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == run))
+            {
+                return Err(Error::Invalid("run is not linked to this admission".into()));
+            }
+            if !step_name(check) {
+                return Err(Error::Invalid("invalid check".into()));
+            }
+            let bin = bin.ok_or_else(|| Error::NotFound("provable".into()))?;
+            let mut cmd = command(&bin, &job, self);
+            cmd.args([
+                "sample",
+                check,
+                "--run",
+                run,
+                "--after",
+                &after.to_string(),
+                "--lines",
+                "0",
+            ]);
+            let v = read_json(cmd)
+                .await
+                .map_err(|_| Error::Invalid("Provable sample unavailable".into()))?;
+            reply["sample"] = sample_summary(&v, run, check, after)?;
+        }
+        Ok(reply)
+    }
+
+    fn watched_admission(&self, thread: &str, id: &str) -> Result<Admission> {
         let store = self.inner.store.lock().unwrap();
         let missing = || Error::NotFound("admission task".into());
         if !store.admission_watchers(id)?.iter().any(|t| t == thread) {
             return Err(missing());
         }
-        let mut job = store.admission(id)?.ok_or_else(missing)?;
+        store.admission(id)?.ok_or_else(missing)
+    }
+
+    pub fn admission_status(&self, thread: &str, id: &str, cancel: bool) -> Result<Value> {
+        let mut job = self.watched_admission(thread, id)?;
         if cancel && job.result.is_none() && job.state != "cancel_requested" {
             if job.owner != thread {
                 return Err(Error::Invalid(
@@ -201,7 +469,7 @@ impl Engine {
                 })?;
             tx.send(())
                 .map_err(|_| Error::Invalid("process already ended".into()))?;
-            store.admission_progress(id, "cancel_requested")?;
+            self.with_store(|s| s.admission_progress(id, "cancel_requested"))?;
             job.state = "cancel_requested".into();
         }
         Ok(status(&job))
@@ -226,21 +494,24 @@ impl Engine {
                 let _ = self.with_store(|s| s.admission_progress(&job.id, "unknown"));
                 return;
             };
-            let mut cmd = command(&bin, &job, self);
-            cmd.args(["show", "attempt", &job.target, &job.id, "--json"])
-                .stdout(Stdio::piped())
-                .kill_on_drop(true);
-            let observation =
-                match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
-                    Ok(Ok(out)) if out.status.success() => serde_json::from_slice(&out.stdout)
-                        .map(|v| parse(&job, &v))
-                        .unwrap_or(Observation::Unknown),
-                    Ok(Ok(out)) if out.status.code() == Some(1) && exit == Some(2) => {
-                        Observation::Ended(json!({"came":"not_started","runs":[]}))
-                    }
-                    _ => Observation::Unknown,
-                };
+            let observation = match show(&bin, &job, self).await {
+                Ok(v) => parse(&job, &v),
+                Err(Some(1)) if exit == Some(2) => {
+                    Observation::Ended(json!({"came":"not_started","runs":[]}))
+                }
+                _ => Observation::Unknown,
+            };
             let result = match observation {
+                Observation::Unsupported(schema) => {
+                    tracing::warn!(task=%job.id, %schema, "unsupported Provable attempt schema; upgrade and restart to reconcile");
+                    if let Err(e) = self.with_store(|s| {
+                        s.admission_progress(&job.id, &format!("unsupported_schema:{schema}"))
+                    }) {
+                        Err(Error::from(e))
+                    } else {
+                        return;
+                    }
+                }
                 Observation::Running => self
                     .with_store(|s| s.admission_progress(&job.id, "running"))
                     .map_err(Error::from),
@@ -307,6 +578,22 @@ impl Engine {
 mod tests {
     use super::*;
     #[test]
+    fn sample_cursor_preserves_unreadable_events_and_pagination() {
+        let events = (1..=70)
+            .map(|i| json!({"index":i,"unreadable":"private"}))
+            .collect::<Vec<_>>();
+        let v =
+            json!({"run":"r","check":"c","step":"reused","reused":{"run":"prior"},"events":events});
+        let page = sample_summary(&v, "r", "c", 2).unwrap();
+        assert_eq!(page["next_after"], 66);
+        assert_eq!(page["events"][0]["unreadable"], true);
+        assert_eq!(page["reused_run"], "prior");
+        assert!(!page.to_string().contains("private"));
+        assert_eq!(sample_summary(&v, "r", "c", 66).unwrap()["next_after"], 70);
+        assert!(sample_summary(&v, "wrong", "c", 2).is_err());
+    }
+
+    #[test]
     fn recovery_requires_matching_identity_and_definite_remote_observations() {
         let job = Admission {
             id: "id".into(),
@@ -331,10 +618,17 @@ mod tests {
             mismatch["began"][field] = json!("other");
             assert!(matches!(parse(&job, &mismatch), Observation::Unknown));
         }
+        shown["schema"] = json!("provable.attempt_shown.v2");
+        shown["runs"] = json!([{"run":"r","state":"cut_short","command":"admit"},{"run":"b","state":"unread","why":"private"}]);
+        shown["end"]["runs"] = json!(["unrelated"]);
+        let Observation::Ended(result) = parse(&job, &shown) else {
+            panic!()
+        };
+        assert_eq!(result["runs"], json!(["r", "b"]));
         shown["state"] = json!("running");
         shown["end"] = Value::Null;
         assert!(matches!(parse(&job, &shown), Observation::Running));
-        shown["schema"] = json!("future");
-        assert!(matches!(parse(&job, &shown), Observation::Unknown));
+        shown["schema"] = json!("provable.attempt_shown.v9");
+        assert!(matches!(parse(&job, &shown), Observation::Unsupported(_)));
     }
 }

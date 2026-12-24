@@ -144,8 +144,10 @@ flowchart LR
   client request ID. Concurrent approved requests for the same project, target and
   commit share the task. Completion and the watchers' queued notices commit together.
   Restart resumes observation by name, target and commit. It never repeats the admission.
-- **Evidence.** One attempt can reference several check and build runs. Provable reports
-  those links at settlement. A sample describes a step in a particular run up to a cursor.
+- **Evidence.** Each check or build run records its attempt at startup. The server
+  reads those links on demand in the project's state folder, including after interruption.
+  A sample describes a step in a particular run up to a cursor. The server forwards
+  bounded event metadata and reuse provenance, leaving logs and payloads with Provable.
   Process traces audit declared inputs within the observer's coverage. Neither a sample
   nor a trace establishes a pass or publication. Keep the attempt outcome, channel
   publication and branch landing separate, and preserve unknown observations.
