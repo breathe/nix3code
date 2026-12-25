@@ -18,6 +18,31 @@ final class Walkthrough: XCTestCase {
 
     #if os(iOS)
     @MainActor
+    func testGuidedLogins() throws {
+        try XCTSkipUnless(env["NIX3CODE_GUIDE_TEST"] == "1")
+        wait(button(containing: "Upgrade the kernel module build"), 40)
+        let guide = app.buttons["login.guide"]
+        wait(guide)
+        guide.tap()
+        let next = app.buttons["login.next"]
+        wait(next)
+        let first = next.label
+        let field = app.secureTextFields["signin.code"]
+        for _ in 0..<2 {
+            next.tap()
+            wait(field)
+            field.tap()
+            field.typeText("good-code")
+            app.buttons["signin.finish"].tap()
+            gone(field)
+            if next.waitForExistence(timeout: 1) { XCTAssertNotEqual(first, next.label) }
+        }
+        wait(app.staticTexts["No more sign-ins are waiting on connected devices."])
+        app.buttons["Done"].tap()
+        gone(guide)
+    }
+
+    @MainActor
     func testWalkthrough() throws {
         // The list, with threads from both hosts.
         wait(app.staticTexts["Waiting on you"], 40)
@@ -81,13 +106,13 @@ final class Walkthrough: XCTestCase {
         app.buttons["login.add"].tap()
 
         // A new login signs in: a wrong code is refused, the right one finishes it.
-        let code = app.textFields["signin.code"]
+        let code = app.secureTextFields["signin.code"]
         wait(code)
         shot("sign-in")
         code.tap()
         code.typeText("wrong")
         app.buttons["signin.finish"].tap()
-        wait(app.staticTexts["Claude didn't accept that code."])
+        wait(app.staticTexts["Claude didn't confirm this login. Start again and approve the new request in your browser."])
         shot("sign-in-refused")
         app.buttons["Start again"].tap()
         wait(code)
@@ -183,13 +208,13 @@ final class Walkthrough: XCTestCase {
         name.typeText("desk")
         app.buttons["login.add"].click()
 
-        let code = app.textFields["signin.code"]
+        let code = app.secureTextFields["signin.code"]
         wait(code)
         shot("sign-in")
         code.click()
         code.typeText("wrong")
         app.buttons["signin.finish"].click()
-        wait(app.staticTexts["Claude didn't accept that code."])
+        wait(app.staticTexts["Claude didn't confirm this login. Start again and approve the new request in your browser."])
         shot("sign-in-refused")
         app.buttons["Start again"].click()
         wait(code)

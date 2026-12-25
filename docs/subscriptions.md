@@ -32,7 +32,10 @@ or terminate processes already running on another machine.
 
 ## Signing in
 
-Choose the host in Settings (Logins on Linux), select the subscription, and choose Sign in.
+On Mac or iPhone, open **Set up logins** in the sidebar or Settings. Choose
+the suggested sign-in or pick another device and subscription. Check the
+device name and domain before approving. On Linux, open **Logins** and
+choose **Sign in** next to the subscription.
 Complete the provider’s browser or device-code flow for that subscription.
 Repeat for each label, even when you are already signed in to the host CLI.
 The provider renews the session in its private nix3code profile.
@@ -42,3 +45,11 @@ choose a filesystem path. An old externally linked account keeps its history,
 and label. Sign in again to its fresh profile. The old credentials stay in place. Remove any `machine_login`
 or `import_workspace` settings before upgrading. Use a fresh label when
 replacing an import. Never put provider tokens in Nix or server configuration.
+
+## Testing the guide
+
+Run `provable shell -- scripts/test-ios logins` on a Mac with Xcode and an iOS
+simulator runtime. The script creates a temporary simulator and two local
+fixture servers. Each server has a separate profile and accepts a fake Claude
+code. XCTest checks that the next device changes and the reminder clears.
+The test does not contact a provider or exercise a real device approval.

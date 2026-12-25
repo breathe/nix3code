@@ -14,12 +14,19 @@ struct EnrollView: View {
         VStack(spacing: 18) {
             Image(systemName: "lock.shield").font(.system(size: 44)).foregroundStyle(.tint)
             Text(adding ? "Enroll host" : "Enroll this \(Platform.deviceKind)").font(.title)
-            if let code = model.enrollmentCode {
-                Text("On the server, run:").foregroundStyle(.secondary)
-                Text("nix3code devices approve \(code)")
-                    .font(.system(.title2, design: .monospaced)).textSelection(.enabled)
-                    .padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                HStack { ProgressView().controlSize(.small); Text("Waiting for approval…").foregroundStyle(.secondary) }
+            if let pairing = model.pairing {
+                let command = "nix3code devices approve \(pairing.code)"
+                let target = model.declaredHosts.hosts.first { $0.address == pairing.server }?.name ?? pairing.server
+                Text("Approve \(pairing.device) on \(target)")
+                    .font(.headline)
+                Text("Open a terminal on \(pairing.server) or connect over SSH. Run this command there to grant this device owner access.")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                HStack {
+                    Text(command).font(.callout.monospaced()).textSelection(.enabled)
+                    Button { Platform.copy(command) } label: { Label("Copy command", systemImage: "doc.on.doc").labelStyle(.iconOnly) }
+                }
+                .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                HStack { ProgressView().controlSize(.small); Text("Waiting for \(target) to approve this device…").foregroundStyle(.secondary) }
             } else if model.declaredHosts.managed {
                 Text("Hosts are declared read-only by Nix. Pick a host to pair this \(Platform.deviceKind)'s Secure Enclave key.")
                     .font(.callout)

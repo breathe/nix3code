@@ -126,7 +126,12 @@ struct Sidebar: View {
                 ContentUnavailableView("No threads yet", systemImage: "square.and.pencil", description: Text("Start one with ⌘N."))
             }
         }
-        .safeAreaInset(edge: .bottom) { if showsHosts { HostList() } }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                LoginGuideButton().buttonStyle(.borderedProminent).padding(.vertical, 6)
+                if showsHosts { HostList() }
+            }
+        }
     }
 
 }

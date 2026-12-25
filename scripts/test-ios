@@ -3,6 +3,7 @@
 # Claude, canned threads). A UI test does the tapping and saves a screenshot at each step.
 #
 #   scripts/test-ios
+#   scripts/test-ios logins   # Two isolated hosts, fake provider approvals.
 #
 # Screenshots land in apple/build/renders/ios-walk/NN-<step>.png. Works with the screen locked.
 set -euo pipefail
@@ -14,27 +15,42 @@ work=$(mktemp -d)
 port=7395
 bundle=dev.nix3code.app
 sim=nix3code-render
-rm -rf "$shots" && mkdir -p "$shots"
+test_case=Nix3CodeUITests/Walkthrough/testWalkthrough
+if [[ "${1:-}" == logins ]]; then
+  export NIX3CODE_FIXTURE_SIGN_IN=1
+  export TEST_RUNNER_NIX3CODE_GUIDE_TEST=1
+  test_case=Nix3CodeUITests/Walkthrough/testGuidedLogins
+  sim=nix3code-logins-$$
+  shots="$work/shots"
+else
+  rm -rf "$shots"
+fi
+mkdir -p "$shots"
+
+server_pid= server2_pid= temporary_sim=
+cleanup() {
+  [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
+  [ -n "$server2_pid" ] && kill "$server2_pid" 2>/dev/null || true
+  [ -n "$temporary_sim" ] && xcrun simctl delete "$temporary_sim" || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
 
 scripts/build-apple debug ios >/dev/null
 cargo build -q -p nc-server --example fixture
 
-udid=$(xcrun simctl list devices | grep "$sim" | grep -oE "[0-9A-F-]{36}" | head -1 || true)
+udid=
+if [[ "${1:-}" != logins ]]; then
+  udid=$(xcrun simctl list devices | grep "$sim" | grep -oE "[0-9A-F-]{36}" | head -1 || true)
+fi
 if [ -z "$udid" ]; then
   runtime=$(xcrun simctl list runtimes | grep -oE "com.apple.CoreSimulator.SimRuntime.iOS-[0-9-]+" | tail -1)
   udid=$(xcrun simctl create "$sim" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
+  if [[ "${1:-}" == logins ]]; then temporary_sim=$udid; fi
 fi
 xcrun simctl boot "$udid" 2>/dev/null || true
 xcrun simctl bootstatus "$udid" >/dev/null
 xcrun simctl ui "$udid" appearance light >/dev/null
-
-server_pid= server2_pid=
-cleanup() {
-  [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
-  [ -n "$server2_pid" ] && kill "$server2_pid" 2>/dev/null || true
-  rm -rf "$work"
-}
-trap cleanup EXIT
 
 target/debug/examples/fixture "$work/home" $port macbook >"$work/server.log" 2>&1 &
 server_pid=$!
@@ -51,6 +67,6 @@ xcrun simctl uninstall "$udid" $bundle 2>/dev/null || true
 cd apple
 TEST_RUNNER_NIX3CODE_SERVERS="127.0.0.1:$port,127.0.0.1:$((port - 1))" TEST_RUNNER_NIX3CODE_SHOTS="$shots" \
   xcodebuild test -project Nix3Code.xcodeproj -scheme Nix3Code -configuration Debug \
-  -destination "id=$udid" -derivedDataPath DerivedData -only-testing:Nix3CodeUITests 2>&1 \
-  | grep -E "error:|Test Case|never appeared|still there|\*\* TEST|Executed" || true
+  -destination "id=$udid" -derivedDataPath DerivedData -only-testing:"$test_case" 2>&1 \
+  | grep -E "error:|Test Case|never appeared|still there|\*\* TEST|Executed"
 ls "$shots"

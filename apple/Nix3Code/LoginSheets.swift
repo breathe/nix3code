@@ -105,6 +105,7 @@ struct SignInView: View {
     let account: String
     let name: String
     var providerName = "Claude"
+    var onSuccess: (() -> Void)?
     @State private var challenge: LoginChallenge?
     @State private var code = ""
     @State private var copied = false
@@ -115,27 +116,38 @@ struct SignInView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Sign in to \(name)").font(.headline)
-            if let userCode = challenge?.userCode {
-                Text("1. Open \(providerName)'s sign-in page in your browser.\n2. Enter this one-time code and approve, then click “I've signed in”.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
-                    Text(userCode)
-                        .font(.title3.monospaced().bold())
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
-                        .accessibilityIdentifier("signin.deviceCode")
-                    Button(copied ? "Copied" : "Copy code") {
-                        Platform.copy(userCode)
-                        copied = true
+            let target = model.host(host)?.name ?? host
+            let domain = model.shell?.accounts.first { $0.hostId == host && $0.id == account }?.domainId
+            let domainName = model.shell?.domains.first { $0.hostId == host && $0.id == domain }?.name
+            Text("Sign in to \(name)").font(.title3.bold())
+            Label(domainName.map { "\(target) · \($0)" } ?? target, systemImage: "desktopcomputer")
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("signin.target")
+            if let challenge {
+                Label("1. On this \(Platform.deviceKind)", systemImage: "safari").font(.headline)
+                Text("Open the \(providerName) page and check which account you're using. This signs in the subscription on \(target).")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                if let userCode = challenge.userCode {
+                    Text("Enter this code on the website and approve the request.")
+                        .font(.callout)
+                    HStack(spacing: 10) {
+                        Text(userCode)
+                            .font(.title3.monospaced().bold())
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                            .accessibilityIdentifier("signin.deviceCode")
+                        Button(copied ? "Copied" : "Copy code") {
+                            Platform.copy(userCode)
+                            copied = true
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
+                } else {
+                    Text("Approve the request in your browser. The page will show a code to bring back here.")
+                        .font(.callout)
                 }
-            } else {
-                Text("1. Open \(providerName)'s sign-in page and approve.\n2. It shows a code. Paste it here.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let url {
                 HStack(spacing: 12) {
@@ -146,6 +158,8 @@ struct SignInView: View {
                         .labelStyle(.iconOnly)
                         .help("Open it on another device")
                 }
+                Divider()
+                Label("2. Back in Nix3Code", systemImage: "checkmark.circle").font(.headline)
                 if challenge?.userCode != nil {
                     Button("I've signed in", action: finish)
                         .buttonStyle(.borderedProminent)
@@ -166,10 +180,10 @@ struct SignInView: View {
                     }
                 }
             } else if problem == nil {
-                HStack { ProgressView().controlSize(.small); Text("Asking the host to start…").foregroundStyle(.secondary) }
+                HStack { ProgressView().controlSize(.small); Text("Waiting for \(target) to send a sign-in link…").foregroundStyle(.secondary) }
             }
             if working {
-                HStack { ProgressView().controlSize(.small); Text("Finishing…").foregroundStyle(.secondary) }
+                HStack { ProgressView().controlSize(.small); Text("Checking the login on \(target)…").foregroundStyle(.secondary) }
             }
             if let problem {
                 Text(problem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -177,12 +191,13 @@ struct SignInView: View {
             }
             HStack {
                 Spacer()
-                Button("Later") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(onSuccess == nil ? "Later" : "Back to logins") { dismiss() }.keyboardShortcut(.cancelAction).disabled(working)
             }
         }
         .padding(20)
-        .panelSize(width: 460, height: nil)
-        .presentationDetents([.medium])
+        .panelSize(width: 480, height: nil)
+        .presentationDetents([.large])
+        .interactiveDismissDisabled(working)
         .task { if challenge == nil { start() } }
     }
 
@@ -209,14 +224,110 @@ struct SignInView: View {
             let result = await model.finishSignIn(host: host, account: account, code: submit)
             working = false
             switch result {
-            case .success(true): dismiss()
+            case .success(true):
+                onSuccess?()
+                dismiss()
             case .success(false):
                 challenge = nil
-                problem = "\(providerName) didn't complete sign-in yet. Start again and confirm in your browser."
+                problem = "\(providerName) didn't confirm this login. Start again and approve the new request in your browser."
             case .failure(let error):
                 challenge = nil
                 problem = error.message
             }
         }
+    }
+}
+
+/// The host's login state is the checklist. Opening the guide never starts OAuth.
+struct LoginGuideButton: View {
+    @Environment(AppModel.self) private var model
+    @State private var showing = false
+
+    var body: some View {
+        let pending = model.pendingLogins
+        if !pending.isEmpty || showing {
+            Button { showing = true } label: {
+                Label("Set up logins (\(pending.count))", systemImage: "person.badge.key")
+            }
+            .accessibilityIdentifier("login.guide")
+            .sheet(isPresented: $showing) { LoginGuide() }
+        }
+    }
+}
+
+private struct LoginGuide: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: AccountView?
+    @State private var confirmation: String?
+
+    var body: some View {
+        let pending = model.pendingLogins
+        NavigationStack {
+            List {
+                if let confirmation {
+                    Label(confirmation, systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                }
+                if let next = pending.first, let host = model.host(next.hostId) {
+                    Section("Next sign-in") {
+                        Text("Use this \(Platform.deviceKind) to approve each login in your browser. Each device keeps its own session.")
+                            .foregroundStyle(.secondary)
+                        Button("Sign in to \(next.name) on \(host.name)") { selected = next }
+                            .buttonStyle(.borderedProminent)
+                            .accessibilityIdentifier("login.next")
+                    }
+                } else {
+                    Text("No more sign-ins are waiting on connected devices.")
+                }
+                ForEach(model.hosts) { host in
+                    Section(host.name) {
+                        if host.connection.state != .online {
+                            Label("Reconnect this device to check its logins.", systemImage: "wifi.slash")
+                        } else if host.catalog == nil {
+                            ProgressView("Loading services…")
+                        } else {
+                            ForEach((model.shell?.accounts ?? []).filter { $0.hostId == host.id }) { account in
+                                HStack {
+                                    VStack(alignment: .leading) {
+                                        Text(account.name)
+                                        if let domain = model.shell?.domains.first(where: { $0.hostId == host.id && $0.id == account.domainId }) {
+                                            Text(domain.name).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if account.signedIn {
+                                        Label(account.email ?? "Signed in", systemImage: "checkmark.circle")
+                                            .font(.callout).foregroundStyle(.secondary)
+                                    } else {
+                                        Button("Sign in") { selected = account }.buttonStyle(.bordered)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ForEach(model.unpairedDeclaredHosts, id: \.address) { host in
+                    Label("Enroll \(host.name) from the host list to set up its logins.", systemImage: "link")
+                }
+            }
+            .navigationTitle("Set up logins")
+            .inlineTitle()
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .sheet(item: $selected) { account in
+                if let host = model.host(account.hostId), host.connection.state == .online {
+                    let provider = host.catalog?.providers.first { $0.kind == account.provider }?.name ?? account.provider
+                    SignInView(host: host.id, account: account.id, name: account.name, providerName: provider) {
+                        confirmation = "Signed in to \(account.name) on \(host.name)."
+                    }
+                } else {
+                    VStack {
+                        Text("The device disconnected. Reconnect it and try again.")
+                        Button("Back to logins") { selected = nil }
+                    }.padding()
+                }
+            }
+        }
+        .panelSize(width: 520, height: 520)
     }
 }

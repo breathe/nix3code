@@ -73,6 +73,14 @@ final class AppModel {
         return declaredHosts.hosts.filter { !enrolled.contains($0.address) }
     }
 
+    var pendingLogins: [AccountView] {
+        guard let shell else { return [] }
+        return shell.accounts.filter { account in
+            guard !account.signedIn, let host = host(account.hostId) else { return false }
+            return host.connection.state == .online && host.catalog != nil
+        }
+    }
+
     func host(_ id: String) -> HostView? { hosts.first { $0.id == id } }
 
     private func start() {
@@ -118,14 +126,19 @@ final class AppModel {
     }
 
     /// The code to approve on the server, while an enrollment waits.
-    private(set) var enrollmentCode: String?
+    struct Pairing {
+        let server: String
+        let device: String
+        let code: String
+    }
+    private(set) var pairing: Pairing?
 
     func enroll(server: String, label: String) {
         guard let core else { return }
         Task {
             do {
                 let pending = try await core.enroll(server: server, label: label)
-                enrollmentCode = pending.code()
+                pairing = Pairing(server: server, device: label, code: pending.code())
                 if phase != .ready { phase = .enrolling(code: pending.code()) }
                 try await pending.wait()
                 hosts = core.hosts()
@@ -135,7 +148,7 @@ final class AppModel {
                 self.error = "\(error)"
                 if phase != .ready { phase = .setup }
             }
-            enrollmentCode = nil
+            if pairing?.server == server { pairing = nil }
         }
     }
 

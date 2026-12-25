@@ -537,6 +537,10 @@ async fn main() {
     } else {
         populate(&w, &home.join("src")).await;
     }
+    if std::env::var_os("NIX3CODE_FIXTURE_SIGN_IN").is_some() {
+        let id = w.engine.add_account("guided").unwrap();
+        w.engine.check_account(&id).await.unwrap();
+    }
     println!("ready");
     serving.await.unwrap().unwrap();
 }

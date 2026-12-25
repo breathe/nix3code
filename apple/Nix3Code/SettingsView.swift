@@ -15,6 +15,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                LoginGuideButton()
                 Text("A domain ties logins, folders and credentials together: your own work, an employer's. A login runs only in its own domain's folders.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 ForEach(model.hosts, id: \.id) { host in
