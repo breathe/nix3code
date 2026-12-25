@@ -334,22 +334,10 @@ async fn claude_and_antigravity_run_side_by_side_and_resume_canonical_acp_sessio
     assert_eq!(kinds, vec!["claude", "antigravity"]);
 
     // Same login label is allowed across distinct providers, refused within the same provider.
-    let claude_acct = engine
-        .add_account_for("claude", "work", None, None)
-        .unwrap();
-    let agy_acct = engine
-        .add_account_for("antigravity", "work", None, None)
-        .unwrap();
-    assert!(
-        engine
-            .add_account_for("antigravity", "work", None, None)
-            .is_err()
-    );
-    assert!(
-        engine
-            .add_account_for("unknown", "work", None, None)
-            .is_err()
-    );
+    let claude_acct = engine.add_account_for("claude", "work", None).unwrap();
+    let agy_acct = engine.add_account_for("antigravity", "work", None).unwrap();
+    assert!(engine.add_account_for("antigravity", "work", None).is_err());
+    assert!(engine.add_account_for("unknown", "work", None).is_err());
 
     let project = engine.add_project(&project_dir, "demo").unwrap();
 
@@ -694,7 +682,7 @@ async fn codex_engine_handles_streaming_approvals_refusal_interrupt_and_crash_re
     engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
     engine.recover().await.unwrap();
 
-    let acct = engine.add_account_for("codex", "work", None, None).unwrap();
+    let acct = engine.add_account_for("codex", "work", None).unwrap();
     let project = engine.add_project(&project_dir, "demo").unwrap();
     let thread = engine
         .create_thread(&project, &acct, "codex test", "gpt-5.4")
@@ -924,9 +912,7 @@ async fn engine_accepts_auto_mode_and_records_conservative_fallback_visibly() {
     let engine = Engine::open_with_providers(config(home), providers).unwrap();
     engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
 
-    let account = engine
-        .add_account_for("codex", "Codex", None, None)
-        .unwrap();
+    let account = engine.add_account_for("codex", "Codex", None).unwrap();
     let (thread, _) = engine
         .start_thread_with_mode(
             &project,
@@ -1133,9 +1119,7 @@ async fn codex_guardian_override_and_composer_attachments_end_to_end() {
     let providers: Vec<Arc<dyn Provider>> = vec![Arc::new(GuardianCodexProvider { override_slot })];
     let engine = Engine::open_with_providers(config(home.clone()), providers).unwrap();
     engine.set_confinement_mode(nc_server::ConfinementMode::Disabled);
-    let account = engine
-        .add_account_for("codex", "Codex", None, None)
-        .unwrap();
+    let account = engine.add_account_for("codex", "Codex", None).unwrap();
 
     // Send initial message with a composer file attachment (materialized privately outside SQLite).
     let att = nc_protocol::wire::ops::Attachment {

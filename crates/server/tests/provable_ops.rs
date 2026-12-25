@@ -167,9 +167,7 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
     engine.set_provable(fake_provable);
 
     let pid = engine.add_project(&repo, "repo").unwrap();
-    let acc = engine
-        .add_account_for("claude", "personal", None, None)
-        .unwrap();
+    let acc = engine.add_account_for("claude", "personal", None).unwrap();
     let tid = engine
         .create_thread(&pid, &acc, "Provable Ops", "haiku")
         .unwrap();
@@ -471,7 +469,7 @@ async fn restart_observes_one_shared_attempt_without_resubmitting() {
     let open = || Engine::open(cfg.clone(), Arc::new(FakeLauncher(fake.clone()))).unwrap();
     let e = open();
     let project = e.add_project(&repo, "project").unwrap();
-    let account = e.add_account("test", None).unwrap();
+    let account = e.add_account("test").unwrap();
     let thread = |title| e.create_thread(&project, &account, title, "haiku").unwrap();
     let first = thread("Primary");
     let other = thread("Watcher");

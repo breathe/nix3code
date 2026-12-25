@@ -398,7 +398,7 @@ mod tests {
         *engine.inner.confinement_probe.lock().unwrap() =
             Some(Err("simulated probe failure".into()));
 
-        let acct = engine.add_account("work", None).unwrap();
+        let acct = engine.add_account("work").unwrap();
         let proj = engine.add_project(&repo, "repo").unwrap();
         let thread = engine.create_thread(&proj, &acct, "test", "haiku").unwrap();
         let err = engine.send(&thread, "hello").await.unwrap_err();
@@ -430,7 +430,7 @@ mod tests {
         engine.set_confinement_mode(crate::ConfinementMode::Required);
         *engine.inner.confinement_probe.lock().unwrap() = Some(Ok(()));
 
-        let acct = engine.add_account("work", None).unwrap();
+        let acct = engine.add_account("work").unwrap();
         let proj = engine.add_project(&repo, "broken-git-repo").unwrap();
         let thread = engine.create_thread(&proj, &acct, "test", "haiku").unwrap();
         let err = engine.send(&thread, "hello").await.unwrap_err();

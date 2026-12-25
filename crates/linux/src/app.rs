@@ -1306,7 +1306,7 @@ impl App {
                 Task::perform(
                     async move {
                         let id = hub
-                            .add_account(&host_id, &provider, &label, None)
+                            .add_account(&host_id, &provider, &label)
                             .await
                             .map_err(|e| e.to_string())?;
                         Ok((host_id, id))
@@ -1402,6 +1402,9 @@ impl App {
                         busy,
                         ..
                     } => {
+                        if *busy {
+                            return Task::none();
+                        }
                         let code = if ch.user_code.is_some() {
                             String::new()
                         } else {
@@ -1412,6 +1415,7 @@ impl App {
                             return Task::none();
                         }
                         *busy = true;
+                        code_draft.clear();
                         *status = Some("Completing sign-in…".into());
                         (host_id.clone(), account_id.clone(), code)
                     }
@@ -2249,10 +2253,8 @@ impl App {
                 for a in choices {
                     let state = if a.signed_in {
                         ""
-                    } else if a.requires_import {
-                        " (import on host)"
                     } else {
-                        " (signed out)"
+                        " (sign in under Logins)"
                     };
                     let label = format!(
                         "{}{}{}",
@@ -2385,9 +2387,7 @@ impl App {
                         ]
                         .spacing(8)
                         .align_y(iced::Alignment::Center);
-                        if acct.requires_import {
-                            r = r.push(text("Host import").size(11));
-                        } else if !acct.signed_in {
+                        if !acct.signed_in {
                             r = r.push(
                                 button(text("Sign in").size(11))
                                     .on_press(Message::StartAccountSignIn {
@@ -2503,6 +2503,7 @@ impl App {
                         col = col.push(
                             row![
                                 text_input("Paste code from browser…", code_draft)
+                                    .secure(true)
                                     .on_input(Message::AccountSignInCodeChanged)
                                     .on_submit(Message::FinishAccountSignIn)
                                     .size(12)

@@ -186,7 +186,7 @@ async fn devshell_caches_reobserves_on_flake_change_blocks_smuggling_and_handles
         )
         .unwrap();
     let acc = engine
-        .add_account_for("claude", "personal", None, Some(&dom))
+        .add_account_for("claude", "personal", Some(&dom))
         .unwrap();
     let pid_nix = engine.add_project(&nix_repo, "nix-repo").unwrap();
     let pid_plain = engine.add_project(&plain_repo, "plain-repo").unwrap();

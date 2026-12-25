@@ -368,7 +368,6 @@
           NIX3CODE_PINNED_AGY = "${(agents pkgs).antigravity}/bin/agy";
           NIX3CODE_PINNED_CODEX = "${(agents pkgs).codex}/bin/codex";
           # And the git it makes worktrees and turn snapshots with, plus provable for devShells.
-          NIX3CODE_PINNED_MKFIFO = "${pkgs.coreutils}/bin/mkfifo";
           NIX3CODE_PINNED_GIT = "${pkgs.gitMinimal}/bin/git";
           NIX3CODE_PINNED_PROVABLE = "${
             provable.packages.${pkgs.stdenv.hostPlatform.system}.provable

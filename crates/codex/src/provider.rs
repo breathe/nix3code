@@ -165,25 +165,6 @@ pub fn default_models() -> Vec<ModelInfo> {
     ]
 }
 
-// Keep the refresh token, API keys and future unknown fields out of provider profiles.
-pub fn access_only(auth: &serde_json::Value, identity: &str) -> Result<serde_json::Value> {
-    let tokens = &auth["tokens"];
-    if auth["auth_mode"] != "chatgpt"
-        || identity.is_empty()
-        || tokens["account_id"] != identity
-        || ["access_token", "id_token"]
-            .iter()
-            .any(|k| tokens[k].as_str().is_none_or(str::is_empty))
-    {
-        return Err(Error::Refused(
-            "machine Codex login does not match configured ChatGPT workspace".into(),
-        ));
-    }
-    Ok(
-        serde_json::json!({"auth_mode":"chatgpt","tokens":{"id_token":tokens["id_token"],"access_token":tokens["access_token"],"refresh_token":"","account_id":identity},"last_refresh":auth["last_refresh"].as_str()}),
-    )
-}
-
 impl Provider for CodexProvider {
     fn kind(&self) -> &'static str {
         "codex"
@@ -298,16 +279,6 @@ impl Provider for CodexProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn import_pins_workspace_and_omits_refresh_credentials() {
-        let native = serde_json::json!({"auth_mode":"chatgpt","OPENAI_API_KEY":"hidden","tokens":{"account_id":"one","id_token":"id","access_token":"access","refresh_token":"hidden","unknown":"hidden"}});
-        assert!(access_only(&native, "two").is_err());
-        let session = access_only(&native, "one").unwrap();
-        assert_eq!(session["tokens"]["access_token"], "access");
-        assert_eq!(session["tokens"]["refresh_token"], "");
-        assert!(!session.to_string().contains("hidden"));
-    }
 
     #[test]
     fn parses_real_codex_device_auth_output() {

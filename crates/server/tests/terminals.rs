@@ -511,11 +511,11 @@ async fn thread_narrowed_permissions_and_domain_isolation() {
         .unwrap();
     let acc_a = w
         .engine
-        .add_account_for("claude", "acme", None, Some(&dom_a))
+        .add_account_for("claude", "acme", Some(&dom_a))
         .unwrap();
     let acc_free = w
         .engine
-        .add_account_for("claude", "personal", None, None)
+        .add_account_for("claude", "personal", None)
         .unwrap();
     let pid_a = w.engine.add_project(&proj_a, "work-a").unwrap();
     let pid_b = w.engine.add_project(&proj_b, "work-b").unwrap();
@@ -676,7 +676,7 @@ async fn delete_thread_cleans_up_live_worktree_terminals() {
 
     let acc = w
         .engine
-        .add_account_for("claude", "personal", None, None)
+        .add_account_for("claude", "personal", None)
         .unwrap();
     let (tid_thread, _) = w
         .engine

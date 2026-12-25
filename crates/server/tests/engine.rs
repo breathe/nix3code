@@ -62,7 +62,7 @@ impl World {
     /// A project, an account and a thread.
     fn thread(&self, e: &Engine) -> String {
         let p = e.add_project(&self.project, "project").unwrap();
-        let a = e.add_account("Personal", None).unwrap();
+        let a = e.add_account("Personal").unwrap();
         e.create_thread(&p, &a, "A thread", "haiku").unwrap()
     }
 }
@@ -588,7 +588,7 @@ async fn messages_sent_during_a_turn_queue_and_run_in_order() {
 async fn signing_a_login_in_with_the_code_from_its_page() {
     let w = World::new("login");
     let e = w.engine(&Fake::default());
-    let a = e.add_account("work", None).unwrap();
+    let a = e.add_account("work").unwrap();
     assert!(!e.check_account(&a).await.unwrap().signed_in);
     assert_eq!(e.shell().unwrap().accounts[0].signed_in, Some(false));
 
@@ -613,6 +613,26 @@ async fn signing_a_login_in_with_the_code_from_its_page() {
     let account = &e.shell().unwrap().accounts[0];
     assert_eq!(account.signed_in, Some(true));
     assert_eq!(account.email.as_deref(), Some("fixture@example.com"));
+    e.shutdown().await;
+    drop(e);
+    let reopened = w.engine(&Fake::default());
+    assert!(reopened.check_account(&a).await.unwrap().signed_in);
+    let other = reopened.add_account("other").unwrap();
+    assert!(!reopened.check_account(&other).await.unwrap().signed_in);
+}
+
+#[tokio::test]
+async fn redirected_profile_is_never_used_for_sign_in_or_launch() {
+    let w = World::new("redirected-profile");
+    let e = w.engine(&Fake::default());
+    let thread = w.thread(&e);
+    let account = &e.shell().unwrap().accounts[0];
+    let profile = w.home.join("accounts").join(&account.id);
+    std::fs::remove_dir(&profile).unwrap();
+    std::os::unix::fs::symlink(&w.project, &profile).unwrap();
+    assert!(e.check_account(&account.id).await.is_err());
+    assert!(e.login_start(&account.id).await.is_err());
+    assert!(e.send(&thread, "hello").await.is_err());
 }
 
 #[tokio::test]
@@ -623,7 +643,7 @@ async fn starting_a_thread_from_a_directory_and_a_message() {
     fake.script(vec![Step::Text("ok".into())]);
     let e = w.engine(&fake);
     let mut rx = e.subscribe();
-    let a = e.add_account("work", None).unwrap();
+    let a = e.add_account("work").unwrap();
     let extra = w.project.join("lib");
     std::fs::create_dir_all(&extra).unwrap();
     let extra = extra.to_string_lossy().into_owned();
@@ -678,8 +698,8 @@ async fn starting_a_thread_from_a_directory_and_a_message() {
         .await
         .is_err()
     );
-    assert!(e.add_account("work", None).is_err());
-    assert!(e.add_account("home", None).is_ok());
+    assert!(e.add_account("work").is_err());
+    assert!(e.add_account("home").is_ok());
 }
 
 #[tokio::test]
@@ -729,7 +749,7 @@ async fn approvals_in_two_threads_do_not_collide() {
     fake.script(vec![write()]);
     let e = w.engine(&fake);
     let mut rx = e.subscribe();
-    let a = e.add_account("work", None).unwrap();
+    let a = e.add_account("work").unwrap();
     let mut threads = vec![];
     for text in ["one", "two"] {
         let (t, _) = e
@@ -813,9 +833,9 @@ async fn a_login_runs_only_in_its_own_domains_directories() {
         "a root is one domain's"
     );
 
-    let mine = e.add_account_in("mine", None, Some(&oss)).unwrap();
-    let theirs = e.add_account_in("theirs", None, Some(&job)).unwrap();
-    let loose = e.add_account("loose", None).unwrap();
+    let mine = e.add_account_in("mine", Some(&oss)).unwrap();
+    let theirs = e.add_account_in("theirs", Some(&job)).unwrap();
+    let loose = e.add_account("loose").unwrap();
 
     let mut rx = e.subscribe();
     // The deepest root decides: work/client is the job's, though work is oss's.
@@ -853,7 +873,7 @@ async fn a_login_runs_only_in_its_own_domains_directories() {
     until(&mut rx, "the turn to end", turn_ended).await;
 
     // A second subscription in the same domain can interact with the first.
-    let second = e.add_account_in("second", None, Some(&oss)).unwrap();
+    let second = e.add_account_in("second", Some(&oss)).unwrap();
     let project = e.thread(&thread).unwrap().unwrap().thread.project_id;
     let peer = e.create_thread(&project, &second, "peer", "haiku").unwrap();
     assert!(e.read_thread_for_agent(&thread, &peer).is_ok());
@@ -921,7 +941,7 @@ async fn modes_queue_edit_reorder_steer_and_fs_tools() {
     fake.script(vec![Step::Text("second".into())]);
     fake.script(vec![Step::Text("first-edited".into())]);
     let e = w.engine(&fake);
-    let a = e.add_account("Personal", None).unwrap();
+    let a = e.add_account("Personal").unwrap();
     let mut rx = e.subscribe();
 
     // Start thread in plan mode.

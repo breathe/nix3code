@@ -69,7 +69,6 @@ pub struct ProjectView {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountView {
-    pub requires_import: bool,
     pub id: String,
     pub host_id: String,
     /// The provider kind, as in the catalog: "claude", "antigravity".
@@ -982,7 +981,6 @@ pub fn shell_view(
                     .is_none_or(|ids| ids.contains(&a.id))
             })
             .map(|a| AccountView {
-                requires_import: catalog.is_some_and(|c| c.import_ids.contains(&a.id)),
                 id: a.id.clone(),
                 host_id: host_id.to_owned(),
                 provider: a.provider.clone(),
@@ -2031,7 +2029,6 @@ mod tests {
         let account = |host: &str, domain: Option<&str>| AccountView {
             host_id: host.into(),
             domain_id: domain.map(str::to_owned),
-            requires_import: false,
             provider: "codex".into(),
             id: host.into(),
             label: "test".into(),

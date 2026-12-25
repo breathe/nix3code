@@ -6,26 +6,12 @@ use nc_protocol::{Event, Shell, wire::ops};
 
 use super::{AUTH_TIMEOUT, Engine, Error, Result, new_id};
 
-pub(super) struct MachineProfile(pub PathBuf);
-
-impl Drop for MachineProfile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-pub(super) struct Login {
-    pub provider: std::sync::Arc<dyn nc_agent::Provider>,
-    pub dir: PathBuf,
-    pub profile: Option<MachineProfile>,
-}
-
 impl super::Inner {
     pub(super) fn restrict_subscriptions(&self, mut shell: Shell) -> Shell {
         if let Some(slots) = self.subscriptions.lock().unwrap().as_ref() {
             shell
                 .accounts
-                .retain(|a| slots.get(&a.id).is_some_and(|s| s.domain == a.domain_id));
+                .retain(|a| slots.get(&a.id) == Some(&a.domain_id));
         }
         shell
     }
@@ -36,76 +22,30 @@ impl Engine {
         Ok(self.inner.restrict_subscriptions(self.shell()?))
     }
 
-    fn import_binding(&self, account: &nc_protocol::Account) -> Result<Option<String>> {
-        let bindings = self.inner.subscriptions.lock().unwrap();
-        let Some(slots) = bindings.as_ref() else {
-            return Ok(None);
-        };
-        let slot = slots
-            .get(&account.id)
-            .filter(|s| s.domain == account.domain_id)
-            .ok_or_else(|| Error::Invalid("subscription is not allowed in this domain".into()))?;
-        Ok(slot.import_workspace.clone())
-    }
-
-    pub(super) fn provider_login(&self, account: &nc_protocol::Account) -> Result<Login> {
-        let provider = self.inner.provider(&account.provider)?;
-        let Some(identity) = self.import_binding(account)? else {
-            return Ok(Login {
-                provider,
-                dir: account.config_dir.clone().into(),
-                profile: None,
-            });
-        };
-        if account.domain_id.is_none()
-            || *self.inner.confinement_mode.lock().unwrap() != super::ConfinementMode::Required
+    // Historical accounts can still appear in transcripts. Never open a
+    // previously adopted host directory for login, probes, or a new session.
+    pub(super) fn profile_dir(&self, account: &nc_protocol::Account) -> Result<PathBuf> {
+        let root = self.home().join("accounts");
+        let path = root.join(&account.id);
+        if uuid::Uuid::parse_str(&account.id).is_err()
+            || path != Path::new(&account.config_dir)
+            || root.is_symlink()
+            || path.is_symlink()
         {
             return Err(Error::Invalid(
-                "import requires confinement and its declared domain".into(),
+                "This login needs a new nix3code-owned profile.".into(),
             ));
         }
-        let slots = self.inner.subscriptions.lock().unwrap();
-        let auth = slots
-            .as_ref()
-            .and_then(|s| s.get(&account.id))
-            .filter(|s| {
-                s.domain == account.domain_id && s.import_workspace.as_ref() == Some(&identity)
-            })
-            .and_then(|s| s.imported.as_ref())
-            .ok_or_else(|| Error::Invalid("run nix3code import-codex on the server host".into()))?;
-        use std::os::unix::fs::DirBuilderExt;
-        let dir = self.home().join(format!("machine-login-{}", new_id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let profile = MachineProfile(dir.clone());
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dir.join("auth.json"))?;
-        serde_json::to_writer(file, auth)
-            .map_err(|_| Error::Invalid("cannot stage Codex import".into()))?;
-        Ok(Login {
-            provider,
-            dir,
-            profile: Some(profile),
-        })
+        Ok(path)
     }
 
-    /// Add a Claude account. Its directory defaults to `<home>/accounts/<id>`; an existing one
-    /// (already signed in) can be adopted instead.
-    pub fn add_account(&self, label: &str, config_dir: Option<PathBuf>) -> Result<String> {
-        self.add_account_for("claude", label, config_dir, None)
+    pub fn add_account(&self, label: &str) -> Result<String> {
+        self.add_account_for("claude", label, None)
     }
 
     /// The same, with the authorization domain the login starts in.
-    pub fn add_account_in(
-        &self,
-        label: &str,
-        config_dir: Option<PathBuf>,
-        domain_id: Option<&str>,
-    ) -> Result<String> {
-        self.add_account_for("claude", label, config_dir, domain_id)
+    pub fn add_account_in(&self, label: &str, domain_id: Option<&str>) -> Result<String> {
+        self.add_account_for("claude", label, domain_id)
     }
 
     /// Add a provider login. `provider` is the provider kind from [`Engine::catalog`]
@@ -114,7 +54,6 @@ impl Engine {
         &self,
         provider: &str,
         label: &str,
-        config_dir: Option<PathBuf>,
         domain_id: Option<&str>,
     ) -> Result<String> {
         let prov = self.inner.provider(provider)?;
@@ -138,14 +77,23 @@ impl Engine {
             )));
         }
         let id = new_id();
-        let dir = config_dir.unwrap_or_else(|| self.inner.cfg.home.join("accounts").join(&id));
+        let dir = self.home().join("accounts").join(&id);
         if !dir.is_absolute() {
             return Err(Error::NotFound(format!(
                 "absolute directory, got {}",
                 dir.display()
             )));
         }
-        std::fs::create_dir_all(&dir)?;
+        use std::os::unix::fs::DirBuilderExt;
+        let root = self.home().join("accounts");
+        if root.is_symlink() {
+            return Err(Error::Invalid("invalid account directory".into()));
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(root)?;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let mut events = vec![Event::AccountAdded {
             account_id: id.clone(),
             provider: prov.kind().to_owned(),
@@ -309,39 +257,26 @@ impl Engine {
             .ok_or_else(|| Error::NotFound(format!("account {id}")))
     }
 
+    fn active_account(&self, id: &str) -> Result<nc_protocol::Account> {
+        self.execution_shell()?
+            .accounts
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| Error::NotFound(format!("account {id}")))
+    }
+
     /// Ask the provider whether a login is signed in, and record the answer if it changed.
     pub async fn check_account(&self, id: &str) -> Result<ops::LoginState> {
-        let account = self.account(id)?;
+        let account = self.active_account(id)?;
         let known = ops::LoginState {
             signed_in: account.signed_in.unwrap_or(false),
             email: account.email.clone(),
         };
-        let waiting = self.import_binding(&account)?.is_some()
-            && self
-                .inner
-                .subscriptions
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|s| s.get(id))
-                .is_some_and(|s| s.imported.is_none());
-        if waiting {
-            if account.signed_in != Some(false) || account.email.is_some() {
-                self.inner.append(vec![Event::AccountChecked {
-                    account_id: id.to_owned(),
-                    signed_in: false,
-                    email: None,
-                }])?;
-            }
-            return Ok(ops::LoginState {
-                signed_in: false,
-                email: None,
-            });
-        }
-        let login = self.provider_login(&account)?;
-        let Some(status) = login
-            .provider
-            .check_auth(&login.dir, &self.inner.cfg.env)
+        let dir = self.profile_dir(&account)?;
+        let Some(status) = self
+            .inner
+            .provider(&account.provider)?
+            .check_auth(&dir, &self.inner.cfg.env)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?
         else {
@@ -379,16 +314,11 @@ impl Engine {
     /// Start the provider's sign-in for a login and return the page to open (plus an optional
     /// one-time device code for device-auth providers like Codex); see [`Engine::login_finish`].
     pub async fn login_start(&self, id: &str) -> Result<ops::LoginStarted> {
-        let account = self.account(id)?;
+        let account = self.active_account(id)?;
         let prov = self.inner.provider(&account.provider)?;
-        let dir = Path::new(&account.config_dir);
-        if self.import_binding(&account)?.is_some() {
-            return Err(Error::Invalid(
-                "this slot requires a host-side Codex import".into(),
-            ));
-        }
+        let dir = self.profile_dir(&account)?;
         let handle = prov
-            .start_login(dir, &self.inner.cfg.env)
+            .start_login(&dir, &self.inner.cfg.env)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?;
         let started = ops::LoginStarted {

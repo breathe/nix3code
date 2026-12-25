@@ -139,7 +139,7 @@ async fn a_turn_records_what_it_changed_and_nothing_else() {
     fake.script(vec![Step::Text("Nothing to do".into())]);
     let e = w.engine(&fake);
     let p = e.add_project(&w.project, "project").unwrap();
-    let a = e.add_account("Personal", None).unwrap();
+    let a = e.add_account("Personal").unwrap();
     let t = e.create_thread(&p, &a, "A thread", "haiku").unwrap();
     let mut rx = e.subscribe();
 
@@ -206,7 +206,7 @@ async fn a_worktree_thread_works_on_its_own_branch() {
     let fake = Fake::default();
     fake.script(vec![Step::Text("Done".into())]);
     let e = w.engine(&fake);
-    let a = e.add_account("Personal", None).unwrap();
+    let a = e.add_account("Personal").unwrap();
     let mut rx = e.subscribe();
 
     let (t, _) = e
@@ -253,7 +253,7 @@ async fn a_directory_outside_git_records_no_snapshot() {
     fake.script(vec![Step::Text("Again".into())]);
     let e = w.engine(&fake);
     let p = e.add_project(&w.project, "project").unwrap();
-    let a = e.add_account("Personal", None).unwrap();
+    let a = e.add_account("Personal").unwrap();
     let t = e.create_thread(&p, &a, "A thread", "haiku").unwrap();
     let mut rx = e.subscribe();
 
@@ -296,7 +296,7 @@ async fn rolling_back_a_turn_restores_the_working_tree_and_keeps_ignored_files()
     fake.script(vec![Step::Hang("editing".into())]);
     let e = w.engine(&fake);
     let p = e.add_project(&w.project, "project").unwrap();
-    let a = e.add_account("Personal", None).unwrap();
+    let a = e.add_account("Personal").unwrap();
     let t = e.create_thread(&p, &a, "Rollback test", "haiku").unwrap();
     let mut rx = e.subscribe();
 
@@ -383,7 +383,7 @@ async fn lifecycle_and_deleting_a_worktree_thread_cleans_up_git_state() {
     let fake = Fake::default();
     fake.script(vec![Step::Text("Done".into())]);
     let e = w.engine(&fake);
-    let a = e.add_account("Personal", None).unwrap();
+    let a = e.add_account("Personal").unwrap();
     let mut rx = e.subscribe();
 
     let (t1, _) = e

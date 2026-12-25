@@ -1083,11 +1083,8 @@ impl Engine {
             tracing::info!(thread = %thread.id, domain = %domain.name, ?given, ?missing, "the agent's authorities");
         }
         let add_dirs: Vec<PathBuf> = thread.add_dirs.iter().map(PathBuf::from).collect();
-        let super::accounts::Login {
-            provider: prov,
-            dir: account_config_dir,
-            profile,
-        } = self.provider_login(account)?;
+        let prov = self.inner.provider(&account.provider)?;
+        let account_config_dir = self.profile_dir(account)?;
         let bwrap = self.inner.bwrap.lock().unwrap().clone();
         let (mut policy, cargo_target_dir) = crate::confinement::build_session_policy(
             &self.inner.cfg.home,
@@ -1223,16 +1220,6 @@ impl Engine {
             r => r,
         };
         let (session, events) = started.map_err(|e| Error::Provider(e.to_string()))?;
-        // A machine Codex session has loaded the access token. Remove the
-        // temporary file before the first user turn can execute any tools.
-        if let Some(profile) = &profile
-            && account.provider == "codex"
-            && let Err(e) = std::fs::remove_file(profile.0.join("auth.json"))
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            session.close().await;
-            return Err(e.into());
-        }
         self.inner
             .runs
             .lock()
@@ -1250,7 +1237,6 @@ impl Engine {
             events,
             held,
             mcp_guard,
-            profile,
         ));
         Ok((session, devshell.error.is_some()))
     }

@@ -1,7 +1,7 @@
 //! A background command against the real, pinned `claude` on Haiku: the turn ends while the
 //! command runs, and the turn the CLI starts by itself when it finishes must be recorded.
 //!
-//! nix develop -c cargo run -p nc-server --example background -- ~/.nix3code/accounts/recorder
+//! nix develop -c cargo run -p nc-server --example background
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,9 +12,7 @@ use nc_server::{Config, Engine, ProcessLauncher, Push};
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter("info").init();
-    let account = std::env::args()
-        .nth(1)
-        .expect("a signed-in account directory");
+
     let base = std::env::temp_dir().join(format!("nc-background-{}", std::process::id()));
     let project = base.join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -31,7 +29,7 @@ async fn main() {
     };
     let e = Engine::open(cfg, Arc::new(ProcessLauncher)).unwrap();
     let p = e.add_project(&project, "scratch").unwrap();
-    let a = e.add_account("recorder", Some(account.into())).unwrap();
+    let a = nc_server::testkit::sign_in_example(&e).await;
     let t = e.create_thread(&p, &a, "background", "haiku").unwrap();
     let mut rx = e.subscribe();
     e.send(

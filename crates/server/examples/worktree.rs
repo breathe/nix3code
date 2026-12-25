@@ -1,7 +1,7 @@
 //! A worktree thread against the real, pinned `claude` on Haiku: it writes a file in its
 //! own worktree, and the turn's snapshot and diff say so.
 //!
-//! nix develop -c cargo run -p nc-server --example worktree -- ~/.nix3code/accounts/recorder
+//! nix develop -c cargo run -p nc-server --example worktree
 
 use std::process::Command;
 use std::sync::Arc;
@@ -13,9 +13,7 @@ use nc_server::{Config, Engine, ProcessLauncher, Push};
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter("info").init();
-    let account = std::env::args()
-        .nth(1)
-        .expect("a signed-in account directory");
+
     let base = std::env::temp_dir().join(format!("nc-worktree-{}", std::process::id()));
     let repo = base.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -48,7 +46,7 @@ async fn main() {
         interrupt_grace: Duration::from_secs(10),
     };
     let e = Engine::open(cfg, Arc::new(ProcessLauncher)).unwrap();
-    let a = e.add_account("recorder", Some(account.into())).unwrap();
+    let a = nc_server::testkit::sign_in_example(&e).await;
     let mut rx = e.subscribe();
     let (t, turn) = e
         .start_thread(

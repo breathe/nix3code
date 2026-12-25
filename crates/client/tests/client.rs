@@ -179,7 +179,7 @@ async fn enroll_connect_and_run_a_thread_with_an_approval() {
         .add_project(&w.dir.join("project").to_string_lossy(), "project")
         .await
         .unwrap();
-    let a = c.add_account("Personal", None).await.unwrap();
+    let a = c.add_account("Personal").await.unwrap();
     let t = c.create_thread(&p, &a, "A thread", "haiku").await.unwrap();
     until("the thread in the shell", || {
         c.shell().filter(|s| s.threads.iter().any(|x| x.id == t))
@@ -252,7 +252,7 @@ async fn the_client_rides_out_a_server_restart() {
         .add_project(&w.dir.join("project").to_string_lossy(), "p")
         .await
         .unwrap();
-    let a = c.add_account("a", None).await.unwrap();
+    let a = c.add_account("a").await.unwrap();
     let t = c.create_thread(&p, &a, "t", "haiku").await.unwrap();
     c.open_thread(&t).await.unwrap();
 
@@ -360,8 +360,8 @@ async fn hub_merges_multiple_hosts_and_routes_commands() {
     let h1 = hosts[0].id.clone();
     let h2 = hosts[1].id.clone();
 
-    let a1 = hub.add_account(&h1, "claude", "work", None).await.unwrap();
-    let a2 = hub.add_account(&h2, "claude", "home", None).await.unwrap();
+    let a1 = hub.add_account(&h1, "claude", "work").await.unwrap();
+    let a2 = hub.add_account(&h2, "claude", "home").await.unwrap();
 
     let t1 = hub
         .start_thread(&nc_client::view::NewThread {
@@ -546,7 +546,7 @@ async fn review_links_track_only_the_requested_turn_on_live_and_late_clients() {
     let w = World::new("review-links", &fake).await;
     let e = &w.engine;
     let p = e.add_project(&w.dir.join("project"), "Project").unwrap();
-    let a = e.add_account("Personal", None).unwrap();
+    let a = e.add_account("Personal").unwrap();
     let primary = e.create_thread(&p, &a, "Primary", "haiku").unwrap();
     let peer = e.create_thread(&p, &a, "Peer", "haiku").unwrap();
     let c = w.enrolled("desktop").await;
@@ -610,7 +610,7 @@ async fn admissions_follow_the_watching_thread_across_reconnect() {
     let w = World::new("watched-admission", &Fake::default()).await;
     let path = w.dir.join("project");
     let project = w.engine.add_project(&path, "Test").unwrap();
-    let account = w.engine.add_account("Personal", None).unwrap();
+    let account = w.engine.add_account("Personal").unwrap();
     let watching = w
         .engine
         .create_thread(&project, &account, "Watching", "haiku")
@@ -677,7 +677,7 @@ async fn external_connector_claims_only_its_grant_and_reads_visible_messages() {
     let w = World::new("external-client", &fake).await;
     let e = &w.engine;
     let project = e.add_project(&w.dir.join("project"), "Project").unwrap();
-    let account = e.add_account("test", None).unwrap();
+    let account = e.add_account("test").unwrap();
     let id = e
         .create_thread(&project, &account, "review", "haiku")
         .unwrap();

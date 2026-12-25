@@ -303,6 +303,11 @@ async fn enroll_then_run_a_thread_with_an_approval() {
         .call("project.add", json!({"path": path, "name": "project"}))
         .await
         .unwrap());
+    assert!(
+        c.call("account.add", json!({"label":"Personal","config_dir":path}))
+            .await
+            .is_err()
+    );
     let account = id(c
         .call(
             "account.add",
@@ -371,7 +376,7 @@ async fn the_shell_gets_thread_level_events_only() {
     let mut c = connect(w.addr, key, Some(token)).await.unwrap();
     c.call("shell.subscribe", json!({})).await.unwrap();
     let p = w.engine.add_project(&w.dir.join("project"), "p").unwrap();
-    let a = w.engine.add_account("a", None).unwrap();
+    let a = w.engine.add_account("a").unwrap();
     let t = w.engine.create_thread(&p, &a, "t", "haiku").unwrap();
     w.engine.send(&t, "hi").await.unwrap();
     c.event("TurnEnded", |e| matches!(e, Event::TurnEnded { .. }))
@@ -535,7 +540,7 @@ async fn external_is_thread_bound_revocable_and_never_user_input() {
     let w = world("external", &fake).await;
     let e = &w.engine;
     let project = e.add_project(&w.dir.join("project"), "Test").unwrap();
-    let account = e.add_account("test", None).unwrap();
+    let account = e.add_account("test").unwrap();
     let id = e
         .create_thread(&project, &account, "review", "haiku")
         .unwrap();

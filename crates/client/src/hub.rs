@@ -328,15 +328,9 @@ impl Hub {
         ))
     }
 
-    pub async fn add_account(
-        &self,
-        host_id: &str,
-        provider: &str,
-        label: &str,
-        config_dir: Option<&str>,
-    ) -> Result<String> {
+    pub async fn add_account(&self, host_id: &str, provider: &str, label: &str) -> Result<String> {
         let c = self.host(host_id)?.client.clone();
-        c.add_account_for(provider, label, config_dir).await
+        c.add_account_for(provider, label).await
     }
 
     pub async fn assign_account(

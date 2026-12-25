@@ -30,34 +30,15 @@ including when agents read or message peers. Each server enforces its own list.
 This does not grant access to other hosts, restrict arbitrary network connections,
 or terminate processes already running on another machine.
 
-## One-time Codex import
+## Signing in
 
-For temporary use, declare a separate Codex slot in a named domain. In Home
-Manager use `nix3codeConfig.domains.oss.subscriptions` with the field
-`importWorkspace`. The corresponding server entry looks like this.
+Choose the host in Settings (Logins on Linux), select the subscription, and choose Sign in.
+Complete the provider’s browser or device-code flow for that subscription.
+Repeat for each label, even when you are already signed in to the host CLI.
+The provider renews the session in its private nix3code profile.
 
-```json
-{"provider":"codex","label":"trial","domain":"oss","import_workspace":"YOUR_CHATGPT_WORKSPACE_ID"}
-```
-
-On the host, `jq -r '.tokens.account_id' ~/.codex/auth.json` prints the
-workspace ID. This identifies a workspace, which can contain multiple users.
-Keep tokens out of Nix and the server configuration. Start the confined server
-and run `nix3code import-codex oss trial` as its owner.
-
-Only the explicit import command opens the native login. It passes the access
-and identity tokens with workspace and refresh-time metadata through a private
-named pipe. The server checks the domain and workspace, holds the result in
-memory, and never receives a refresh token. A single import can start multiple
-sessions until the token expires or the server restarts. Repeat the command to
-renew. A change to the host login cannot silently change the imported session.
-
-Codex needs a temporary private auth file during startup. The server removes it
-before sending a turn and sweeps abandoned profiles on recovery. Access tokens
-can remain valid for days. Protect the host account and server state accordingly.
-Confinement hides native login directories from agent commands. The host owner
-and server still run under the same OS user.
-
-The old `machine_login` setting is rejected. Replace it with the above entry
-or a separately signed-in subscription. Antigravity uses its own profile per
-subscription. Shared system Keychain login is no longer offered.
+Each profile lives under the server’s own accounts directory. Clients cannot
+choose a filesystem path. An old externally linked account keeps its history,
+but needs a new label and sign-in for future work. Remove any `machine_login`
+or `import_workspace` settings before upgrading. Use a fresh label when
+replacing an import. Never put provider tokens in Nix or server configuration.

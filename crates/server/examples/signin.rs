@@ -23,7 +23,7 @@ async fn main() {
         interrupt_grace: Duration::from_secs(10),
     };
     let e = Engine::open(cfg, Arc::new(ProcessLauncher)).unwrap();
-    let a = e.add_account("scratch", None).unwrap();
+    let a = e.add_account("scratch").unwrap();
     let state = e.check_account(&a).await.unwrap();
     println!("new login signed in: {}", state.signed_in);
     let started = e.login_start(&a).await.unwrap();

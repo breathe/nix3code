@@ -4,9 +4,7 @@
 //! Run explicitly on a developer host (never inside offline `provable` check sandboxes):
 //!   cargo test -p nc-server --test live_smoke -- --ignored --nocapture
 //!
-//! Never reads `~/.claude`, `~/.codex`, `~/.gemini`, or `~/.t3`. Uses only an account
-//! directory already configured in nix3code (`NIX3CODE_LIVE_CLAUDE_DIR`, defaulting to
-//! `/Users/ncohen/.nix-code/accounts/recorder` when present).
+//! The Claude test prompts for a separate interactive sign-in in a fresh profile.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -391,19 +389,8 @@ async fn run_turn_approving_tools(
 }
 
 #[tokio::test]
-#[ignore = "live multi-turn Claude test using existing nix3code recorder account and real OS confinement"]
+#[ignore = "live multi-turn Claude test using interactive login and real OS confinement"]
 async fn live_claude_multiturn_confined_approvals_devshell_and_restart() {
-    let acct_dir = std::env::var("NIX3CODE_LIVE_CLAUDE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").expect("HOME")).join(".nix-code/accounts/recorder")
-        });
-    assert!(
-        acct_dir.is_dir(),
-        "no existing nix3code claude account dir at {}",
-        acct_dir.display()
-    );
-
     let tmp = temp_dir("claude-live");
     let home = tmp.join("home");
     let repo = tmp.join("repo");
@@ -444,9 +431,7 @@ async fn live_claude_multiturn_confined_approvals_devshell_and_restart() {
         nc_agent::ConfinementPolicy::backend_name()
     );
     engine.recover().await.unwrap();
-    let acct = engine
-        .add_account_for("claude", "live-recorder", Some(acct_dir.clone()), None)
-        .unwrap();
+    let acct = nc_server::testkit::sign_in_example(&engine).await;
     let proj = engine.add_project(&repo, "live-repo").unwrap();
     let thread = engine
         .create_thread(&proj, &acct, "Live Confined Claude", "haiku")

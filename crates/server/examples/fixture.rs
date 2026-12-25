@@ -262,7 +262,7 @@ fn tool(name: &str, input: serde_json::Value) -> Step {
 async fn populate_small(w: &World, src: &Path) {
     let infra = src.join("infra");
     std::fs::create_dir_all(infra.join("modules")).unwrap();
-    let login = w.engine.add_account("work", None).unwrap();
+    let login = w.engine.add_account("work").unwrap();
     let t = w
         .finished(
             &infra,
@@ -296,8 +296,8 @@ async fn populate(w: &World, src: &Path) {
     for sub in ["crates", "apple", "docs", "scripts"] {
         std::fs::create_dir_all(nix3code.join(sub)).unwrap();
     }
-    let work = w.engine.add_account("work", None).unwrap();
-    let home = w.engine.add_account("home", None).unwrap();
+    let work = w.engine.add_account("work").unwrap();
+    let home = w.engine.add_account("home").unwrap();
     // Two domains to show in the settings, beside the folders the threads here run in: the
     // user's own, and an employer's with a login and credentials of its own.
     let roots = |d: &Path| vec![d.to_string_lossy().into_owned()];
@@ -326,7 +326,7 @@ async fn populate(w: &World, src: &Path) {
         )
         .unwrap();
     w.engine
-        .add_account_in("employer", None, Some(&employer))
+        .add_account_in("employer", Some(&employer))
         .unwrap();
 
     for (d, a, text) in [

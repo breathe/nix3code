@@ -31,8 +31,6 @@ pub struct DeclaredAccount {
     pub label: String,
     #[serde(default)]
     pub domain: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub import_workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,13 +115,6 @@ pub fn load_server_config(
     Ok(None)
 }
 
-/// Runtime allowlist. Keep historical logins in the store for their transcripts.
-pub(crate) struct Subscription {
-    pub imported: Option<serde_json::Value>,
-    pub domain: Option<String>,
-    pub import_workspace: Option<String>,
-}
-
 impl Engine {
     /// Reconcile the store against a declarative `nix3code.server.v1` config and switch
     /// Settings into read-only managed mode (`CatalogReply.managed = true`).
@@ -135,22 +126,11 @@ impl Engine {
             )));
         }
 
-        let mut workspaces = std::collections::HashSet::new();
         let mut labels = std::collections::HashSet::new();
         for a in &cfg.accounts {
             if !labels.insert((&a.provider, a.label.trim())) || a.label.trim() != a.label {
                 return Err(Error::Invalid(
                     "duplicate or noncanonical account label".into(),
-                ));
-            }
-            if let Some(identity) = &a.import_workspace
-                && (a.domain.is_none()
-                    || a.provider != "codex"
-                    || identity.trim().is_empty()
-                    || !workspaces.insert(identity))
-            {
-                return Err(Error::Invalid(
-                    "Codex imports require a named domain and unique workspace ID".into(),
                 ));
             }
         }
@@ -210,16 +190,9 @@ impl Engine {
                     }
                     existing.id.clone()
                 } else {
-                    self.add_account_for(&a.provider, &a.label, None, want_domain_id.as_deref())?
+                    self.add_account_for(&a.provider, &a.label, want_domain_id.as_deref())?
                 };
-                bindings.insert(
-                    id,
-                    Subscription {
-                        imported: None,
-                        domain: want_domain_id,
-                        import_workspace: a.import_workspace.clone(),
-                    },
-                );
+                bindings.insert(id, want_domain_id);
             }
         }
 
@@ -271,63 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn retired_machine_login_is_never_silently_reinterpreted() {
-        assert!(parse_server_config(br#"{"schema":"nix3code.server.v1","accounts":[{"provider":"codex","label":"old","machine_login":"workspace"}]}"#,Path::new("server.json")).is_err());
-    }
-
-    #[tokio::test]
-    async fn codex_import_is_bound_to_a_workspace_and_lost_on_restart() {
-        let tmp = Scratch::new();
-        let config: ServerConfigFile = serde_json::from_value(serde_json::json!({
-            "schema":"nix3code.server.v1","domains":[{"name":"oss","roots":[tmp.0]}],
-            "accounts":[{"provider":"codex","label":"temp","domain":"oss","import_workspace":"one"}]
-        }))
-        .unwrap();
-        let open = || {
-            let e = Engine::open_with_providers(
-                crate::Config {
-                    home: tmp.0.join("home"),
-                    claude: "false".into(),
-                    git: "git".into(),
-                    env: vec![],
-                    permission_mode: "default".into(),
-                    interrupt_grace: Duration::from_secs(1),
-                },
-                vec![Arc::new(nc_codex::CodexProvider::new("false".into()))],
-            )
-            .unwrap();
-            e.apply_declarative_config(&config).unwrap();
-            e
-        };
-        let e = open();
-        let a = e.shell().unwrap().accounts.remove(0);
-        let login = serde_json::json!({"auth_mode":"chatgpt","tokens":{"account_id":"one","access_token":"access","id_token":"id","refresh_token":"secret"}});
-        let watcher = e.watch_imports().unwrap();
-        crate::import::handoff(e.home(), &a.id, a.domain_id.as_ref().unwrap(), login)
-            .await
-            .unwrap();
-        watcher.abort();
-        watcher.await.ok();
-        let imported = |e: &Engine| {
-            e.inner.subscriptions.lock().unwrap().as_ref().unwrap()[&a.id]
-                .imported
-                .clone()
-        };
-        assert_eq!(imported(&e).unwrap()["tokens"]["refresh_token"], "");
-        assert!(
-            e.home()
-                .join("imports")
-                .read_dir()
-                .unwrap()
-                .next()
-                .is_none()
-        );
-        e.shutdown().await;
-        drop(e);
-        let restarted = open();
-        assert!(imported(&restarted).is_none());
-        assert!(!restarted.check_account(&a.id).await.unwrap().signed_in);
-        restarted.shutdown().await;
+    fn external_logins_are_rejected() {
+        for key in ["machine_login", "import_workspace"] {
+            let cfg = serde_json::json!({"schema":"nix3code.server.v1","accounts":[{"provider":"codex","label":"old",(key):"workspace"}]});
+            assert!(
+                parse_server_config(&serde_json::to_vec(&cfg).unwrap(), Path::new("server.json"))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -403,15 +327,7 @@ mod tests {
         let shell2 = engine.shell().unwrap();
         assert_eq!(shell2.seq, seq_before);
         let mut config = parsed.clone();
-        config.accounts[0].import_workspace = Some("system".into());
-        assert!(engine.apply_declarative_config(&config).is_err());
-        config.accounts[0].provider = "codex".into();
-        config.accounts[0].domain = None;
-        assert!(engine.apply_declarative_config(&config).is_err());
-        config.accounts[0].domain = Some("oss".into());
-        let mut duplicate = config.accounts[0].clone();
-        duplicate.label = "duplicate".into();
-        config.accounts.push(duplicate);
+        config.accounts.push(config.accounts[0].clone());
         assert!(engine.apply_declarative_config(&config).is_err());
         config.accounts.clear();
         engine.apply_declarative_config(&config).unwrap();

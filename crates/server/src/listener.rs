@@ -634,13 +634,13 @@ async fn run(
                 ));
             }
             let a: ops::AccountAdd = args(&cmd.body)?;
-            let id = e.add_account_for(
-                &a.provider,
-                &a.label,
-                a.config_dir.map(Into::into),
-                a.domain_id.as_deref(),
-            )?;
-            // An adopted directory may already be signed in; say so from the start.
+            if a.config_dir.is_some() {
+                return Err(Fail(
+                    ErrorCode::BadRequest,
+                    "Only nix3code-owned profiles are supported".into(),
+                ));
+            }
+            let id = e.add_account_for(&a.provider, &a.label, a.domain_id.as_deref())?;
             let _ = e.check_account(&id).await;
             ok(ops::Created { id })
         }

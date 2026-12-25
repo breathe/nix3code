@@ -32,7 +32,12 @@ struct DraftView: View {
                     modelMenu
                     PermissionModeMenu(mode: permissionMode, disabled: false) { permissionMode = $0 }
                 }
-                if let missing { Text(missing).font(.caption).foregroundStyle(.secondary) }
+                if let chosenAccount, !chosenAccount.signedIn {
+                    Button("Sign in to \(chosenAccount.name) on \(hostName)") { signingIn = true }
+                        .buttonStyle(.bordered)
+                } else if let missing {
+                    Text(missing).font(.caption).foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: 680)
             Spacer()
@@ -151,7 +156,7 @@ struct DraftView: View {
                 }
             }
             if !accounts.isEmpty { Divider() }
-            if let chosenAccount, !chosenAccount.signedIn, !chosenAccount.requiresImport {
+            if let chosenAccount, !chosenAccount.signedIn {
                 Button("Sign in to \(chosenAccount.name)…") { signingIn = true }
             }
             if host?.catalog?.managed != true { Button("Add a login…") { addingLogin = true } }
@@ -188,7 +193,6 @@ struct DraftView: View {
         guard let chosenAccount else {
             return accounts.isEmpty ? "Choose folders in one domain with an available subscription." : "Choose a subscription."
         }
-        if chosenAccount.requiresImport && !chosenAccount.signedIn { return "Import this Codex login on the server host." }
         if !chosenAccount.signedIn { return "\(chosenAccount.name) is signed out. Sign in from its menu." }
         if chosenModel == nil { return "Waiting for \(hostName) to say which models it has…" }
         return nil

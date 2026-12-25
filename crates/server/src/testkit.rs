@@ -44,3 +44,14 @@ pub fn git() -> std::path::PathBuf {
         .find(|p| p.is_file())
         .expect("git on PATH or in NIX3CODE_GIT")
 }
+
+/// Interactive Claude login for disposable example servers.
+pub async fn sign_in_example(engine: &crate::Engine) -> String {
+    let id = engine.add_account("recorder").unwrap();
+    let login = engine.login_start(&id).await.unwrap();
+    eprintln!("Sign in at {} and enter the code here", login.url);
+    let mut code = String::new();
+    std::io::stdin().read_line(&mut code).unwrap();
+    assert!(engine.login_finish(&id, &code).await.unwrap().signed_in);
+    id
+}

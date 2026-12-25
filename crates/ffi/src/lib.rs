@@ -224,14 +224,9 @@ impl Core {
         host_id: String,
         provider: String,
         label: String,
-        config_dir: Option<String>,
     ) -> Result<String> {
         let hub = self.hub.clone();
-        Ok(on_runtime(async move {
-            hub.add_account(&host_id, &provider, &label, config_dir.as_deref())
-                .await
-        })
-        .await?)
+        Ok(on_runtime(async move { hub.add_account(&host_id, &provider, &label).await }).await?)
     }
 
     pub async fn assign_account(
@@ -726,7 +721,6 @@ impl From<view::ProjectView> for ProjectView {
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct AccountView {
-    pub requires_import: bool,
     pub id: String,
     pub host_id: String,
     pub provider: String,
@@ -742,7 +736,6 @@ impl From<view::AccountView> for AccountView {
         AccountView {
             id: v.id,
             host_id: v.host_id,
-            requires_import: v.requires_import,
             provider: v.provider,
             label: v.label,
             name: v.name,

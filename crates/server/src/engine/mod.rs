@@ -365,7 +365,7 @@ struct Ended {
 pub(super) struct Inner {
     pub(super) cfg: Config,
     pub(super) providers: Vec<Arc<dyn Provider>>,
-    pub(crate) subscriptions: Mutex<Option<HashMap<String, crate::config_file::Subscription>>>,
+    pub(super) subscriptions: Mutex<Option<HashMap<String, Option<String>>>>,
     pub(super) store: Mutex<Store>,
     pub(crate) admission_views: Mutex<HashMap<String, crate::admissions::Snapshot>>,
     pub(crate) admission_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
@@ -564,7 +564,7 @@ impl Engine {
 
     /// End the turns a previous process left running, and continue them where allowed.
     pub async fn recover(&self) -> Result<()> {
-        // A crash during the provider handshake can leave an access token on
+        // A crash during a legacy import can leave an access token on
         // disk. Clean only our uniquely named scratch directories before resume.
         for entry in std::fs::read_dir(self.home())? {
             let entry = entry?;
@@ -710,12 +710,6 @@ impl Engine {
         let slots = self.inner.subscriptions.lock().unwrap();
         ops::CatalogReply {
             subscription_ids: slots.as_ref().map(|s| s.keys().cloned().collect()),
-            import_ids: slots
-                .iter()
-                .flat_map(|s| s.iter())
-                .filter(|(_, s)| s.import_workspace.is_some())
-                .map(|(id, _)| id.clone())
-                .collect(),
             host: hostname(),
             confinement: self.confinement_label().to_owned(),
             managed: self.is_managed(),

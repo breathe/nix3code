@@ -38,7 +38,6 @@ pub(super) async fn pump(
     _held: Vec<provable_trust::Acquired>,
     // Per-session MCP bridge credentials; dropping revokes the Biscuit token and removes the file.
     _mcp_guard: Option<super::McpSessionGuard>,
-    _profile: Option<super::accounts::MachineProfile>,
 ) {
     // Only a weak handle on the session, so dropping the engine still kills the process.
     let session = Arc::downgrade(&session);

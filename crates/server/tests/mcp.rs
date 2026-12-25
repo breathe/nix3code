@@ -205,12 +205,12 @@ async fn mcp_end_to_end_tools_domain_isolation_and_secret_privacy() {
     let acc_acme = w
         .server
         .engine
-        .add_account_for("claude", "acme", None, Some(&dom_acme))
+        .add_account_for("claude", "acme", Some(&dom_acme))
         .unwrap();
     let acc_oss = w
         .server
         .engine
-        .add_account_for("claude", "oss", None, Some(&dom_oss))
+        .add_account_for("claude", "oss", Some(&dom_oss))
         .unwrap();
     let pid_acme = w
         .server
@@ -570,7 +570,7 @@ async fn attenuated_agent_token_cannot_widen_escape_replay_or_survive_revocation
     let acc = w
         .server
         .engine
-        .add_account_for("claude", "personal", None, None)
+        .add_account_for("claude", "personal", None)
         .unwrap();
     let t1 = w
         .server
@@ -803,7 +803,7 @@ async fn mcp_bridge_binary_executes_signed_stdio_jsonrpc() {
     let acc = w
         .server
         .engine
-        .add_account_for("claude", "personal", None, None)
+        .add_account_for("claude", "personal", None)
         .unwrap();
     let tid = w
         .server
@@ -1032,7 +1032,7 @@ echo "export TRICK='\$(echo injected)'"
     let pid = server.engine.add_project(&proj, "repo").unwrap();
     let acc = server
         .engine
-        .add_account_for("claude", "personal", None, None)
+        .add_account_for("claude", "personal", None)
         .unwrap();
     let tid = server
         .engine
@@ -1356,15 +1356,15 @@ async fn mcp_stage1_thread_list_compact_read_and_bounded_thread_send() {
         .unwrap();
     let acc_claude = server
         .engine
-        .add_account_for("claude", "personal", None, Some(&dom_main))
+        .add_account_for("claude", "personal", Some(&dom_main))
         .unwrap();
     let acc_codex = server
         .engine
-        .add_account_for("codex", "personal", None, Some(&dom_main))
+        .add_account_for("codex", "personal", Some(&dom_main))
         .unwrap();
     let acc_other = server
         .engine
-        .add_account_for("claude", "other", None, Some(&dom_other))
+        .add_account_for("claude", "other", Some(&dom_other))
         .unwrap();
 
     let pid_a = server.engine.add_project(&root_a, "repo-a").unwrap();
@@ -1750,11 +1750,11 @@ async fn mcp_stage1_cross_provider_delegation_reactive_wakeup_status_and_cancel(
         .unwrap();
     let acc_claude = server
         .engine
-        .add_account_for("claude", "personal", None, Some(&dom))
+        .add_account_for("claude", "personal", Some(&dom))
         .unwrap();
     let acc_codex = server
         .engine
-        .add_account_for("codex", "personal", None, Some(&dom))
+        .add_account_for("codex", "personal", Some(&dom))
         .unwrap();
     let pid = server.engine.add_project(&repo, "nix3code").unwrap();
 
@@ -1780,7 +1780,7 @@ async fn mcp_stage1_cross_provider_delegation_reactive_wakeup_status_and_cancel(
 
     server
         .engine
-        .add_account_for("codex", "other", None, Some(&dom))
+        .add_account_for("codex", "other", Some(&dom))
         .unwrap();
     let (_, ambiguous) = post_mcp(
         addr, &grant.key, &grant.token, &parent_id,
@@ -2033,9 +2033,7 @@ async fn mcp_stage1_idempotency_persists_across_restart_and_races_and_summaries_
     let prompts1 = Arc::new(Mutex::new(Vec::new()));
     let engine1 = mk_engine(fake1.clone(), prompts1.clone());
     let pid = engine1.add_project(&repo, "repo").unwrap();
-    let acc = engine1
-        .add_account_for("claude", "personal", None, None)
-        .unwrap();
+    let acc = engine1.add_account_for("claude", "personal", None).unwrap();
     let t_caller = engine1
         .create_thread(&pid, &acc, "Caller", "haiku")
         .unwrap();
@@ -2153,7 +2151,7 @@ async fn requested_plan_review_returns_once_without_granting_reverse_send() {
     let dir = w.dir.join("repo");
     std::fs::create_dir_all(&dir).unwrap();
     let p = e.add_project(&dir, "repo").unwrap();
-    let a = e.add_account("test", None).unwrap();
+    let a = e.add_account("test").unwrap();
     let primary = e
         .create_thread_with_mode(&p, &a, "Primary", "haiku", &[], None, Some("auto"))
         .unwrap();

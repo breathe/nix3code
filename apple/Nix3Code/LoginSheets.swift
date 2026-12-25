@@ -89,7 +89,7 @@ struct AddLoginSheet: View {
 
     private func add() {
         Task {
-            guard let id = await model.addAccount(host: host, provider: activeProviderKind, label: label, configDir: nil) else { return }
+            guard let id = await model.addAccount(host: host, provider: activeProviderKind, label: label) else { return }
             added(id)
             signingIn = id
         }
@@ -154,7 +154,7 @@ struct SignInView: View {
                         .accessibilityIdentifier("signin.finish")
                 } else {
                     HStack(spacing: 8) {
-                        TextField("Code", text: $code, prompt: Text("Code from the page"))
+                        SecureField("Code", text: $code, prompt: Text("Code from the page"))
                             .textFieldStyle(.roundedBorder)
                             .noAutocapitalization()
                             .accessibilityIdentifier("signin.code")
@@ -200,8 +200,11 @@ struct SignInView: View {
     }
 
     private func finish() {
+        guard !working, let current = challenge else { return }
+        let submit = current.userCode != nil ? "" : code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard current.userCode != nil || !submit.isEmpty else { return }
+        code = ""
         working = true
-        let submit = challenge?.userCode != nil ? "" : code
         Task {
             let result = await model.finishSignIn(host: host, account: account, code: submit)
             working = false
