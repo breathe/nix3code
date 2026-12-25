@@ -20,10 +20,15 @@ use nc_server::tailnet::{BoxFuture, Identify};
 use nc_server::{Config, Engine, Launcher};
 use nc_trust::{Authority, FileKey, Peer, Signer, Verifier, unix_now};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const OWNER: &str = "me@example.com";
+
+// Shared gate machines can pause the whole fixture under load. Bound each
+// expected reply or event, even if unrelated frames keep arriving.
+const WIRE_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct FakeLauncher(Fake);
 impl Launcher for FakeLauncher {
@@ -171,8 +176,10 @@ impl Client {
             .send(Message::Text(serde_json::to_string(cmd).unwrap().into()))
             .await
             .unwrap();
+        let deadline = Instant::now() + WIRE_TIMEOUT;
+        let expected = format!("reply to {} (command {})", cmd.op, cmd.id);
         loop {
-            match self.frame().await {
+            match self.frame(deadline, &expected).await {
                 ServerFrame::Reply { id, ok } if id == cmd.id => return Ok(ok),
                 ServerFrame::Error { id, code, message } if id == cmd.id => {
                     return Err((code, message));
@@ -187,7 +194,7 @@ impl Client {
         self.send_raw(&cmd).await
     }
 
-    async fn frame(&mut self) -> ServerFrame {
+    async fn frame(&mut self, deadline: Instant, expected: &str) -> ServerFrame {
         let wait = async {
             loop {
                 match self.ws.next().await.expect("connection open").unwrap() {
@@ -196,13 +203,18 @@ impl Client {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), wait)
+        tokio::time::timeout_at(deadline, wait)
             .await
-            .expect("a frame")
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out after {WIRE_TIMEOUT:?} waiting for {expected}, {} buffered frames",
+                    self.pushed.len()
+                )
+            })
     }
 
     /// The next pushed event matching `pred`, from what was buffered or what comes next.
-    async fn event(&mut self, pred: impl Fn(&Event) -> bool) -> Event {
+    async fn event(&mut self, expected: &str, pred: impl Fn(&Event) -> bool) -> Event {
         let is = |f: &ServerFrame| matches!(f, ServerFrame::Event { event } if pred(&event.event));
         if let Some(i) = self.pushed.iter().position(is) {
             let ServerFrame::Event { event } = self.pushed.remove(i) else {
@@ -210,8 +222,9 @@ impl Client {
             };
             return event.event;
         }
+        let deadline = Instant::now() + WIRE_TIMEOUT;
         loop {
-            let f = self.frame().await;
+            let f = self.frame(deadline, expected).await;
             if is(&f) {
                 let ServerFrame::Event { event } = f else {
                     unreachable!()
@@ -318,8 +331,11 @@ async fn enroll_then_run_a_thread_with_an_approval() {
     )
     .await
     .unwrap();
-    let Event::RequestOpened { request_id, .. } =
-        c.event(|e| matches!(e, Event::RequestOpened { .. })).await
+    let Event::RequestOpened { request_id, .. } = c
+        .event("RequestOpened", |e| {
+            matches!(e, Event::RequestOpened { .. })
+        })
+        .await
     else {
         unreachable!()
     };
@@ -329,7 +345,8 @@ async fn enroll_then_run_a_thread_with_an_approval() {
     )
     .await
     .unwrap();
-    c.event(|e| matches!(e, Event::TurnEnded { .. })).await;
+    c.event("TurnEnded", |e| matches!(e, Event::TurnEnded { .. }))
+        .await;
 
     // Text streamed as deltas, and items reached the thread subscriber as events.
     let deltas: String = c
@@ -357,7 +374,8 @@ async fn the_shell_gets_thread_level_events_only() {
     let a = w.engine.add_account("a", None).unwrap();
     let t = w.engine.create_thread(&p, &a, "t", "haiku").unwrap();
     w.engine.send(&t, "hi").await.unwrap();
-    c.event(|e| matches!(e, Event::TurnEnded { .. })).await;
+    c.event("TurnEnded", |e| matches!(e, Event::TurnEnded { .. }))
+        .await;
     assert!(c.pushed.iter().any(|f| matches!(f, ServerFrame::Event { event } if matches!(event.event, Event::ThreadCreated { .. }))));
     assert!(
         !c.pushed.iter().any(|f| matches!(f, ServerFrame::Event { event } if matches!(event.event, Event::ItemStarted { .. } | Event::ItemTextAppended { .. }))),
@@ -591,15 +609,21 @@ async fn external_is_thread_bound_revocable_and_never_user_input() {
     body.as_object_mut().unwrap().remove("sender");
     let receipt = c.call("external.send", body.clone()).await.unwrap();
     assert_eq!(receipt, c.call("external.send", body).await.unwrap());
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let mut reads = 0;
+    let mut last = String::from("no response");
+    tokio::time::timeout(WIRE_TIMEOUT, async {
         loop {
             let page = c.call("external.read", scope.clone()).await.unwrap();
-            if page["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|i| i["text"] == "reviewed")
-            {
+            reads += 1;
+            // Keep content and credentials out of test failure logs.
+            let items = page["items"].as_array().unwrap();
+            last = format!(
+                "state={}, pending_requests={}, items={}",
+                page["state"].as_str().unwrap_or("unknown"),
+                page["pending_requests"].as_u64().unwrap(),
+                items.len()
+            );
+            if items.iter().any(|i| i["text"] == "reviewed") {
                 assert_eq!(page["items"][0]["sender"]["thread_id"], grant.id);
                 break;
             }
@@ -607,7 +631,14 @@ async fn external_is_thread_bound_revocable_and_never_user_input() {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out after {WIRE_TIMEOUT:?} waiting for external agent reply, \
+                completed_reads={reads}, {last}, \
+                provider_prompts={}",
+            fake.prompts().len()
+        )
+    });
     let prompts = fake.prompts();
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].contains("external agent") && prompts[0].contains("no user approval"));
