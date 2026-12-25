@@ -158,6 +158,7 @@ for one command, put the marker on its own first line, for example
 git diff -- flake.nix
 ```
 
+Repeat the marker for each repair attempt, as often as needed.
 Provable remembers shells for Git checkouts. With no remembered shell, use the provider's
 file editor. Nested processes inherit their parent's selection. Open terminals
 and running processes never switch shells.
@@ -165,6 +166,9 @@ and running processes never switch shells.
 The [bridge test](../crates/server/tests/mcp.rs) exercises real Bash and Zsh with
 a simulated evaluator. A local trial with real Nix added jq, broke the declaration,
 repaired it in the previous shell and verified the next command used the repair.
-Repeat through each live provider. Direct exec, shells that skip startup files,
+A live Claude trial exposed its shell snapshot wrapper hiding the marker.
+With the wrapper recognized, Claude used the same remembered shell twice in
+one turn, with an intentionally broken edit between attempts. The next ordinary
+command saw the repaired declaration. Repeat through Codex and Antigravity. Direct exec, shells that skip startup files,
 and harnesses that strip startup variables or restore a snapshot can miss this
 boundary. A wrapper that prepends text can also hide the repair marker.

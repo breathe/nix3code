@@ -908,6 +908,19 @@ async fn exercise_shell_refresh(proj: &std::path::Path, env: Vec<(String, String
             diagnostic.contains("bad declaration") && diagnostic.contains("# nc-last"),
             "{diagnostic}"
         );
+        // A marker quoted as data later in a command must not select recovery.
+        let wrapped = |payload: &str| {
+            format!(
+                "source /absent/shell-snapshots/snapshot-test.sh 2>/dev/null || true && eval '{payload}' < /dev/null"
+            )
+        };
+        let ordinary = wrapped("echo # nc-last\necho ran");
+        assert_eq!(run(&ordinary).await.unwrap().status.code(), Some(125));
+        // Claude wraps the submitted command. A partial repair can leave the
+        // declaration broken and still allow a second explicit attempt.
+        let partial = wrapped("# nc-last\necho $PROVABLE_SHELL; echo broken > flake.nix");
+        let out = run(&partial).await.unwrap();
+        assert_eq!(out.stdout, b"second\n");
         // A retry must try the broken declaration again, never silently use last.
         assert_eq!(run("echo ran").await.unwrap().status.code(), Some(125));
         let out = run("# nc-last\necho $PROVABLE_SHELL; echo fixed > flake.nix")

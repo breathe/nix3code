@@ -3,10 +3,18 @@
 case $- in *i*) return ;; esac
 [ -n "${BASH_EXECUTION_STRING:-${ZSH_EXECUTION_STRING:-}}" ] || return
 unset BASH_ENV ZDOTDIR
-case "${BASH_EXECUTION_STRING:-${ZSH_EXECUTION_STRING:-}}" in
+# Claude puts the command inside a quoted eval following its shell snapshot.
+# Inspect only the start of that payload. Never evaluate the wrapper here.
+_nc_command="${BASH_EXECUTION_STRING:-${ZSH_EXECUTION_STRING:-}}"
+case "$_nc_command" in
+    'source '*/shell-snapshots/snapshot-*" && eval '"*)
+        _nc_command=${_nc_command#*" && eval '"} ;;
+esac
+case "$_nc_command" in
     '# nc-last'$'\n'*) _nc_mode=last ;;
     *) _nc_mode=current ;;
 esac
+unset _nc_command
 # NC_CLEAR
 _nc_done=
 while IFS= read -r -d '' _nc_entry; do

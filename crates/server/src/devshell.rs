@@ -152,8 +152,15 @@ impl DevShellResolver {
                 .split("\nprovable: to repair it in the shell that last loaded")
                 .next()
                 .unwrap_or(&error);
+            // Nix puts the actionable source location after the invocation
+            // and evaluation trace. Keep the end when space is limited.
+            let reason = reason
+                .rsplit_once("\nerror:")
+                .map_or(reason, |(_, detail)| detail);
+            let skip = reason.chars().count().saturating_sub(1600);
             return Err(reason
                 .chars()
+                .skip(skip)
                 .filter(|c| !c.is_control() || *c == '\n')
                 .take(1600)
                 .collect());
