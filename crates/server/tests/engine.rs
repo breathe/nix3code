@@ -852,9 +852,26 @@ async fn a_login_runs_only_in_its_own_domains_directories() {
         .unwrap();
     until(&mut rx, "the turn to end", turn_ended).await;
 
+    // A second subscription in the same domain can interact with the first.
+    let second = e.add_account_in("second", None, Some(&oss)).unwrap();
+    let project = e.thread(&thread).unwrap().unwrap().thread.project_id;
+    let peer = e.create_thread(&project, &second, "peer", "haiku").unwrap();
+    assert!(e.read_thread_for_agent(&thread, &peer).is_ok());
     // Moving the login out stops its thread, though its session is still up.
     e.assign_account(&mine, None).unwrap();
     assert!(e.send(&thread, "again").await.is_err());
+    assert!(e.read_thread_for_agent(&thread, &peer).is_err());
+    assert!(e.read_thread_for_agent(&peer, &thread).is_err());
+    assert!(
+        e.list_threads_in_domain(&thread, None, None, false, 10)
+            .is_err()
+    );
+    assert!(
+        e.list_threads_in_domain(&peer, None, None, false, 10)
+            .unwrap()
+            .iter()
+            .all(|t| t.id != thread)
+    );
 
     // Replacing a domain keeps its id and its logins.
     let same = e

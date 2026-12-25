@@ -163,7 +163,7 @@ flowchart LR
 
 ## Daily-driver capabilities
 
-- **Multi-provider accounts & turns.** Multiple named logins per provider (`Claude (work)`,
+- **Multi-provider accounts & turns.** Multiple [named subscriptions](subscriptions.md) per provider (`Claude (work)`,
   `Antigravity (personal)`), interactive browser-code sign-in from any client, per-provider
   model selection, permission/interaction modes, structured questions (`AskUserQuestion`),
   live turn steering, editable/reorderable message queues, and attachments.

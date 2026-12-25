@@ -125,11 +125,15 @@ pub fn is_sign_in_required(err: &Error) -> bool {
 pub struct AntigravityProvider {
     /// Absolute path to the pinned `agy` binary.
     agy: PathBuf,
+    machine_home: Option<PathBuf>,
 }
 
 impl AntigravityProvider {
     pub fn new(agy: PathBuf) -> Self {
-        Self { agy }
+        Self {
+            agy,
+            machine_home: None,
+        }
     }
 
     fn spawn_acp(
@@ -147,8 +151,18 @@ impl AntigravityProvider {
         );
         let args = acp_args(config_dir, add_dirs, false);
         let mut cmd = build_command(confinement, &self.agy, &args)?;
+        let mut child = child_env(env, config_dir);
+        if let Some(home) = &self.machine_home {
+            child.retain(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "HOME" | "SSH_CONNECTION" | "AGY_ACP_FORCE_FILE_STORAGE" | "GEMINI_HOME"
+                )
+            });
+            child.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        }
         cmd.env_clear()
-            .envs(child_env(env, config_dir))
+            .envs(child)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -199,6 +213,18 @@ pub fn default_models() -> Vec<ModelInfo> {
 }
 
 impl Provider for AntigravityProvider {
+    fn machine_login(&self, home: &Path, _: &Path, identity: &str) -> Result<Arc<dyn Provider>> {
+        if identity != "system" || !cfg!(target_os = "macos") {
+            return Err(Error::Refused(
+                "Antigravity machine login requires the macOS system account".into(),
+            ));
+        }
+        Ok(Arc::new(Self {
+            agy: self.agy.clone(),
+            machine_home: Some(home.to_owned()),
+        }))
+    }
+
     fn kind(&self) -> &'static str {
         "antigravity"
     }

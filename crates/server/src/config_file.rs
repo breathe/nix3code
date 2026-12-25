@@ -30,6 +30,8 @@ pub struct DeclaredAccount {
     pub label: String,
     #[serde(default)]
     pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_login: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +116,12 @@ pub fn load_server_config(
     Ok(None)
 }
 
+/// Runtime allowlist. Keep historical logins in the store for their transcripts.
+pub(crate) struct Subscription {
+    pub domain: Option<String>,
+    pub machine_login: Option<String>,
+}
+
 impl Engine {
     /// Reconcile the store against a declarative `nix3code.server.v1` config and switch
     /// Settings into read-only managed mode (`CatalogReply.managed = true`).
@@ -125,6 +133,30 @@ impl Engine {
             )));
         }
 
+        let mut machines = std::collections::HashSet::new();
+        let mut labels = std::collections::HashSet::new();
+        for a in &cfg.accounts {
+            if !labels.insert((&a.provider, a.label.trim())) || a.label.trim() != a.label {
+                return Err(Error::Invalid(
+                    "duplicate or noncanonical account label".into(),
+                ));
+            }
+            if let Some(identity) = &a.machine_login
+                && (a.domain.is_none()
+                    || !machines.insert(&a.provider)
+                    || !match a.provider.as_str() {
+                        "antigravity" => identity == "system" && cfg!(target_os = "macos"),
+                        "codex" => !identity.trim().is_empty(),
+                        _ => false,
+                    })
+            {
+                return Err(Error::Invalid(
+                    "one machine login per provider requires a named domain and valid identity"
+                        .into(),
+                ));
+            }
+        }
+        let mut bindings = std::collections::HashMap::new();
         // 1. Reconcile domains (creating or updating by name).
         let mut domain_ids: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
@@ -170,7 +202,7 @@ impl Engine {
                     None => None,
                 };
 
-                if let Some(existing) = shell
+                let id = if let Some(existing) = shell
                     .accounts
                     .iter()
                     .find(|x| x.provider == a.provider && x.label == a.label)
@@ -178,9 +210,17 @@ impl Engine {
                     if existing.domain_id != want_domain_id {
                         self.assign_account(&existing.id, want_domain_id.as_deref())?;
                     }
+                    existing.id.clone()
                 } else {
-                    self.add_account_for(&a.provider, &a.label, None, want_domain_id.as_deref())?;
-                }
+                    self.add_account_for(&a.provider, &a.label, None, want_domain_id.as_deref())?
+                };
+                bindings.insert(
+                    id,
+                    Subscription {
+                        domain: want_domain_id,
+                        machine_login: a.machine_login.clone(),
+                    },
+                );
             }
         }
 
@@ -205,6 +245,7 @@ impl Engine {
             }
         }
 
+        *self.inner.subscriptions.lock().unwrap() = Some(bindings);
         self.set_managed(true);
         Ok(())
     }
@@ -302,5 +343,35 @@ mod tests {
         engine.apply_declarative_config(&parsed).unwrap();
         let shell2 = engine.shell().unwrap();
         assert_eq!(shell2.seq, seq_before);
+        let mut config = parsed.clone();
+        config.accounts[0].machine_login = Some("system".into());
+        assert!(engine.apply_declarative_config(&config).is_err());
+        config.accounts[0].provider = "codex".into();
+        config.accounts[0].domain = None;
+        assert!(engine.apply_declarative_config(&config).is_err());
+        config.accounts[0].domain = Some("oss".into());
+        let mut duplicate = config.accounts[0].clone();
+        duplicate.label = "duplicate".into();
+        config.accounts.push(duplicate);
+        assert!(engine.apply_declarative_config(&config).is_err());
+        config.accounts.clear();
+        engine.apply_declarative_config(&config).unwrap();
+        assert!(engine.execution_shell().unwrap().accounts.is_empty());
+        assert!(
+            engine
+                .create_thread(
+                    &shell1.projects[0].id,
+                    &shell1.accounts[0].id,
+                    "removed",
+                    "haiku"
+                )
+                .is_err()
+        );
+        assert_eq!(engine.shell().unwrap().accounts.len(), 1);
+        engine.apply_declarative_config(&parsed).unwrap();
+        assert_eq!(
+            engine.execution_shell().unwrap().accounts[0].id,
+            shell1.accounts[0].id
+        );
     }
 }

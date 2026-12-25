@@ -169,6 +169,13 @@ repaired it in the previous shell and verified the next command used the repair.
 A live Claude trial exposed its shell snapshot wrapper hiding the marker.
 With the wrapper recognized, Claude used the same remembered shell twice in
 one turn, with an intentionally broken edit between attempts. The next ordinary
-command saw the repaired declaration. Repeat through Codex and Antigravity. Direct exec, shells that skip startup files,
+command saw the repaired declaration. Codex restored its old shell snapshot
+after startup, so managed shells disable that feature. Live macOS trials with
+Claude, Codex and Antigravity all observed the new declaration, blocked both
+broken versions, used the previous shell twice and saw the repaired version.
+These trials used disposable Git repositories with the real pinned CLIs and
+approved only the expected probe commands.
+
+Direct exec, shells that skip startup files,
 and harnesses that strip startup variables or restore a snapshot can miss this
 boundary. A wrapper that prepends text can also hide the repair marker.

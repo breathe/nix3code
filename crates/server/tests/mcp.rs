@@ -1778,6 +1778,19 @@ async fn mcp_stage1_cross_provider_delegation_reactive_wakeup_status_and_cancel(
         .mint_agent_run(&parent_id, Duration::from_secs(60))
         .unwrap();
 
+    server
+        .engine
+        .add_account_for("codex", "other", None, Some(&dom))
+        .unwrap();
+    let (_, ambiguous) = post_mcp(
+        addr, &grant.key, &grant.token, &parent_id,
+        json!({
+        "jsonrpc":"2.0","id":0,"method":"tools/call",
+        "params":{"name":"delegate_task","arguments":{"task":"Choose explicitly","provider":"codex"}}
+        }),
+    ).await;
+    assert_eq!(ambiguous["result"]["isError"], true);
+    assert!(ambiguous["result"].to_string().contains(&acc_codex));
     // 1. Cross-provider delegate_task: Claude parent delegates to Codex child in same domain.
     codex_fake.script(vec![Step::Text("Audit complete: 0 blockers.".into())]);
     claude_fake.script(vec![Step::Text("Thanks for the audit!".into())]);
@@ -1795,7 +1808,8 @@ async fn mcp_stage1_cross_provider_delegation_reactive_wakeup_status_and_cancel(
                 "arguments": {
                     "task": "Audit Stage 1 MCP security.",
                     "title": "Codex Security Audit",
-                    "provider": "codex"
+                    "provider": "codex",
+                    "account_id": acc_codex
                 }
             }
         }),
@@ -1922,7 +1936,8 @@ async fn mcp_stage1_cross_provider_delegation_reactive_wakeup_status_and_cancel(
                 "arguments": {
                     "task": "Long running task",
                     "title": "Cancelable Child",
-                    "provider": "codex"
+                    "provider": "codex",
+                    "account_id": acc_codex
                 }
             }
         }),

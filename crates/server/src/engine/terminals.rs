@@ -152,12 +152,13 @@ impl Engine {
             )));
         }
 
-        let shell_snap = self.shell()?;
+        let shell_snap = self.execution_shell()?;
         let (cwd, domain) = match (thread_id, path) {
             (Some(tid), None) => {
                 let detail = self
                     .thread(tid)?
                     .ok_or_else(|| Error::NotFound(format!("thread {tid}")))?;
+                super::agent_tools::thread_domain_id(&shell_snap, &detail.thread)?;
                 let project = self.project_of(&detail.thread)?;
                 let dir = workdir(&shell_snap, &detail.thread)?;
                 let dom = shell_snap.domain_of(&project.path).cloned();

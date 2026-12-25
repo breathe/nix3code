@@ -365,6 +365,7 @@ struct Ended {
 pub(super) struct Inner {
     pub(super) cfg: Config,
     pub(super) providers: Vec<Arc<dyn Provider>>,
+    pub(crate) subscriptions: Mutex<Option<HashMap<String, crate::config_file::Subscription>>>,
     pub(super) store: Mutex<Store>,
     pub(crate) admission_views: Mutex<HashMap<String, crate::admissions::Snapshot>>,
     pub(crate) admission_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
@@ -456,6 +457,7 @@ impl Engine {
             inner: Arc::new(Inner {
                 cfg,
                 providers,
+                subscriptions: Mutex::default(),
                 store: Mutex::new(store),
                 admission_views: Mutex::default(),
                 admission_cancels: Mutex::default(),
@@ -562,6 +564,20 @@ impl Engine {
 
     /// End the turns a previous process left running, and continue them where allowed.
     pub async fn recover(&self) -> Result<()> {
+        // A crash during the provider handshake can leave an access token on
+        // disk. Clean only our uniquely named scratch directories before resume.
+        for entry in std::fs::read_dir(self.home())? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("machine-login-"))
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
         // A graceful shutdown (an update, a dev restart) doesn't count toward the crash cap.
         let marker = self.inner.cfg.home.join(CLEAN_SHUTDOWN);
         let cause = if std::fs::remove_file(&marker).is_ok() {

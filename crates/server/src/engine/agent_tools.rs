@@ -117,9 +117,28 @@ fn check_permission_bound(
     Ok(())
 }
 
-fn thread_domain_id<'a>(shell: &'a Shell, project_id: &str) -> Option<&'a str> {
-    let project = shell.projects.iter().find(|p| p.id == project_id)?;
-    shell.domain_of(&project.path).map(|d| d.id.as_str())
+// Re-check both ends on every interaction. A project alone cannot authorize
+// a session whose subscription has since left the domain.
+pub(super) fn thread_domain_id<'a>(
+    shell: &'a Shell,
+    thread: &'a Thread,
+) -> Result<Option<&'a str>> {
+    let account = shell
+        .accounts
+        .iter()
+        .find(|a| a.id == thread.account_id)
+        .ok_or_else(|| Error::NotFound(format!("account {}", thread.account_id)))?;
+    let project = shell
+        .projects
+        .iter()
+        .find(|p| p.id == thread.project_id)
+        .ok_or_else(|| Error::NotFound(format!("project {}", thread.project_id)))?;
+    Ok(Engine::same_domain(
+        shell,
+        account,
+        std::iter::once(project.path.as_str()).chain(thread.add_dirs.iter().map(String::as_str)),
+    )?
+    .map(|d| d.id.as_str()))
 }
 
 fn thread_roots<'a>(shell: &'a Shell, thread: &'a Thread) -> Result<Vec<&'a Path>> {
@@ -170,8 +189,8 @@ fn send_pair<'a>(
         .find(|t| t.id == target_thread_id)
         .ok_or_else(|| Error::NotFound(format!("thread {target_thread_id}")))?;
 
-    let caller_domain = thread_domain_id(shell, &caller.project_id);
-    let target_domain = thread_domain_id(shell, &target.project_id);
+    let caller_domain = thread_domain_id(shell, caller)?;
+    let target_domain = thread_domain_id(shell, target)?;
     if caller_domain != target_domain {
         return Err(Error::Invalid(format!(
             "thread {target_thread_id} belongs to another authorization domain"
@@ -356,7 +375,7 @@ impl Inner {
             return Ok(None);
         }
         if let Some((recipient, delivery)) = store.review_recipient(thread_id, turn_id)? {
-            let shell = store.shell()?;
+            let shell = self.restrict_subscriptions(store.shell()?);
             // A refused return retires the binding without blocking TurnEnded.
             let allowed = review_pair(&shell, &recipient, thread_id)
                 .and_then(|_| self.check_wakeup_budget(thread_id, &recipient));
@@ -448,18 +467,18 @@ impl Engine {
         include_archived: bool,
         limit: usize,
     ) -> Result<Vec<ThreadListEntry>> {
-        let shell = self.shell()?;
+        let shell = self.execution_shell()?;
         let caller = shell
             .threads
             .iter()
             .find(|t| t.id == caller_thread_id)
             .ok_or_else(|| Error::NotFound(format!("thread {caller_thread_id}")))?;
-        let caller_domain = thread_domain_id(&shell, &caller.project_id);
+        let caller_domain = thread_domain_id(&shell, caller)?;
 
         let entries = shell
             .threads
             .iter()
-            .filter(|t| thread_domain_id(&shell, &t.project_id) == caller_domain)
+            .filter(|t| thread_domain_id(&shell, t).is_ok_and(|domain| domain == caller_domain))
             .filter(|t| include_archived || !t.archived)
             .filter(|t| project_id.is_none_or(|p| t.project_id == p))
             .filter(|t| parent_thread_id.is_none_or(|p| t.parent_thread_id.as_deref() == Some(p)))
@@ -497,13 +516,13 @@ impl Engine {
         query: &str,
         limit: usize,
     ) -> Result<Vec<ThreadSearchHit>> {
-        let shell = self.shell()?;
+        let shell = self.execution_shell()?;
         let caller = shell
             .threads
             .iter()
             .find(|t| t.id == caller_thread_id)
             .ok_or_else(|| Error::NotFound(format!("thread {caller_thread_id}")))?;
-        let caller_domain = thread_domain_id(&shell, &caller.project_id);
+        let caller_domain = thread_domain_id(&shell, caller)?;
 
         // Fetch extra candidates so domain filtering doesn't starve the requested limit.
         let fetch = limit.clamp(1, 50).saturating_mul(4).min(100);
@@ -515,7 +534,15 @@ impl Engine {
             .search_threads(query, fetch)?;
         let filtered = hits
             .into_iter()
-            .filter(|hit| thread_domain_id(&shell, &hit.project_id) == caller_domain)
+            .filter(|hit| {
+                shell
+                    .threads
+                    .iter()
+                    .find(|t| t.id == hit.thread_id)
+                    .is_some_and(|t| {
+                        thread_domain_id(&shell, t).is_ok_and(|domain| domain == caller_domain)
+                    })
+            })
             .take(limit.clamp(1, 50))
             .collect();
         Ok(filtered)
@@ -528,7 +555,7 @@ impl Engine {
         caller_thread_id: &str,
         target_thread_id: &str,
     ) -> Result<ThreadDetail> {
-        let shell = self.shell()?;
+        let shell = self.execution_shell()?;
         let caller = shell
             .threads
             .iter()
@@ -539,9 +566,7 @@ impl Engine {
             .iter()
             .find(|t| t.id == target_thread_id)
             .ok_or_else(|| Error::NotFound(format!("thread {target_thread_id}")))?;
-        if thread_domain_id(&shell, &caller.project_id)
-            != thread_domain_id(&shell, &target.project_id)
-        {
+        if thread_domain_id(&shell, caller)? != thread_domain_id(&shell, target)? {
             return Err(Error::Invalid(format!(
                 "thread {target_thread_id} belongs to another authorization domain"
             )));
@@ -566,7 +591,7 @@ impl Engine {
             ));
         }
         let mut store = self.inner.store.lock().unwrap();
-        let shell = store.shell()?;
+        let shell = self.inner.restrict_subscriptions(store.shell()?);
         let (caller, target) = review_pair(&shell, caller_id, target_id)?;
         if let Some((id, delivery, review)) =
             store.get_send_receipt(caller_id, target_id, request_id)?
@@ -737,7 +762,7 @@ impl Engine {
         mode: &str,
         request_id: Option<&str>,
     ) -> Result<SendReceipt> {
-        let shell = self.shell()?;
+        let shell = self.execution_shell()?;
         let (caller, target) = send_pair(&shell, caller_thread_id, target_thread_id)?;
         let sender = Some(Sender::Agent {
             thread_id: caller.id.clone(),
@@ -807,13 +832,13 @@ impl Engine {
                 "delegate_task requires a non-empty task".into(),
             ));
         }
-        let shell = self.shell()?;
+        let shell = self.execution_shell()?;
         let parent_detail = self
             .thread(parent_thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {parent_thread_id}")))?;
         let parent = &parent_detail.thread;
         let project = self.project_of(parent)?;
-        let parent_domain = thread_domain_id(&shell, &parent.project_id);
+        let parent_domain = thread_domain_id(&shell, parent)?;
         let parent_provider = account_provider(&shell, &parent.account_id)?;
 
         // Resolve target account within the same authorization domain.
@@ -823,6 +848,11 @@ impl Engine {
                 .iter()
                 .find(|a| a.id == acc_id)
                 .ok_or_else(|| Error::NotFound(format!("account {acc_id}")))?;
+            if req.provider.is_some_and(|kind| kind != acc.provider) {
+                return Err(Error::Invalid(
+                    "account_id does not match requested provider".into(),
+                ));
+            }
             if acc.domain_id.as_deref() != parent_domain {
                 return Err(Error::Invalid(format!(
                     "account {acc_id} belongs to another authorization domain"
@@ -836,12 +866,27 @@ impl Engine {
                 .iter()
                 .filter(|a| a.provider == prov_kind && a.domain_id.as_deref() == parent_domain)
                 .collect();
-            candidates.sort_by_key(|a| if a.signed_in == Some(true) { 0 } else { 1 });
-            candidates.into_iter().next().ok_or_else(|| {
-                Error::NotFound(format!(
-                    "no {prov_kind} account configured in this authorization domain"
-                ))
-            })?
+            if candidates.iter().any(|a| a.signed_in == Some(true)) {
+                candidates.retain(|a| a.signed_in == Some(true));
+            }
+            match candidates.as_slice() {
+                [] => {
+                    return Err(Error::NotFound(format!(
+                        "no {prov_kind} account configured in this authorization domain"
+                    )));
+                }
+                [only] => *only,
+                _ => {
+                    let choices: Vec<_> = candidates
+                        .iter()
+                        .map(|a| serde_json::json!({"account_id":a.id,"label":a.label}))
+                        .collect();
+                    return Err(Error::Invalid(format!(
+                        "multiple {prov_kind} accounts in this domain; specify account_id from {}",
+                        serde_json::Value::Array(choices)
+                    )));
+                }
+            }
         } else {
             shell
                 .accounts
@@ -968,9 +1013,7 @@ impl Engine {
         caller_thread_id: &str,
         child_thread_id: &str,
     ) -> Result<bool> {
-        let detail = self
-            .thread(child_thread_id)?
-            .ok_or_else(|| Error::NotFound(format!("thread {child_thread_id}")))?;
+        let detail = self.read_thread_for_agent(caller_thread_id, child_thread_id)?;
         if detail.thread.parent_thread_id.as_deref() != Some(caller_thread_id) {
             return Err(Error::Invalid(format!(
                 "thread {child_thread_id} is not a child of {caller_thread_id}"

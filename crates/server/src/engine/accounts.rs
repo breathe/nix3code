@@ -6,7 +6,87 @@ use nc_protocol::{Event, Shell, wire::ops};
 
 use super::{AUTH_TIMEOUT, Engine, Error, Result, new_id};
 
+pub(super) struct MachineProfile(pub PathBuf);
+
+impl Drop for MachineProfile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) struct Login {
+    pub provider: std::sync::Arc<dyn nc_agent::Provider>,
+    pub dir: PathBuf,
+    pub profile: Option<MachineProfile>,
+}
+
+impl super::Inner {
+    pub(super) fn restrict_subscriptions(&self, mut shell: Shell) -> Shell {
+        if let Some(slots) = self.subscriptions.lock().unwrap().as_ref() {
+            shell
+                .accounts
+                .retain(|a| slots.get(&a.id).is_some_and(|s| s.domain == a.domain_id));
+        }
+        shell
+    }
+}
+
 impl Engine {
+    pub(crate) fn execution_shell(&self) -> Result<Shell> {
+        Ok(self.inner.restrict_subscriptions(self.shell()?))
+    }
+
+    fn machine_binding(&self, account: &nc_protocol::Account) -> Result<Option<String>> {
+        let bindings = self.inner.subscriptions.lock().unwrap();
+        let Some(slots) = bindings.as_ref() else {
+            return Ok(None);
+        };
+        let slot = slots
+            .get(&account.id)
+            .filter(|s| s.domain == account.domain_id)
+            .ok_or_else(|| Error::Invalid("subscription is not allowed in this domain".into()))?;
+        Ok(slot.machine_login.clone())
+    }
+
+    pub(super) fn provider_login(&self, account: &nc_protocol::Account) -> Result<Login> {
+        let provider = self.inner.provider(&account.provider)?;
+        let Some(identity) = self.machine_binding(account)? else {
+            return Ok(Login {
+                provider,
+                dir: account.config_dir.clone().into(),
+                profile: None,
+            });
+        };
+        if account.domain_id.is_none()
+            || *self.inner.confinement_mode.lock().unwrap() != super::ConfinementMode::Required
+        {
+            return Err(Error::Invalid(
+                "machine login requires confinement and its declared domain".into(),
+            ));
+        }
+        let home = self
+            .inner
+            .cfg
+            .env
+            .iter()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| Path::new(v))
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| Error::Invalid("missing host HOME".into()))?;
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = self.home().join(format!("machine-login-{}", new_id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let profile = MachineProfile(dir.clone());
+        let provider = provider
+            .machine_login(home, &dir, &identity)
+            .map_err(|e| Error::Provider(e.to_string()))?;
+        Ok(Login {
+            provider,
+            dir,
+            profile: Some(profile),
+        })
+    }
+
     /// Add a Claude account. Its directory defaults to `<home>/accounts/<id>`; an existing one
     /// (already signed in) can be adopted instead.
     pub fn add_account(&self, label: &str, config_dir: Option<PathBuf>) -> Result<String> {
@@ -231,10 +311,10 @@ impl Engine {
             signed_in: account.signed_in.unwrap_or(false),
             email: account.email.clone(),
         };
-        let prov = self.inner.provider(&account.provider)?;
-        let dir = Path::new(&account.config_dir);
-        let Some(status) = prov
-            .check_auth(dir, &self.inner.cfg.env)
+        let login = self.provider_login(&account)?;
+        let Some(status) = login
+            .provider
+            .check_auth(&login.dir, &self.inner.cfg.env)
             .await
             .map_err(|e| Error::Provider(e.to_string()))?
         else {
@@ -256,7 +336,9 @@ impl Engine {
 
     /// Check every login, in the background (at start).
     pub fn check_accounts(&self) {
-        let Ok(shell) = self.shell() else { return };
+        let Ok(shell) = self.execution_shell() else {
+            return;
+        };
         for account in shell.accounts {
             let engine = self.clone();
             tokio::spawn(async move {
@@ -273,6 +355,12 @@ impl Engine {
         let account = self.account(id)?;
         let prov = self.inner.provider(&account.provider)?;
         let dir = Path::new(&account.config_dir);
+        if self.machine_binding(&account)?.is_some() {
+            return Err(Error::Invalid(
+                "this slot uses the machine login; sign in through a separate isolated account"
+                    .into(),
+            ));
+        }
         let handle = prov
             .start_login(dir, &self.inner.cfg.env)
             .await

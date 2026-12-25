@@ -193,6 +193,15 @@ pub fn build_session_policy(
     // 3. Protect nix3code server state (`state.sqlite`, `root.key`, sibling accounts), re-allowing
     //    only this session's account config dir and isolated Cargo target directory.
     policy.private_dirs.push(server_home.to_path_buf());
+    // Machine sessions use fresh profiles. Keep native CLI state out of the sandbox.
+    if let Some(home) = env_nonempty(host_env, "HOME") {
+        for name in [".codex", ".gemini", ".claude"] {
+            let native = Path::new(home).join(name);
+            if native.is_dir() && !account_config_dir.starts_with(&native) {
+                policy.private_dirs.push(native);
+            }
+        }
+    }
     for name in ["shims", "clis"] {
         let path = server_home.join(name);
         if path.exists() {

@@ -298,7 +298,7 @@ impl Engine {
         if let Some(m) = permission_mode {
             validate_permission_mode(m)?;
         }
-        let shell = self.shell()?;
+        let shell = self.execution_shell()?;
         if !shell.projects.iter().any(|p| p.id == project_id) {
             return Err(Error::NotFound(format!("project {project_id}")));
         }
@@ -1001,12 +1001,13 @@ impl Engine {
         id: &str,
         last: bool,
     ) -> std::result::Result<Vec<(String, String)>, String> {
-        let shell = self.shell().map_err(|e| e.to_string())?;
+        let shell = self.execution_shell().map_err(|e| e.to_string())?;
         let thread = shell
             .threads
             .iter()
             .find(|t| t.id == id)
             .ok_or("unknown thread")?;
+        super::agent_tools::thread_domain_id(&shell, thread).map_err(|e| e.to_string())?;
         let cwd = workdir(&shell, thread)
             .and_then(|path| Ok(path.canonicalize()?))
             .map_err(|e| e.to_string())?;
@@ -1019,7 +1020,7 @@ impl Engine {
     /// The thread's live session, starting (or resuming) one if needed.
     async fn ensure_session(&self, detail: &ThreadDetail) -> Result<(Arc<dyn AgentSession>, bool)> {
         let thread = &detail.thread;
-        let shell = self.shell()?;
+        let shell = self.execution_shell()?;
         let project = shell
             .projects
             .iter()
@@ -1030,7 +1031,7 @@ impl Engine {
             .iter()
             .find(|a| a.id == thread.account_id)
             .ok_or_else(|| Error::NotFound(format!("account {}", thread.account_id)))?;
-        let prov = self.inner.provider(&account.provider)?;
+
         // Checked at every turn: a login or a directory may have changed domain since the
         // thread was made, and a session already running does not excuse it.
         let domain = Self::same_domain(
@@ -1082,7 +1083,11 @@ impl Engine {
             tracing::info!(thread = %thread.id, domain = %domain.name, ?given, ?missing, "the agent's authorities");
         }
         let add_dirs: Vec<PathBuf> = thread.add_dirs.iter().map(PathBuf::from).collect();
-        let account_config_dir = PathBuf::from(&account.config_dir);
+        let super::accounts::Login {
+            provider: prov,
+            dir: account_config_dir,
+            profile,
+        } = self.provider_login(account)?;
         let bwrap = self.inner.bwrap.lock().unwrap().clone();
         let (mut policy, cargo_target_dir) = crate::confinement::build_session_policy(
             &self.inner.cfg.home,
@@ -1218,6 +1223,16 @@ impl Engine {
             r => r,
         };
         let (session, events) = started.map_err(|e| Error::Provider(e.to_string()))?;
+        // A machine Codex session has loaded the access token. Remove the
+        // temporary file before the first user turn can execute any tools.
+        if let Some(profile) = &profile
+            && account.provider == "codex"
+            && let Err(e) = std::fs::remove_file(profile.0.join("auth.json"))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            session.close().await;
+            return Err(e.into());
+        }
         self.inner
             .runs
             .lock()
@@ -1235,6 +1250,7 @@ impl Engine {
             events,
             held,
             mcp_guard,
+            profile,
         ));
         Ok((session, devshell.error.is_some()))
     }
