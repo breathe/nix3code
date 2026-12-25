@@ -22,7 +22,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Environment keys stripped before launching `codex` so ambient credentials or user config
 /// cannot leak across isolated account directories.
-const STRIPPED_ENV: &[&str] = &[
+pub const STRIPPED_ENV: &[&str] = &[
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
     "OPENAI_ORG_ID",

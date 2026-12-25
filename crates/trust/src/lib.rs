@@ -83,6 +83,7 @@ pub const OPERATIONS: &[&str] = &[
     "evidence.change",
     "evidence.detail",
     "mcp.initialize",
+    "mcp.shell.refresh",
     "mcp.thread.list",
     "mcp.thread.read",
     "mcp.thread.search",
@@ -104,6 +105,7 @@ pub const OPERATIONS: &[&str] = &[
 /// Never includes destructive, admin, account, domain, or raw terminal operations.
 pub const AGENT_OPERATIONS: &[&str] = &[
     "mcp.initialize",
+    "mcp.shell.refresh",
     "mcp.thread.list",
     "mcp.thread.read",
     "mcp.thread.search",

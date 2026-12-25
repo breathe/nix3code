@@ -103,6 +103,7 @@ fn tool_result(payload: Value, is_error: bool) -> Value {
 
 fn mcp_operation_for(method: &str, params: &Value) -> Result<&'static str, String> {
     match method {
+        "shell/refresh" => Ok("mcp.shell.refresh"),
         "initialize" | "notifications/initialized" | "tools/list" => Ok("mcp.initialize"),
         "tools/call" => {
             let name = params["name"]
@@ -216,6 +217,18 @@ pub(crate) async fn handle(
     }
 
     match req.method.as_str() {
+        "shell/refresh" => {
+            let Some(thread) = caller_thread else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            let Some(last) = req.params["last"].as_bool() else {
+                return rpc_err(id, -32602, "missing last");
+            };
+            match server.engine.command_shell(&thread, last).await {
+                Ok(vars) => rpc_ok(id, json!(vars)),
+                Err(msg) => rpc_err(id, -32000, msg),
+            }
+        }
         "initialize" => rpc_ok(
             id,
             json!({
@@ -711,18 +724,7 @@ pub struct BridgeCreds {
 pub async fn run_bridge() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::io::{BufRead, Write};
 
-    use http_body_util::{BodyExt, Full};
-    use hyper::Request;
-    use hyper_util::rt::TokioIo;
-    use tokio::net::TcpStream;
-
-    let path =
-        std::env::var(BRIDGE_CREDS_ENV).map_err(|_| format!("{BRIDGE_CREDS_ENV} is not set"))?;
-    let raw = std::fs::read_to_string(&path)?;
-    let creds: BridgeCreds = serde_json::from_str(&raw)?;
-    let key_bytes = hex::decode(&creds.key_hex)?;
-    let key = nc_trust::FileKey::from_bytes(&key_bytes).ok_or("invalid bridge P-256 key")?;
-
+    let creds = bridge_credentials()?;
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<String>>();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -741,35 +743,7 @@ pub async fn run_bridge() -> Result<(), Box<dyn std::error::Error + Send + Sync>
             continue;
         }
         let body = trimmed.as_bytes();
-        let proof = nc_trust::prove(
-            &key,
-            Some(&creds.token),
-            MCP_METHOD,
-            MCP_PATH,
-            body,
-            unix_now(),
-        )?;
-        let stream = TcpStream::connect(&creds.addr).await?;
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let req = Request::builder()
-            .method(MCP_METHOD)
-            .uri(MCP_PATH)
-            .header("host", &creds.addr)
-            .header("content-type", "application/json")
-            .header(header::TOKEN, &creds.token)
-            .header(header::KEY, hex::encode(&proof.key))
-            .header(header::TS, proof.ts.to_string())
-            .header(header::NONCE, hex::encode(proof.nonce))
-            .header(header::SIG, B64.encode(&proof.sig))
-            .header(THREAD_HEADER, &creds.thread_id)
-            .body(Full::new(Bytes::copy_from_slice(body)))?;
-        let resp = sender.send_request(req).await?;
-        let status = resp.status();
-        let resp_bytes = resp.into_body().collect().await?.to_bytes();
+        let (status, resp_bytes) = post(&creds, body).await?;
         if status == StatusCode::ACCEPTED || resp_bytes.is_empty() {
             continue;
         }
@@ -791,5 +765,90 @@ pub async fn run_bridge() -> Result<(), Box<dyn std::error::Error + Send + Sync>
         }
         stdout.flush()?;
     }
+    Ok(())
+}
+
+type BridgeError = Box<dyn std::error::Error + Send + Sync>;
+
+fn bridge_credentials() -> Result<BridgeCreds, BridgeError> {
+    let path =
+        std::env::var(BRIDGE_CREDS_ENV).map_err(|_| format!("{BRIDGE_CREDS_ENV} is not set"))?;
+    let raw = std::fs::read_to_string(&path)?;
+    let creds: BridgeCreds = serde_json::from_str(&raw)?;
+    Ok(creds)
+}
+
+async fn post(creds: &BridgeCreds, body: &[u8]) -> Result<(StatusCode, Bytes), BridgeError> {
+    use http_body_util::{BodyExt, Full};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let key_bytes = hex::decode(&creds.key_hex)?;
+    let key = nc_trust::FileKey::from_bytes(&key_bytes).ok_or("invalid bridge P-256 key")?;
+
+    let proof = nc_trust::prove(
+        &key,
+        Some(&creds.token),
+        MCP_METHOD,
+        MCP_PATH,
+        body,
+        unix_now(),
+    )?;
+    let stream = TcpStream::connect(&creds.addr).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(MCP_METHOD)
+        .uri(MCP_PATH)
+        .header("host", &creds.addr)
+        .header("content-type", "application/json")
+        .header(header::TOKEN, &creds.token)
+        .header(header::KEY, hex::encode(&proof.key))
+        .header(header::TS, proof.ts.to_string())
+        .header(header::NONCE, hex::encode(proof.nonce))
+        .header(header::SIG, B64.encode(&proof.sig))
+        .header(THREAD_HEADER, &creds.thread_id)
+        .body(Full::new(Bytes::copy_from_slice(body)))?;
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let resp_bytes = resp.into_body().collect().await?.to_bytes();
+    Ok((status, resp_bytes))
+}
+
+/// Emit NUL-delimited data only. The final empty record commits the update.
+/// An interrupted bridge cannot authorize running with a partial environment.
+pub async fn refresh_shell(last: bool) -> Result<(), BridgeError> {
+    use std::io::Write;
+    let creds = bridge_credentials()?;
+    let body = serde_json::to_vec(
+        &json!({"jsonrpc":"2.0","id":1,"method":"shell/refresh","params":{"last":last}}),
+    )?;
+    let (status, bytes) =
+        tokio::time::timeout(Duration::from_secs(130), post(&creds, &body)).await??;
+    if status != StatusCode::OK {
+        return Err(format!("shell refresh refused ({status})").into());
+    }
+    let reply: Value = serde_json::from_slice(&bytes)?;
+    if let Some(msg) = reply["error"]["message"].as_str() {
+        return Err(msg.to_owned().into());
+    }
+    let vars: Vec<(String, String)> = serde_json::from_value(reply["result"].clone())?;
+    if last {
+        eprintln!(
+            "nix3code: using the last successful shell for this command only. It may be stale."
+        );
+    }
+    let mut out = std::io::stdout().lock();
+    for (key, value) in vars {
+        if !crate::devshell::is_valid_env_key(&key) || value.contains('\0') {
+            return Err("invalid shell variable".into());
+        }
+        write!(out, "{key}={value}\0")?;
+    }
+    out.write_all(&[0])?;
+    out.flush()?;
     Ok(())
 }

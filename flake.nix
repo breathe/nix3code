@@ -115,6 +115,8 @@
           packages = [
             (toolchainFor pkgs)
             pkgs.cargo-nextest
+            pkgs.bash
+            pkgs.zsh
             # The tests make git repositories: worktrees and turn snapshots.
             pkgs.gitMinimal
           ]
@@ -445,7 +447,7 @@
           # The whole workspace: build, test, clippy (warnings are errors) and rustfmt.
           workspace = workspaceFor pkgs {
             pname = "nix3code-workspace";
-            nativeCheckInputs = [ pkgs.gitMinimal ];
+            nativeCheckInputs = [ pkgs.gitMinimal pkgs.bash pkgs.zsh ];
             # The listener's tests bind 127.0.0.1.
             __darwinAllowLocalNetworking = true;
             postCheck = ''
@@ -610,6 +612,8 @@
                 rust
                 pkgs.rust-analyzer
                 pkgs.cargo-nextest
+                pkgs.bash
+                pkgs.zsh
                 pkgs.sqlite
                 pkgs.nixfmt
               ]

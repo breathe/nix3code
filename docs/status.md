@@ -43,6 +43,10 @@ shrink to nothing.
   `.git/hooks`, and server state out of agent write reach while preserving full Unix tools and
   isolated per-project `CARGO_TARGET_DIR`) are live.
 
+- **Mid-turn shell refresh.** New Bash and Zsh commands that read the session
+  startup file [refresh through the signed bridge](daily-driver-review.md#external-review-and-shell-recovery).
+  Live provider coverage, including shell snapshots and direct execution, remains to be verified.
+
 - **Credential isolation still needed.** Separate provider login storage from tool
   subprocesses, limit same-user reads of host credentials, and prefer scoped
   server operations over delivering long-lived credentials through domain files or

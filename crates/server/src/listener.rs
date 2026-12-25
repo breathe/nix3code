@@ -112,7 +112,13 @@ impl Server {
         let dir = self.engine.home().join("mcp-runs");
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
-                let _ = std::fs::remove_file(entry.path());
+                if entry.path().extension().is_some_and(|ext| ext == "shell")
+                    && entry.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    crate::devshell::remove_startup(&entry.path());
+                } else {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
         let factory = Arc::new(ServerMcpFactory {
@@ -173,6 +179,7 @@ impl McpBridgeFactory for ServerMcpFactory {
             if let Some(s) = weak.upgrade() {
                 s.revoke_agent_run(&rev_id);
             }
+            crate::devshell::remove_startup(&creds_path.with_extension("shell"));
             let _ = std::fs::remove_file(&creds_path);
         }))
     }

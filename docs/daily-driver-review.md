@@ -142,18 +142,29 @@ enrolling a temporary owner device. Exercise the next live review through it.
 The first Claude review used the server-resolved environment. No Claude hook
 configuration or hook events were evident. This does not establish how another
 account or checkout behaves. The server reobserves the shell at turn boundaries.
-An evaluation error currently replaces the cache entry with an empty overlay and
-a diagnostic, leaving the provider on the base environment.
 
-The next trial should edit a shell declaration mid-turn, then run a newly declared
-tool, introduce a syntax error and repair it. Target behavior:
+For flake sessions with a bridge, the server also installs a read-only startup
+file for new noninteractive Bash and Zsh commands. It asks the host for the
+thread checkout's shell over the signed bridge. Provable checks tracked inputs
+on every request. Stage new declaration files so Git includes them. The command
+can inspect `PROVABLE_SHELL` to identify the selected shell.
 
-- Refresh at the next new project command. Leave existing processes and interactive
-  shells alone. Identify what shell each command used.
-- Report a failed refresh to the agent with a bounded diagnostic. Keep the broken
-  edit available for repair. Never silently use the host toolchain.
-- Allow an explicit repair command in the last successful shell for the same
-  checkout. Reapply current confinement and authority constraints. Never restore
-  an old credential environment. Offer a retry even with an unchanged declaration.
-- After successful evaluation, switch subsequent commands to the repaired shell.
-  Run this test with each provider without depending on its project hooks.
+A failed refresh prints a bounded diagnostic and skips the command with status
+125. Retry normally, even if no file changed. To use the last successful shell
+for one command, put the marker on its own first line, for example
+
+```sh
+# nc-last
+git diff -- flake.nix
+```
+
+Provable remembers shells for Git checkouts. With no remembered shell, use the provider's
+file editor. Nested processes inherit their parent's selection. Open terminals
+and running processes never switch shells.
+
+The [bridge test](../crates/server/tests/mcp.rs) exercises real Bash and Zsh with
+a simulated evaluator. A local trial with real Nix added jq, broke the declaration,
+repaired it in the previous shell and verified the next command used the repair.
+Repeat through each live provider. Direct exec, shells that skip startup files,
+and harnesses that strip startup variables or restore a snapshot can miss this
+boundary. A wrapper that prepends text can also hide the repair marker.

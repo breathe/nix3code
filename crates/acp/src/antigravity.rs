@@ -49,7 +49,7 @@ pub fn acp_args(config_dir: &Path, add_dirs: &[PathBuf], login: bool) -> Vec<OsS
 
 /// Environment keys stripped before launching `agy` so ambient credentials or user config
 /// cannot leak across isolated account directories.
-const STRIPPED_ENV: &[&str] = &[
+pub const STRIPPED_ENV: &[&str] = &[
     "HOME",
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",

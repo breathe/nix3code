@@ -38,7 +38,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -68,6 +69,9 @@ async fn main() {
         }
         ["service", "install"] => service_install(),
         ["service", "uninstall"] => service::uninstall(),
+        ["shell-refresh", mode @ ("current" | "last")] => {
+            nc_server::mcp::refresh_shell(*mode == "last").await
+        }
         ["mcp-bridge"] => nc_server::mcp::run_bridge().await,
         _ => {
             eprintln!(

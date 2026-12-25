@@ -34,6 +34,11 @@ const MAX_WALK_DEPTH: usize = 4;
 /// Variables a repository's devShell is NEVER allowed to inject or override in an agent's
 /// environment (domain authorities are separately stripped/replaced by `domain::environment`).
 const BLOCKED_KEYS: &[&str] = &[
+    "BASH_ENV",
+    "ZDOTDIR",
+    "ENV",
+    "HOME",
+    "SHELL",
     "NIX3CODE_HOME",
     "NIX3CODE_DOMAIN",
     "NIX3CODE_MCP_CREDS",
@@ -130,6 +135,32 @@ impl DevShellResolver {
         self.provable.lock().unwrap().clone()
     }
 
+    // Provable checks all tracked inputs and retries failures. Never consult the
+    // turn cache here, even if the last turn's fingerprint still matches.
+    pub(crate) async fn command_env(
+        &self,
+        cwd: &Path,
+        base: &[(String, String)],
+        last: bool,
+    ) -> Result<Vec<(String, String)>, String> {
+        let bin = self.provable_path().ok_or("Provable unavailable")?;
+        let shell = eval_shell_env(&bin, cwd, "command", base, last).await;
+        if let Some(error) = shell.error {
+            // Provable's direct CLI hint would itself go through this startup
+            // file. The shell prints its own one-command repair instructions.
+            let reason = error
+                .split("\nprovable: to repair it in the shell that last loaded")
+                .next()
+                .unwrap_or(&error);
+            return Err(reason
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(1600)
+                .collect());
+        }
+        Ok(command_vars(&shell))
+    }
+
     /// Resolve the devShell for `cwd`, using the in-memory cache whenever the flake
     /// declaration fingerprint is unchanged. Returns [`ResolvedDevShell::none`] if `provable`
     /// is unconfigured or `cwd` has no `flake.nix`.
@@ -199,7 +230,7 @@ impl DevShellResolver {
             }
         }
 
-        let resolved = eval_shell_env(&provable_bin, &dir, &fp, base_env).await;
+        let resolved = eval_shell_env(&provable_bin, &dir, &fp, base_env, false).await;
         self.cache
             .lock()
             .unwrap()
@@ -257,6 +288,7 @@ async fn eval_shell_env(
     dir: &Path,
     fingerprint: &str,
     base_env: &[(String, String)],
+    last: bool,
 ) -> ResolvedDevShell {
     let mut cmd = Command::new(provable_bin);
     cmd.arg("shell-env")
@@ -271,6 +303,9 @@ async fn eval_shell_env(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    if last {
+        cmd.arg("--last");
+    }
     let allowed_host: HashSet<&str> = HOST_EVAL_KEYS.iter().copied().collect();
     for (k, v) in base_env {
         if allowed_host.contains(k.as_str()) {
@@ -310,7 +345,7 @@ async fn eval_shell_env(
         } else {
             format!("provable shell-env failed: {stderr}")
         };
-        tracing::warn!(dir = %dir.display(), error = %msg, "devShell unavailable; falling back to base environment");
+        tracing::warn!(dir = %dir.display(), error = %msg, "devShell unavailable");
         return ResolvedDevShell {
             fingerprint: Some(fingerprint.to_owned()),
             vars: Vec::new(),
@@ -431,7 +466,7 @@ pub fn parse_posix_exports(input: &str) -> Result<Vec<(String, String)>, String>
     Ok(out)
 }
 
-fn is_valid_env_key(key: &str) -> bool {
+pub(crate) fn is_valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -524,6 +559,76 @@ fn collect_declaration_files(
         }
     }
     Ok(())
+}
+
+fn command_vars(shell: &ResolvedDevShell) -> Vec<(String, String)> {
+    crate::domain::environment(None, &shell.vars)
+        .env
+        .into_iter()
+        .filter(|(k, _)| {
+            // Commands run below the provider's login isolation. Never reinsert
+            // a control variable that a provider stripped or replaced.
+            !nc_acp::antigravity::STRIPPED_ENV
+                .iter()
+                .chain(nc_codex::provider::STRIPPED_ENV)
+                .any(|name| k.eq_ignore_ascii_case(name))
+                && !k.starts_with("_nc_")
+                && !k.starts_with("NIX3CODE_")
+                && !k.starts_with("CLAUDE")
+                && !k.starts_with("ANTHROPIC")
+                && !k.starts_with("CODEX")
+                && !matches!(
+                    k.as_str(),
+                    "NODE_OPTIONS"
+                        | "TMPDIR"
+                        | "SSH_CONNECTION"
+                        | "CARGO_TARGET_DIR"
+                        | "BASH_EXECUTION_STRING"
+                        | "ZSH_EXECUTION_STRING"
+                        | "PWD"
+                        | "OLDPWD"
+                        | "SHLVL"
+                        | "_"
+                )
+        })
+        .collect()
+}
+
+/// This directory is exposed read-only alongside the run's bridge credentials.
+pub(crate) fn install_startup(
+    creds: &Path,
+    exe: &Path,
+    shell: &ResolvedDevShell,
+    env: &mut Vec<(String, String)>,
+) -> std::io::Result<PathBuf> {
+    let dir = creds.with_extension("shell");
+    std::fs::create_dir(&dir)?;
+    let file = dir.join(".zshenv");
+    let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    // Each command starts from the original provider environment. Drop original
+    // declarations first so removing a variable is visible in the next command.
+    let mut clear = String::new();
+    for (key, _) in command_vars(shell) {
+        if is_valid_env_key(&key) {
+            clear.push_str(&format!("unset {key} || exit 125\n"));
+        }
+    }
+    let script = include_str!("command-env.sh")
+        .replace("# NC_CLEAR", &clear)
+        .replace(
+            "NC_BRIDGE",
+            &format!("NIX3CODE_MCP_CREDS={} {}", quote(creds), quote(exe)),
+        );
+    std::fs::write(&file, script)?;
+    env.retain(|(k, _)| !matches!(k.as_str(), "BASH_ENV" | "ZDOTDIR"));
+    env.push(("BASH_ENV".into(), file.to_string_lossy().into_owned()));
+    env.push(("ZDOTDIR".into(), dir.to_string_lossy().into_owned()));
+    Ok(dir)
+}
+
+pub(crate) fn remove_startup(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(".zshenv"));
+    let _ = std::fs::remove_dir(dir);
 }
 
 #[cfg(test)]

@@ -872,6 +872,59 @@ async fn mcp_bridge_binary_executes_signed_stdio_jsonrpc() {
     w.server.engine.shutdown().await;
 }
 
+async fn exercise_shell_refresh(proj: &std::path::Path, env: Vec<(String, String)>) {
+    assert!(
+        env.iter()
+            .any(|(key, value)| key == "REMOVED" && value == "stale")
+    );
+    for shell in ["bash", "zsh"] {
+        let binary = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(shell))
+            .find(|p| p.is_file())
+            .unwrap();
+        let run = |command: &str| {
+            tokio::process::Command::new(&binary)
+                .env_clear()
+                .envs(env.clone())
+                .current_dir(proj)
+                .args(["-c", command])
+                .output()
+        };
+        std::fs::write(proj.join("flake.nix"), "second\n").unwrap();
+        let check = r#"printf '%s' "$PROVABLE_SHELL|${REMOVED:-}|${GH_TOKEN:-}|$TRICK""#;
+        let out = run(check).await.unwrap();
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"second|||$(echo injected)");
+        std::fs::write(proj.join("flake.nix"), "broken\n").unwrap();
+        let out = run("echo ran > unintended").await.unwrap();
+        assert_eq!(out.status.code(), Some(125));
+        assert!(!proj.join("unintended").exists());
+        let diagnostic = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            diagnostic.contains("bad declaration") && diagnostic.contains("# nc-last"),
+            "{diagnostic}"
+        );
+        // A retry must try the broken declaration again, never silently use last.
+        assert_eq!(run("echo ran").await.unwrap().status.code(), Some(125));
+        let out = run("# nc-last\necho $PROVABLE_SHELL; echo fixed > flake.nix")
+            .await
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            b"second\n",
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("stale"));
+        let out = run(check).await.unwrap();
+        assert_eq!(out.stdout, b"fixed|||$(echo injected)");
+    }
+}
+
 #[tokio::test]
 async fn engine_auto_wires_mcp_bridge_and_revokes_token_on_session_exit() {
     use std::path::PathBuf;
@@ -885,12 +938,15 @@ async fn engine_auto_wires_mcp_bridge_and_revokes_token_on_session_exit() {
     let fake = Fake::default();
     let captured_mcp: Arc<Mutex<Vec<nc_agent::McpServerConfig>>> = Arc::new(Mutex::new(Vec::new()));
 
+    let captured_env = Arc::new(Mutex::new(Vec::new()));
     struct RecordingLauncher {
+        env: Arc<Mutex<Vec<(String, String)>>>,
         fake: Fake,
         captured: Arc<Mutex<Vec<nc_agent::McpServerConfig>>>,
     }
     impl Launcher for RecordingLauncher {
         fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
+            *self.env.lock().unwrap() = cfg.env.clone();
             *self.captured.lock().unwrap() = cfg.mcp_servers.clone();
             Ok(self.fake.launch(&cfg.start))
         }
@@ -909,6 +965,7 @@ async fn engine_auto_wires_mcp_bridge_and_revokes_token_on_session_exit() {
         Arc::new(RecordingLauncher {
             fake: fake.clone(),
             captured: captured_mcp.clone(),
+            env: captured_env.clone(),
         }),
     )
     .unwrap();
@@ -934,6 +991,31 @@ async fn engine_auto_wires_mcp_bridge_and_revokes_token_on_session_exit() {
 
     let proj = dir.join("repo");
     std::fs::create_dir_all(&proj).unwrap();
+    let provable = dir.join("provable");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(
+        &provable,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = shell-env ] && [ "$2" = --flake ] && [ "$3" = "$PWD" ] || exit 3
+if [ "${6:-}" = --last ]; then
+    read -r version < remembered
+else
+    read -r version < flake.nix
+    if [ "$version" = broken ]; then echo "bad declaration" >&2; exit 2; fi
+    echo "$version" > remembered
+fi
+[ "$version" != first ] || echo "export REMOVED='stale'"
+echo "export PROVABLE_SHELL='$version'"
+echo "export GH_TOKEN='blocked'"
+echo "export PATH='/bin:/usr/bin'"
+echo "export TRICK='\$(echo injected)'"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&provable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    server.engine.set_provable(provable);
+    std::fs::write(proj.join("flake.nix"), "first\n").unwrap();
     let pid = server.engine.add_project(&proj, "repo").unwrap();
     let acc = server
         .engine
@@ -967,6 +1049,9 @@ async fn engine_auto_wires_mcp_bridge_and_revokes_token_on_session_exit() {
         let mode = std::fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "credentials file must be mode 0600");
     }
+
+    let env = captured_env.lock().unwrap().clone();
+    exercise_shell_refresh(&proj, env).await;
 
     // Read credentials before exit so we can verify post-exit revocation.
     let saved_creds: nc_server::mcp::BridgeCreds =
@@ -1035,6 +1120,7 @@ async fn engine_auto_wires_mcp_bridge_and_revokes_token_on_session_exit() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    assert!(!creds_path.with_extension("shell").exists());
     // Replaying the saved token/key after session exit must be rejected with 401 UNAUTHORIZED.
     let key = FileKey::from_bytes(&hex::decode(&saved_creds.key_hex).unwrap()).unwrap();
     let (st, _) = post_mcp(

@@ -519,7 +519,7 @@ impl Engine {
             ))
         })?;
 
-        let session = self.ensure_session(&detail).await?;
+        let (session, _) = self.ensure_session(&detail).await?;
         session
             .approve_guardian_denied_action(guardian_event)
             .await
@@ -970,7 +970,12 @@ impl Engine {
         }
         let wire_text = format_prompt_for_provider(text, sender.as_ref());
         let sent = async {
-            let session = self.ensure_session(&detail).await?;
+            let (session, shell_failed) = self.ensure_session(&detail).await?;
+            let wire_text = if shell_failed {
+                format!("[nix3code: The project shell failed to load at session start. Check PROVABLE_SHELL before relying on build tools. Use an editor to repair the declaration if needed.]\n\n{wire_text}")
+            } else {
+                wire_text
+            };
             session
                 .send(&wire_text)
                 .await
@@ -991,8 +996,28 @@ impl Engine {
         Ok(turn_id)
     }
 
+    pub(crate) async fn command_shell(
+        &self,
+        id: &str,
+        last: bool,
+    ) -> std::result::Result<Vec<(String, String)>, String> {
+        let shell = self.shell().map_err(|e| e.to_string())?;
+        let thread = shell
+            .threads
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or("unknown thread")?;
+        let cwd = workdir(&shell, thread)
+            .and_then(|path| Ok(path.canonicalize()?))
+            .map_err(|e| e.to_string())?;
+        self.inner
+            .devshell
+            .command_env(&cwd, &self.inner.cfg.env, last)
+            .await
+    }
+
     /// The thread's live session, starting (or resuming) one if needed.
-    async fn ensure_session(&self, detail: &ThreadDetail) -> Result<Arc<dyn AgentSession>> {
+    async fn ensure_session(&self, detail: &ThreadDetail) -> Result<(Arc<dyn AgentSession>, bool)> {
         let thread = &detail.thread;
         let shell = self.shell()?;
         let project = shell
@@ -1027,7 +1052,7 @@ impl Engine {
                 .cloned()
                 .flatten();
             if active_fp == devshell.fingerprint {
-                return Ok(s);
+                return Ok((s, devshell.error.is_some()));
             }
             tracing::info!(
                 thread = %thread.id,
@@ -1092,6 +1117,20 @@ impl Engine {
             .as_ref()
             .map(|g| vec![g.server.clone()])
             .unwrap_or_default();
+        if devshell.fingerprint.is_some()
+            && let Some(server) = mcp_servers.first()
+            && let Some((_, creds)) = server
+                .env
+                .iter()
+                .find(|(key, _)| key == crate::mcp::BRIDGE_CREDS_ENV)
+        {
+            policy.read_only.push(crate::devshell::install_startup(
+                Path::new(creds),
+                &server.command,
+                &devshell,
+                &mut env,
+            )?);
+        }
         let confinement_mode = *self.inner.confinement_mode.lock().unwrap();
         let confinement = match confinement_mode {
             super::ConfinementMode::Required => {
@@ -1197,7 +1236,7 @@ impl Engine {
             held,
             mcp_guard,
         ));
-        Ok(session)
+        Ok((session, devshell.error.is_some()))
     }
 }
 
