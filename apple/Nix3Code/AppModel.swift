@@ -238,6 +238,11 @@ final class AppModel {
         return (try? await core.searchFiles(hostId: host, path: path, query: query, limit: 15)) ?? []
     }
 
+    func eligibleAccounts(host: String, path: String, extra: [String]) -> [AccountView] {
+        guard shell != nil else { return [] }
+        return core?.eligibleAccounts(host: host, path: path, extra: extra) ?? []
+    }
+
     func startThread(_ new: NewThread) {
         guard let core else { return }
         Task {

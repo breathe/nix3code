@@ -166,7 +166,7 @@ pub fn default_models() -> Vec<ModelInfo> {
 }
 
 // Keep the refresh token, API keys and future unknown fields out of provider profiles.
-fn access_only(auth: &serde_json::Value, identity: &str) -> Result<serde_json::Value> {
+pub fn access_only(auth: &serde_json::Value, identity: &str) -> Result<serde_json::Value> {
     let tokens = &auth["tokens"];
     if auth["auth_mode"] != "chatgpt"
         || identity.is_empty()
@@ -180,32 +180,11 @@ fn access_only(auth: &serde_json::Value, identity: &str) -> Result<serde_json::V
         ));
     }
     Ok(
-        serde_json::json!({"auth_mode":"chatgpt","tokens":{"id_token":tokens["id_token"],"access_token":tokens["access_token"],"refresh_token":"","account_id":identity},"last_refresh":auth["last_refresh"]}),
+        serde_json::json!({"auth_mode":"chatgpt","tokens":{"id_token":tokens["id_token"],"access_token":tokens["access_token"],"refresh_token":"","account_id":identity},"last_refresh":auth["last_refresh"].as_str()}),
     )
 }
 
 impl Provider for CodexProvider {
-    fn machine_login(
-        &self,
-        home: &Path,
-        profile: &Path,
-        identity: &str,
-    ) -> Result<Arc<dyn Provider>> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let source = std::fs::File::open(home.join(".codex/auth.json"))?;
-        let auth: serde_json::Value = serde_json::from_reader(source)
-            .map_err(|_| Error::Refused("invalid machine Codex login".into()))?;
-        let session = access_only(&auth, identity)?;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(profile.join("auth.json"))?;
-        serde_json::to_writer(file, &session)
-            .map_err(|_| Error::Refused("cannot stage Codex login".into()))?;
-        Ok(Arc::new(Self::new(self.codex.clone())))
-    }
-
     fn kind(&self) -> &'static str {
         "codex"
     }
@@ -321,7 +300,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn machine_login_pins_workspace_and_omits_refresh_credentials() {
+    fn import_pins_workspace_and_omits_refresh_credentials() {
         let native = serde_json::json!({"auth_mode":"chatgpt","OPENAI_API_KEY":"hidden","tokens":{"account_id":"one","id_token":"id","access_token":"access","refresh_token":"hidden","unknown":"hidden"}});
         assert!(access_only(&native, "two").is_err());
         let session = access_only(&native, "one").unwrap();

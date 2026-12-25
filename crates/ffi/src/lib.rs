@@ -145,6 +145,24 @@ impl Core {
         }))
     }
 
+    pub fn eligible_accounts(
+        &self,
+        host: String,
+        path: String,
+        extra: Vec<String>,
+    ) -> Vec<AccountView> {
+        self.hub
+            .shell()
+            .map(|s| {
+                s.eligible_accounts(&host, &path, &extra)
+                    .into_iter()
+                    .cloned()
+                    .map(Into::into)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn shell(&self) -> Option<ShellView> {
         self.hub.shell().map(Into::into)
     }
@@ -708,6 +726,7 @@ impl From<view::ProjectView> for ProjectView {
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct AccountView {
+    pub requires_import: bool,
     pub id: String,
     pub host_id: String,
     pub provider: String,
@@ -723,6 +742,7 @@ impl From<view::AccountView> for AccountView {
         AccountView {
             id: v.id,
             host_id: v.host_id,
+            requires_import: v.requires_import,
             provider: v.provider,
             label: v.label,
             name: v.name,

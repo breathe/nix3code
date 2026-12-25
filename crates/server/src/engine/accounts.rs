@@ -36,7 +36,7 @@ impl Engine {
         Ok(self.inner.restrict_subscriptions(self.shell()?))
     }
 
-    fn machine_binding(&self, account: &nc_protocol::Account) -> Result<Option<String>> {
+    fn import_binding(&self, account: &nc_protocol::Account) -> Result<Option<String>> {
         let bindings = self.inner.subscriptions.lock().unwrap();
         let Some(slots) = bindings.as_ref() else {
             return Ok(None);
@@ -45,12 +45,12 @@ impl Engine {
             .get(&account.id)
             .filter(|s| s.domain == account.domain_id)
             .ok_or_else(|| Error::Invalid("subscription is not allowed in this domain".into()))?;
-        Ok(slot.machine_login.clone())
+        Ok(slot.import_workspace.clone())
     }
 
     pub(super) fn provider_login(&self, account: &nc_protocol::Account) -> Result<Login> {
         let provider = self.inner.provider(&account.provider)?;
-        let Some(identity) = self.machine_binding(account)? else {
+        let Some(identity) = self.import_binding(account)? else {
             return Ok(Login {
                 provider,
                 dir: account.config_dir.clone().into(),
@@ -61,25 +61,30 @@ impl Engine {
             || *self.inner.confinement_mode.lock().unwrap() != super::ConfinementMode::Required
         {
             return Err(Error::Invalid(
-                "machine login requires confinement and its declared domain".into(),
+                "import requires confinement and its declared domain".into(),
             ));
         }
-        let home = self
-            .inner
-            .cfg
-            .env
-            .iter()
-            .find(|(k, _)| k == "HOME")
-            .map(|(_, v)| Path::new(v))
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| Error::Invalid("missing host HOME".into()))?;
+        let slots = self.inner.subscriptions.lock().unwrap();
+        let auth = slots
+            .as_ref()
+            .and_then(|s| s.get(&account.id))
+            .filter(|s| {
+                s.domain == account.domain_id && s.import_workspace.as_ref() == Some(&identity)
+            })
+            .and_then(|s| s.imported.as_ref())
+            .ok_or_else(|| Error::Invalid("run nix3code import-codex on the server host".into()))?;
         use std::os::unix::fs::DirBuilderExt;
         let dir = self.home().join(format!("machine-login-{}", new_id()));
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let profile = MachineProfile(dir.clone());
-        let provider = provider
-            .machine_login(home, &dir, &identity)
-            .map_err(|e| Error::Provider(e.to_string()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("auth.json"))?;
+        serde_json::to_writer(file, auth)
+            .map_err(|_| Error::Invalid("cannot stage Codex import".into()))?;
         Ok(Login {
             provider,
             dir,
@@ -311,6 +316,28 @@ impl Engine {
             signed_in: account.signed_in.unwrap_or(false),
             email: account.email.clone(),
         };
+        let waiting = self.import_binding(&account)?.is_some()
+            && self
+                .inner
+                .subscriptions
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.get(id))
+                .is_some_and(|s| s.imported.is_none());
+        if waiting {
+            if account.signed_in != Some(false) || account.email.is_some() {
+                self.inner.append(vec![Event::AccountChecked {
+                    account_id: id.to_owned(),
+                    signed_in: false,
+                    email: None,
+                }])?;
+            }
+            return Ok(ops::LoginState {
+                signed_in: false,
+                email: None,
+            });
+        }
         let login = self.provider_login(&account)?;
         let Some(status) = login
             .provider
@@ -355,10 +382,9 @@ impl Engine {
         let account = self.account(id)?;
         let prov = self.inner.provider(&account.provider)?;
         let dir = Path::new(&account.config_dir);
-        if self.machine_binding(&account)?.is_some() {
+        if self.import_binding(&account)?.is_some() {
             return Err(Error::Invalid(
-                "this slot uses the machine login; sign in through a separate isolated account"
-                    .into(),
+                "this slot requires a host-side Codex import".into(),
             ));
         }
         let handle = prov

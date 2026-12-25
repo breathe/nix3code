@@ -30,30 +30,34 @@ including when agents read or message peers. Each server enforces its own list.
 This does not grant access to other hosts, restrict arbitrary network connections,
 or terminate processes already running on another machine.
 
-## Optional machine login
+## One-time Codex import
 
-For temporary work, add a separate entry with `machine_login` in the host's
-`nix3code.server.v1` configuration. Use at most one such slot per provider,
-with an explicit domain and required OS confinement. Keep permanent slots
-separate. Never put a token in the declaration.
+For temporary use, declare a separate Codex slot in a named domain. In Home
+Manager use `nix3codeConfig.domains.oss.subscriptions` with the field
+`importWorkspace`. The corresponding server entry looks like this.
 
 ```json
-[
-  {"provider":"codex", "label":"machine", "domain":"oss", "machine_login":"YOUR_CHATGPT_WORKSPACE_ID"},
-  {"provider":"antigravity", "label":"machine", "domain":"oss", "machine_login":"system"}
-]
+{"provider":"codex","label":"trial","domain":"oss","import_workspace":"YOUR_CHATGPT_WORKSPACE_ID"}
 ```
 
-- Codex checks the workspace ID against the native ChatGPT login. To print
-  only the ID, use `jq -r '.tokens.account_id' ~/.codex/auth.json` on the host.
-  The server stages access and identity tokens in a private temporary profile
-  for startup and removes the file before sending a turn. The refresh token
-  stays with the native CLI. The access token can remain valid for days. When
-  it expires, renew the native login and start a fresh session.
-- Antigravity on macOS uses the current system login with a fresh ACP data
-  directory. A system account change can change the identity behind this slot.
-  Use a separately signed-in profile when a domain requires a fixed identity.
-- Disposable profiles are removed on session exit and swept on server recovery.
-  Provider-side resume across restarts may be unavailable. Thread history stays
-  in nix3code. Machine login is opt-in per host and cannot sign in interactively
-  through the isolated slot's login flow.
+On the host, `jq -r '.tokens.account_id' ~/.codex/auth.json` prints the
+workspace ID. This identifies a workspace, which can contain multiple users.
+Keep tokens out of Nix and the server configuration. Start the confined server
+and run `nix3code import-codex oss trial` as its owner.
+
+Only the explicit import command opens the native login. It passes the access
+and identity tokens with workspace and refresh-time metadata through a private
+named pipe. The server checks the domain and workspace, holds the result in
+memory, and never receives a refresh token. A single import can start multiple
+sessions until the token expires or the server restarts. Repeat the command to
+renew. A change to the host login cannot silently change the imported session.
+
+Codex needs a temporary private auth file during startup. The server removes it
+before sending a turn and sweeps abandoned profiles on recovery. Access tokens
+can remain valid for days. Protect the host account and server state accordingly.
+Confinement hides native login directories from agent commands. The host owner
+and server still run under the same OS user.
+
+The old `machine_login` setting is rejected. Replace it with the above entry
+or a separately signed-in subscription. Antigravity uses its own profile per
+subscription. Shared system Keychain login is no longer offered.

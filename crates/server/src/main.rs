@@ -64,6 +64,7 @@ async fn main() {
         ["grants", "revoke", id] => grants_revoke(id),
         ["turns"] => turns(),
         ["domains"] => domains_list(),
+        ["import-codex", domain, label] => import_codex(domain, label).await,
         ["domain", "run", name, "--", command @ ..] if !command.is_empty() => {
             domain_run(name, command)
         }
@@ -75,7 +76,7 @@ async fn main() {
         ["mcp-bridge"] => nc_server::mcp::run_bridge().await,
         _ => {
             eprintln!(
-                "usage: nix3code serve [--port N] [--owner LOGIN] [--config PATH] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants external <thread> <public-key> | grants list | grants revoke <id> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
+                "usage: nix3code serve [--port N] [--owner LOGIN] [--config PATH] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants external <thread> <public-key> | grants list | grants revoke <id> | turns | domains | import-codex DOMAIN LABEL | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
             );
             std::process::exit(2);
         }
@@ -274,6 +275,7 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     }
     engine.recover().await?;
     engine.check_accounts();
+    let imports = engine.watch_imports();
 
     let authority = root_key(&home.join("root.key"))?;
     let verifier = Verifier::new(authority.public(), unix_now());
@@ -303,6 +305,9 @@ async fn serve(rest: &[&str]) -> Result<(), Error> {
     tracing::info!(%addr, %mcp_addr, %owner, home = %home.display(), "serving");
     listener::serve(socket, server, shutdown_signal()).await?;
     tracing::info!("shutting down: leaving running turns for the next start");
+    if let Some(task) = imports {
+        task.abort();
+    }
     engine.shutdown().await;
     Ok(())
 }
@@ -591,4 +596,28 @@ fn devices_revoke(prefix: &str) -> Result<(), Error> {
         )
         .into()),
     }
+}
+
+async fn import_codex(domain: &str, label: &str) -> Result<(), Error> {
+    let shell = store()?.shell()?;
+    let d = shell
+        .domains
+        .iter()
+        .find(|d| d.name == domain)
+        .ok_or("unknown domain")?;
+    let a = shell
+        .accounts
+        .iter()
+        .find(|a| a.provider == "codex" && a.label == label && a.domain_id.as_ref() == Some(&d.id))
+        .ok_or("unknown Codex subscription in domain")?;
+    let native = PathBuf::from(std::env::var_os("HOME").ok_or("no HOME")?).join(".codex/auth.json");
+    let auth: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(native)?).map_err(|_| "invalid Codex login")?;
+    let identity = auth["tokens"]["account_id"]
+        .as_str()
+        .ok_or("missing workspace ID")?;
+    let session = nc_codex::provider::access_only(&auth, identity)?;
+    nc_server::import::handoff(&home(), &a.id, &d.id, session).await?;
+    println!("Delivered to {label} in {domain}. Check sign-in status in nix3code.");
+    Ok(())
 }

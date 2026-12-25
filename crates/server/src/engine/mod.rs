@@ -707,7 +707,15 @@ impl Engine {
 
     /// What this server can run: each provider and the models its pinned CLI offers.
     pub fn catalog(&self) -> ops::CatalogReply {
+        let slots = self.inner.subscriptions.lock().unwrap();
         ops::CatalogReply {
+            subscription_ids: slots.as_ref().map(|s| s.keys().cloned().collect()),
+            import_ids: slots
+                .iter()
+                .flat_map(|s| s.iter())
+                .filter(|(_, s)| s.import_workspace.is_some())
+                .map(|(id, _)| id.clone())
+                .collect(),
             host: hostname(),
             confinement: self.confinement_label().to_owned(),
             managed: self.is_managed(),

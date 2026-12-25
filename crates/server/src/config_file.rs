@@ -25,13 +25,14 @@ pub struct DeclaredDomain {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeclaredAccount {
     pub provider: String,
     pub label: String,
     #[serde(default)]
     pub domain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine_login: Option<String>,
+    pub import_workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,8 +119,9 @@ pub fn load_server_config(
 
 /// Runtime allowlist. Keep historical logins in the store for their transcripts.
 pub(crate) struct Subscription {
+    pub imported: Option<serde_json::Value>,
     pub domain: Option<String>,
-    pub machine_login: Option<String>,
+    pub import_workspace: Option<String>,
 }
 
 impl Engine {
@@ -133,7 +135,7 @@ impl Engine {
             )));
         }
 
-        let mut machines = std::collections::HashSet::new();
+        let mut workspaces = std::collections::HashSet::new();
         let mut labels = std::collections::HashSet::new();
         for a in &cfg.accounts {
             if !labels.insert((&a.provider, a.label.trim())) || a.label.trim() != a.label {
@@ -141,18 +143,14 @@ impl Engine {
                     "duplicate or noncanonical account label".into(),
                 ));
             }
-            if let Some(identity) = &a.machine_login
+            if let Some(identity) = &a.import_workspace
                 && (a.domain.is_none()
-                    || !machines.insert(&a.provider)
-                    || !match a.provider.as_str() {
-                        "antigravity" => identity == "system" && cfg!(target_os = "macos"),
-                        "codex" => !identity.trim().is_empty(),
-                        _ => false,
-                    })
+                    || a.provider != "codex"
+                    || identity.trim().is_empty()
+                    || !workspaces.insert(identity))
             {
                 return Err(Error::Invalid(
-                    "one machine login per provider requires a named domain and valid identity"
-                        .into(),
+                    "Codex imports require a named domain and unique workspace ID".into(),
                 ));
             }
         }
@@ -217,8 +215,9 @@ impl Engine {
                 bindings.insert(
                     id,
                     Subscription {
+                        imported: None,
                         domain: want_domain_id,
-                        machine_login: a.machine_login.clone(),
+                        import_workspace: a.import_workspace.clone(),
                     },
                 );
             }
@@ -269,6 +268,66 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn retired_machine_login_is_never_silently_reinterpreted() {
+        assert!(parse_server_config(br#"{"schema":"nix3code.server.v1","accounts":[{"provider":"codex","label":"old","machine_login":"workspace"}]}"#,Path::new("server.json")).is_err());
+    }
+
+    #[tokio::test]
+    async fn codex_import_is_bound_to_a_workspace_and_lost_on_restart() {
+        let tmp = Scratch::new();
+        let config: ServerConfigFile = serde_json::from_value(serde_json::json!({
+            "schema":"nix3code.server.v1","domains":[{"name":"oss","roots":[tmp.0]}],
+            "accounts":[{"provider":"codex","label":"temp","domain":"oss","import_workspace":"one"}]
+        }))
+        .unwrap();
+        let open = || {
+            let e = Engine::open_with_providers(
+                crate::Config {
+                    home: tmp.0.join("home"),
+                    claude: "false".into(),
+                    git: "git".into(),
+                    env: vec![],
+                    permission_mode: "default".into(),
+                    interrupt_grace: Duration::from_secs(1),
+                },
+                vec![Arc::new(nc_codex::CodexProvider::new("false".into()))],
+            )
+            .unwrap();
+            e.apply_declarative_config(&config).unwrap();
+            e
+        };
+        let e = open();
+        let a = e.shell().unwrap().accounts.remove(0);
+        let login = serde_json::json!({"auth_mode":"chatgpt","tokens":{"account_id":"one","access_token":"access","id_token":"id","refresh_token":"secret"}});
+        let watcher = e.watch_imports().unwrap();
+        crate::import::handoff(e.home(), &a.id, a.domain_id.as_ref().unwrap(), login)
+            .await
+            .unwrap();
+        watcher.abort();
+        watcher.await.ok();
+        let imported = |e: &Engine| {
+            e.inner.subscriptions.lock().unwrap().as_ref().unwrap()[&a.id]
+                .imported
+                .clone()
+        };
+        assert_eq!(imported(&e).unwrap()["tokens"]["refresh_token"], "");
+        assert!(
+            e.home()
+                .join("imports")
+                .read_dir()
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        e.shutdown().await;
+        drop(e);
+        let restarted = open();
+        assert!(imported(&restarted).is_none());
+        assert!(!restarted.check_account(&a.id).await.unwrap().signed_in);
+        restarted.shutdown().await;
     }
 
     #[test]
@@ -344,7 +403,7 @@ mod tests {
         let shell2 = engine.shell().unwrap();
         assert_eq!(shell2.seq, seq_before);
         let mut config = parsed.clone();
-        config.accounts[0].machine_login = Some("system".into());
+        config.accounts[0].import_workspace = Some("system".into());
         assert!(engine.apply_declarative_config(&config).is_err());
         config.accounts[0].provider = "codex".into();
         config.accounts[0].domain = None;

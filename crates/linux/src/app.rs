@@ -1089,20 +1089,8 @@ impl App {
                     .and_then(|s| s.projects.iter().find(|p| p.host_id == host_id))
                     .map(|p| p.path.clone())
                     .unwrap_or_default();
-                let account_id = self
-                    .shell
-                    .as_ref()
-                    .and_then(|s| s.accounts.iter().find(|a| a.host_id == host_id))
-                    .map(|a| a.id.clone())
-                    .unwrap_or_default();
-                let model = self
-                    .hosts
-                    .iter()
-                    .find(|h| h.id == host_id)
-                    .and_then(|h| h.catalog.as_ref())
-                    .and_then(|c| c.providers.first())
-                    .map(|p| p.default_model.clone())
-                    .unwrap_or_default();
+                let account_id = String::new();
+                let model = String::new();
                 self.modal = Modal::NewThread {
                     host_id,
                     path,
@@ -1115,20 +1103,58 @@ impl App {
                 Task::none()
             }
             Message::NewThreadHostChanged(v) => {
-                if let Modal::NewThread { host_id, .. } = &mut self.modal {
+                if let Modal::NewThread {
+                    host_id,
+                    path,
+                    account_id,
+                    model,
+                    ..
+                } = &mut self.modal
+                {
                     *host_id = v;
+                    path.clear();
+                    account_id.clear();
+                    model.clear();
                 }
                 Task::none()
             }
             Message::NewThreadPathChanged(v) => {
-                if let Modal::NewThread { path, .. } = &mut self.modal {
+                if let Modal::NewThread {
+                    path,
+                    account_id,
+                    model,
+                    ..
+                } = &mut self.modal
+                {
                     *path = v;
+                    account_id.clear();
+                    model.clear();
                 }
                 Task::none()
             }
             Message::NewThreadAccountChanged(v) => {
-                if let Modal::NewThread { account_id, .. } = &mut self.modal {
+                if let Modal::NewThread {
+                    host_id,
+                    path,
+                    account_id,
+                    model,
+                    ..
+                } = &mut self.modal
+                    && let Some(acct) = self.shell.as_ref().and_then(|s| {
+                        s.eligible_accounts(host_id, path, &[])
+                            .into_iter()
+                            .find(|a| a.id == v && a.signed_in)
+                    })
+                {
                     *account_id = v;
+                    *model = self
+                        .hosts
+                        .iter()
+                        .find(|h| h.id == *host_id)
+                        .and_then(|h| h.catalog.as_ref())
+                        .and_then(|c| c.providers.iter().find(|p| p.kind == acct.provider))
+                        .map(|p| p.default_model.clone())
+                        .unwrap_or_default();
                 }
                 Task::none()
             }
@@ -1181,6 +1207,13 @@ impl App {
                     },
                     _ => return Task::none(),
                 };
+                if !self.shell.as_ref().is_some_and(|s| {
+                    s.eligible_accounts(&req.host_id, &req.path, &[])
+                        .iter()
+                        .any(|a| a.id == req.account_id && a.signed_in)
+                }) {
+                    return Task::none();
+                }
                 let Some(hub) = self.hub.clone() else {
                     return Task::none();
                 };
@@ -2202,17 +2235,59 @@ impl App {
                 worktree,
                 prompt,
             } => {
+                let choices = self
+                    .shell
+                    .as_ref()
+                    .map(|s| s.eligible_accounts(host_id, path, &[]))
+                    .unwrap_or_default();
+                let ready = choices.iter().any(|a| a.id == *account_id && a.signed_in);
+                let mut subscriptions = Column::new().spacing(4);
+                if choices.is_empty() {
+                    subscriptions = subscriptions
+                        .push(text("No subscription for this folder on this host").size(12));
+                }
+                for a in choices {
+                    let state = if a.signed_in {
+                        ""
+                    } else if a.requires_import {
+                        " (import on host)"
+                    } else {
+                        " (signed out)"
+                    };
+                    let label = format!(
+                        "{}{}{}",
+                        if a.id == *account_id { "✓ " } else { "" },
+                        a.name,
+                        state
+                    );
+                    subscriptions = subscriptions.push(
+                        button(text(label).size(12)).on_press_maybe(
+                            a.signed_in
+                                .then(|| Message::NewThreadAccountChanged(a.id.clone())),
+                        ),
+                    );
+                }
+                let hosts = self.hosts.iter().fold(Row::new().spacing(5), |row, h| {
+                    row.push(
+                        button(
+                            text(format!(
+                                "{}{}",
+                                if h.id == *host_id { "✓ " } else { "" },
+                                h.name
+                            ))
+                            .size(12),
+                        )
+                        .on_press(Message::NewThreadHostChanged(h.id.clone())),
+                    )
+                });
                 let col = column![
                     text("New Thread").size(15),
-                    text_input("Host ID", host_id)
-                        .on_input(Message::NewThreadHostChanged)
-                        .size(12),
+                    hosts,
                     text_input("Project path on host", path)
                         .on_input(Message::NewThreadPathChanged)
                         .size(12),
-                    text_input("Account ID", account_id)
-                        .on_input(Message::NewThreadAccountChanged)
-                        .size(12),
+                    text("Subscription").size(12),
+                    scrollable(subscriptions).height(100),
                     text_input("Model", model)
                         .on_input(Message::NewThreadModelChanged)
                         .size(12),
@@ -2242,7 +2317,7 @@ impl App {
                         .size(13),
                     row![
                         button(text("Start Thread").size(12))
-                            .on_press(Message::SubmitNewThread)
+                            .on_press_maybe(ready.then_some(Message::SubmitNewThread))
                             .padding([5, 12]),
                         button(text("Cancel").size(12))
                             .on_press(Message::CloseModal)
@@ -2310,7 +2385,9 @@ impl App {
                         ]
                         .spacing(8)
                         .align_y(iced::Alignment::Center);
-                        if !acct.signed_in {
+                        if acct.requires_import {
+                            r = r.push(text("Host import").size(11));
+                        } else if !acct.signed_in {
                             r = r.push(
                                 button(text("Sign in").size(11))
                                     .on_press(Message::StartAccountSignIn {

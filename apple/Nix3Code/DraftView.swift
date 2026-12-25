@@ -56,6 +56,8 @@ struct DraftView: View {
         .onAppear(perform: defaults)
         .onChange(of: model.shell) { defaults() }
         .onChange(of: model.hosts) { defaults() }
+        .onChange(of: directory) { defaults(fillRecent: false) }
+        .onChange(of: addDirs) { defaults() }
         .onChange(of: account) { defaults() }
         .onChange(of: hostId) { old, _ in
             // Folders and logins belong to a host.
@@ -133,7 +135,7 @@ struct DraftView: View {
 
     private var host: HostView? { model.host(hostId) }
     private var hostName: String { host?.name ?? "Choose a host" }
-    private var accounts: [AccountView] { (model.shell?.accounts ?? []).filter { $0.hostId == hostId } }
+    private var accounts: [AccountView] { model.eligibleAccounts(host: hostId, path: directory, extra: addDirs) }
     private var chosenAccount: AccountView? { accounts.first { $0.id == account } }
     private var provider: ProviderView? {
         host?.catalog?.providers.first { $0.kind == chosenAccount?.provider } ?? host?.catalog?.providers.first
@@ -149,12 +151,12 @@ struct DraftView: View {
                 }
             }
             if !accounts.isEmpty { Divider() }
-            if let chosenAccount, !chosenAccount.signedIn {
+            if let chosenAccount, !chosenAccount.signedIn, !chosenAccount.requiresImport {
                 Button("Sign in to \(chosenAccount.name)…") { signingIn = true }
             }
-            Button("Add a login…") { addingLogin = true }
+            if host?.catalog?.managed != true { Button("Add a login…") { addingLogin = true } }
         } label: {
-            Label(chosenAccount?.name ?? "Add a login", systemImage: "person.crop.circle")
+            Label(chosenAccount?.name ?? "Choose a subscription", systemImage: "person.crop.circle")
         }
         .macMenu()
         .help("Which login runs this thread")
@@ -183,7 +185,10 @@ struct DraftView: View {
     private var missing: String? {
         if host == nil { return "Choose the host to run on." }
         if directory.isEmpty { return "Choose the folder on \(hostName) to work in." }
-        guard let chosenAccount else { return "Add a login to run the thread with." }
+        guard let chosenAccount else {
+            return accounts.isEmpty ? "Choose folders in one domain with an available subscription." : "Choose a subscription."
+        }
+        if chosenAccount.requiresImport && !chosenAccount.signedIn { return "Import this Codex login on the server host." }
         if !chosenAccount.signedIn { return "\(chosenAccount.name) is signed out. Sign in from its menu." }
         if chosenModel == nil { return "Waiting for \(hostName) to say which models it has…" }
         return nil
@@ -192,17 +197,22 @@ struct DraftView: View {
     private var ready: Bool { missing == nil }
 
     private func send() {
+        guard ready else { return }
         model.startThread(NewThread(hostId: hostId, path: directory, addDirs: addDirs, accountId: account,
                                     model: modelId, text: text.trimmingCharacters(in: .whitespacesAndNewlines),
                                     worktree: worktree, permissionMode: permissionMode))
     }
 
-    /// Fill in what was used last, or the first choice there is.
-    private func defaults() {
+    private func defaults() { defaults(fillRecent: true) }
+
+    private func defaults(fillRecent: Bool) {
         if host == nil, let first = model.hosts.first { hostId = first.id }
-        if chosenAccount == nil, let first = accounts.first { account = first.id }
+        if chosenAccount == nil {
+            let choices = accounts
+            account = choices.count == 1 ? choices[0].id : ""
+        }
         if chosenModel == nil, let provider { modelId = provider.defaultModel }
-        if directory.isEmpty, let recent = model.shell?.threads.first(where: { $0.info.hostId == hostId })?.info.projectPath,
+        if fillRecent, directory.isEmpty, let recent = model.shell?.threads.first(where: { $0.info.hostId == hostId })?.info.projectPath,
            !recent.isEmpty { directory = recent }
     }
 }

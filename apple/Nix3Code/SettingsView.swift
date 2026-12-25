@@ -127,7 +127,9 @@ private struct LoginRow: View {
                     .font(.caption).foregroundStyle(account.signedIn ? Color.secondary : Color.orange)
             }
             Spacer()
-            if !account.signedIn {
+            if account.requiresImport {
+                Text("Host import").font(.caption)
+            } else if !account.signedIn {
                 Button("Sign in", action: onSignIn)
                     .buttonStyle(.bordered)
                     .controlSize(.small)

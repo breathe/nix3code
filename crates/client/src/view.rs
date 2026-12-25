@@ -69,6 +69,7 @@ pub struct ProjectView {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountView {
+    pub requires_import: bool,
     pub id: String,
     pub host_id: String,
     /// The provider kind, as in the catalog: "claude", "antigravity".
@@ -83,6 +84,42 @@ pub struct AccountView {
     pub email: Option<String>,
     /// The authorization domain the login belongs to, if any.
     pub domain_id: Option<String>,
+}
+
+impl ShellView {
+    /// Match the server's deepest path-component root, including unassigned
+    /// folders. Never offer an account for a mixed-domain draft.
+    pub fn eligible_accounts(&self, host: &str, path: &str, extra: &[String]) -> Vec<&AccountView> {
+        let domain = |path: &str| {
+            let path = std::path::Path::new(path);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return None;
+            }
+            Some(
+                self.domains
+                    .iter()
+                    .filter(|d| d.host_id == host)
+                    .flat_map(|d| d.roots.iter().map(move |r| (d, std::path::Path::new(r))))
+                    .filter(|(_, root)| path.starts_with(root))
+                    .max_by_key(|(_, root)| root.components().count())
+                    .map(|(d, _)| d.id.as_str()),
+            )
+        };
+        let Some(primary) = domain(path) else {
+            return vec![];
+        };
+        if extra.iter().any(|p| domain(p) != Some(primary)) {
+            return vec![];
+        }
+        self.accounts
+            .iter()
+            .filter(|a| a.host_id == host && a.domain_id.as_deref() == primary)
+            .collect()
+    }
 }
 
 /// An authorization domain on a host: the logins, directories and credentials that go together.
@@ -939,7 +976,13 @@ pub fn shell_view(
         accounts: s
             .accounts
             .iter()
+            .filter(|a| {
+                catalog
+                    .and_then(|c| c.subscription_ids.as_ref())
+                    .is_none_or(|ids| ids.contains(&a.id))
+            })
             .map(|a| AccountView {
+                requires_import: catalog.is_some_and(|c| c.import_ids.contains(&a.id)),
                 id: a.id.clone(),
                 host_id: host_id.to_owned(),
                 provider: a.provider.clone(),
@@ -1982,6 +2025,61 @@ pub(crate) fn admission_summary(task: &serde_json::Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn account_choices_follow_host_and_deepest_domain_for_every_folder() {
+        let account = |host: &str, domain: Option<&str>| AccountView {
+            host_id: host.into(),
+            domain_id: domain.map(str::to_owned),
+            requires_import: false,
+            provider: "codex".into(),
+            id: host.into(),
+            label: "test".into(),
+            name: "test".into(),
+            signed_in: true,
+            email: None,
+        };
+        let domain = |id: &str, root: &str| DomainView {
+            id: id.into(),
+            host_id: "mac".into(),
+            name: id.into(),
+            roots: vec![root.into()],
+            authorities: vec![],
+        };
+        let shell = ShellView {
+            projects: vec![],
+            threads: vec![],
+            accounts: vec![
+                account("mac", Some("oss")),
+                account("mac", Some("oss")),
+                account("linux", Some("oss")),
+                account("mac", Some("private")),
+                account("mac", None),
+            ],
+            domains: vec![domain("oss", "/src"), domain("private", "/src/internal")],
+        };
+        assert_eq!(
+            shell
+                .eligible_accounts("mac", "/src/repo", &["/src/lib".into()])
+                .len(),
+            2
+        );
+        assert_eq!(
+            shell.eligible_accounts("mac", "/src/internal", &[]),
+            vec![&shell.accounts[3]]
+        );
+        assert_eq!(
+            shell.eligible_accounts("mac", "/src2", &[]),
+            vec![&shell.accounts[4]]
+        );
+        for path in ["/src/internal", "/elsewhere", "relative", "/src/../src"] {
+            assert!(
+                shell
+                    .eligible_accounts("mac", "/src", &[path.into()])
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn admission_rows_preserve_failures_and_avoid_inferring_publication() {

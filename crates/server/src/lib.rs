@@ -9,6 +9,7 @@ pub mod domain;
 pub mod engine;
 pub mod evidence;
 pub mod git;
+pub mod import;
 pub mod listener;
 pub mod mcp;
 pub mod provable_ops;

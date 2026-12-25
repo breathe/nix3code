@@ -328,6 +328,10 @@ pub mod ops {
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct CatalogReply {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub subscription_ids: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub import_ids: Vec<String>,
         pub host: String,
         pub providers: Vec<Provider>,
         /// Active OS confinement boundary for agent CLIs on this host

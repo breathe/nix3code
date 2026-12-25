@@ -303,18 +303,6 @@ pub trait Provider: Send + Sync + 'static {
     /// Wire identifier stored on accounts (`"claude"`, `"antigravity"`, ...).
     fn kind(&self) -> &'static str;
 
-    /// Prepare a fresh, host-created profile for an explicitly selected machine login.
-    fn machine_login(
-        &self,
-        _home: &Path,
-        _profile: &Path,
-        _identity: &str,
-    ) -> Result<Arc<dyn Provider>> {
-        Err(Error::Refused(
-            "machine login unsupported for this provider".into(),
-        ))
-    }
-
     /// Display name shown to users (`"Claude"`, `"Antigravity"`, ...).
     fn name(&self) -> &'static str;
 
