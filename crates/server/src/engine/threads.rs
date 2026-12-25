@@ -1084,7 +1084,7 @@ impl Engine {
         }
         let add_dirs: Vec<PathBuf> = thread.add_dirs.iter().map(PathBuf::from).collect();
         let prov = self.inner.provider(&account.provider)?;
-        let account_config_dir = self.profile_dir(account)?;
+        let account_config_dir = self.profile_dir(&account.id)?;
         let bwrap = self.inner.bwrap.lock().unwrap().clone();
         let (mut policy, cargo_target_dir) = crate::confinement::build_session_policy(
             &self.inner.cfg.home,

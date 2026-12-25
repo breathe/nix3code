@@ -22,21 +22,26 @@ impl Engine {
         Ok(self.inner.restrict_subscriptions(self.shell()?))
     }
 
-    // Historical accounts can still appear in transcripts. Never open a
-    // previously adopted host directory for login, probes, or a new session.
-    pub(super) fn profile_dir(&self, account: &nc_protocol::Account) -> Result<PathBuf> {
+    // The persisted config_dir may describe an adopted host login from an
+    // older release. Derive the live profile solely from the subscription ID.
+    pub(super) fn profile_dir(&self, id: &str) -> Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
         let root = self.home().join("accounts");
-        let path = root.join(&account.id);
-        if uuid::Uuid::parse_str(&account.id).is_err()
-            || path != Path::new(&account.config_dir)
+        let dir = root.join(id);
+        if !root.is_absolute()
+            || uuid::Uuid::parse_str(id).is_err()
             || root.is_symlink()
-            || path.is_symlink()
+            || dir.is_symlink()
         {
             return Err(Error::Invalid(
-                "This login needs a new nix3code-owned profile.".into(),
+                "Invalid subscription profile directory".into(),
             ));
         }
-        Ok(path)
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)?;
+        Ok(dir)
     }
 
     pub fn add_account(&self, label: &str) -> Result<String> {
@@ -77,23 +82,7 @@ impl Engine {
             )));
         }
         let id = new_id();
-        let dir = self.home().join("accounts").join(&id);
-        if !dir.is_absolute() {
-            return Err(Error::NotFound(format!(
-                "absolute directory, got {}",
-                dir.display()
-            )));
-        }
-        use std::os::unix::fs::DirBuilderExt;
-        let root = self.home().join("accounts");
-        if root.is_symlink() {
-            return Err(Error::Invalid("invalid account directory".into()));
-        }
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(root)?;
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let dir = self.profile_dir(&id)?;
         let mut events = vec![Event::AccountAdded {
             account_id: id.clone(),
             provider: prov.kind().to_owned(),
@@ -272,7 +261,7 @@ impl Engine {
             signed_in: account.signed_in.unwrap_or(false),
             email: account.email.clone(),
         };
-        let dir = self.profile_dir(&account)?;
+        let dir = self.profile_dir(&account.id)?;
         let Some(status) = self
             .inner
             .provider(&account.provider)?
@@ -316,7 +305,7 @@ impl Engine {
     pub async fn login_start(&self, id: &str) -> Result<ops::LoginStarted> {
         let account = self.active_account(id)?;
         let prov = self.inner.provider(&account.provider)?;
-        let dir = self.profile_dir(&account)?;
+        let dir = self.profile_dir(&account.id)?;
         let handle = prov
             .start_login(&dir, &self.inner.cfg.env)
             .await

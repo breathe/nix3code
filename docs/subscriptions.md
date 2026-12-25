@@ -39,6 +39,6 @@ The provider renews the session in its private nix3code profile.
 
 Each profile lives under the server’s own accounts directory. Clients cannot
 choose a filesystem path. An old externally linked account keeps its history,
-but needs a new label and sign-in for future work. Remove any `machine_login`
+and label. Sign in again to its fresh profile. The old credentials stay in place. Remove any `machine_login`
 or `import_workspace` settings before upgrading. Use a fresh label when
 replacing an import. Never put provider tokens in Nix or server configuration.

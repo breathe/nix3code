@@ -1194,3 +1194,43 @@ async fn peer_review_returns_only_the_resumed_answer_after_restart() {
     assert!(!prompts[1].contains("partial review"));
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn previously_adopted_login_keeps_identity_but_starts_signed_out() {
+    let w = World::new("adopted");
+    std::fs::create_dir_all(&w.home).unwrap();
+    let old = w.project.join("signed-in");
+    std::fs::write(&old, "legacy@example.com").unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    nc_store::Store::open(&w.home.join("state.sqlite"))
+        .unwrap()
+        .append(
+            1,
+            &[
+                Event::AccountAdded {
+                    account_id: id.clone(),
+                    provider: "claude".into(),
+                    label: "personal".into(),
+                    config_dir: w.project.display().to_string(),
+                },
+                Event::AccountChecked {
+                    account_id: id.clone(),
+                    signed_in: true,
+                    email: Some("legacy@example.com".into()),
+                },
+            ],
+        )
+        .unwrap();
+    let e = w.engine(&Fake::default());
+    assert!(!e.check_account(&id).await.unwrap().signed_in);
+    e.login_start(&id).await.unwrap();
+    assert!(
+        e.login_finish(&id, nc_server::testkit::GOOD_CODE)
+            .await
+            .unwrap()
+            .signed_in
+    );
+    assert_eq!(e.shell().unwrap().accounts[0].label, "personal");
+    assert_eq!(std::fs::read_to_string(old).unwrap(), "legacy@example.com");
+    assert!(w.home.join("accounts").join(id).join("signed-in").is_file());
+}
