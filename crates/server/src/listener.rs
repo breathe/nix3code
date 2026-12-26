@@ -3,7 +3,7 @@
 
 mod external;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -40,6 +40,14 @@ pub struct AgentRunGrant {
     pub revocation_id: Vec<u8>,
 }
 
+/// Metadata bound to a live ephemeral agent-run token minted by this server process.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveAgentRun {
+    thread_id: String,
+    /// Original authorization domain pinned when the session/grant was minted.
+    domain_id: Option<String>,
+}
+
 /// What every connection shares.
 pub struct Server {
     pub engine: Engine,
@@ -48,10 +56,10 @@ pub struct Server {
     /// The Tailscale login that may enroll devices: the owner of the server's node.
     pub owner: String,
     pub identify: Arc<dyn Identify>,
-    /// Live (non-revoked) ephemeral agent-run root token ids minted by THIS server process.
-    /// Starts empty on restart so prior-process tokens (including copied superseded tokens)
-    /// are immediately rejected across restarts without growing persistent storage.
-    active_runs: Mutex<HashSet<Vec<u8>>>,
+    /// Live (non-revoked) ephemeral agent-run root token ids minted by THIS server process,
+    /// pinned to their thread and original authorization domain. Starts empty on restart so
+    /// prior-process tokens (including copied superseded tokens) are immediately rejected.
+    active_runs: Mutex<HashMap<Vec<u8>, ActiveAgentRun>>,
     /// Set when the server stops: every connection closes, so a graceful shutdown finishes.
     stop: tokio::sync::watch::Sender<bool>,
 }
@@ -78,9 +86,14 @@ impl Server {
         }
     }
 
-    /// Mint an ephemeral P-256 key and a short-lived Biscuit token attenuated to
-    /// `AGENT_OPERATIONS` and `thread_id`, for local MCP calls during one agent run.
-    pub fn mint_agent_run(&self, thread_id: &str, ttl: Duration) -> Result<AgentRunGrant, Refusal> {
+    /// Issue an ephemeral P-256 key and thread-attenuated Biscuit token WITHOUT activating it
+    /// in `active_runs` yet. Callers activate it either immediately (`mint_agent_run`) or
+    /// atomically against still-active predecessors (`activate_replacement_run`).
+    fn issue_unregistered_agent_run(
+        &self,
+        thread_id: &str,
+        ttl: Duration,
+    ) -> Result<AgentRunGrant, Refusal> {
         let key = FileKey::generate();
         let expires_at = SystemTime::now() + ttl;
         let token = self.authority.issue_agent_run(
@@ -94,15 +107,57 @@ impl Server {
             .into_iter()
             .next()
             .ok_or_else(|| Refusal::Token("no revocation id".into()))?;
-        self.active_runs
-            .lock()
-            .unwrap()
-            .insert(revocation_id.clone());
         Ok(AgentRunGrant {
             token,
             key,
             revocation_id,
         })
+    }
+
+    /// Mint an ephemeral P-256 key and a short-lived Biscuit token attenuated to
+    /// `AGENT_OPERATIONS` and `thread_id`, pinned to the thread's current authorization domain.
+    pub fn mint_agent_run(&self, thread_id: &str, ttl: Duration) -> Result<AgentRunGrant, Refusal> {
+        let domain_id = self
+            .engine
+            .verify_active_thread_domain(thread_id)
+            .map_err(|e| Refusal::Denied(e.to_string()))?;
+        let grant = self.issue_unregistered_agent_run(thread_id, ttl)?;
+        self.active_runs.lock().unwrap().insert(
+            grant.revocation_id.clone(),
+            ActiveAgentRun {
+                thread_id: thread_id.to_owned(),
+                domain_id,
+            },
+        );
+        Ok(grant)
+    }
+
+    /// Atomically verify that every `required_active` root token id is still present in
+    /// `active_runs` (and not persistently revoked) and, under the same lock, activate `new_id`.
+    /// Prevents a concurrent `revoke_agent_run` from racing between checking the old grant and
+    /// activating its replacement.
+    pub(crate) fn activate_replacement_run(
+        &self,
+        required_active: &[Vec<u8>],
+        new_id: Vec<u8>,
+        run: ActiveAgentRun,
+    ) -> bool {
+        if required_active.is_empty() {
+            return false;
+        }
+        if self
+            .engine
+            .with_store(|s| s.is_revoked(required_active))
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        let mut runs = self.active_runs.lock().unwrap();
+        if !required_active.iter().all(|id| runs.contains_key(id)) {
+            return false;
+        }
+        runs.insert(new_id, run);
+        true
     }
 
     /// Immediately revoke an ephemeral agent-run token (for example when its turn ends).
@@ -112,7 +167,7 @@ impl Server {
 
     /// True when `revocation_id` is still an active, non-revoked agent-run grant on this server.
     pub(crate) fn is_agent_run_active(&self, revocation_id: &[u8]) -> bool {
-        let in_mem = self.active_runs.lock().unwrap().contains(revocation_id);
+        let in_mem = self.active_runs.lock().unwrap().contains_key(revocation_id);
         if !in_mem {
             return false;
         }
@@ -206,7 +261,7 @@ impl RenewError {
 }
 
 impl McpRunRotator {
-    fn write_creds(&self, grant: &AgentRunGrant) -> Result<(), String> {
+    fn write_tmp_creds(&self, grant: &AgentRunGrant) -> Result<(), String> {
         let creds = crate::mcp::BridgeCreds {
             addr: self.mcp_addr.to_string(),
             thread_id: self.thread_id.clone(),
@@ -216,6 +271,11 @@ impl McpRunRotator {
         let bytes = serde_json::to_vec(&creds).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(&self.tmp_path);
         write_private_file(&self.tmp_path, &bytes).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn write_creds(&self, grant: &AgentRunGrant) -> Result<(), String> {
+        self.write_tmp_creds(grant)?;
         std::fs::rename(&self.tmp_path, &self.creds_path).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -263,18 +323,17 @@ impl McpRunRotator {
         };
 
         // Never mint a replacement after an explicit external revocation of the active grant.
-        let mut has_active = false;
-        let mut externally_revoked = false;
-        for (rev_id, revoke_after) in &st.active_tokens {
-            if revoke_after.is_none() {
-                has_active = true;
-                if !server.is_agent_run_active(rev_id) {
-                    externally_revoked = true;
-                    break;
-                }
-            }
-        }
-        if !has_active || externally_revoked {
+        let current_active_ids: Vec<Vec<u8>> = st
+            .active_tokens
+            .iter()
+            .filter(|(_, revoke_after)| revoke_after.is_none())
+            .map(|(rev_id, _)| rev_id.clone())
+            .collect();
+        if current_active_ids.is_empty()
+            || !current_active_ids
+                .iter()
+                .all(|rev_id| server.is_agent_run_active(rev_id))
+        {
             self.revoke_all_locked(&mut st);
             return Err(RenewError::Fatal("MCP session grant was revoked".into()));
         }
@@ -300,14 +359,32 @@ impl McpRunRotator {
         if now + self.renew_margin < st.expires_at {
             return Ok(());
         }
+        // Issue the candidate token without activating it yet, stage the private temp file,
+        // then atomically verify predecessors are still active while activating the replacement.
         let grant = server
-            .mint_agent_run(&self.thread_id, self.ttl)
+            .issue_unregistered_agent_run(&self.thread_id, self.ttl)
             .map_err(|e| RenewError::Fatal(e.to_string()))?;
-        if let Err(e) = self.write_creds(&grant) {
-            // Do not leave an untracked grant active or a partial temp file on disk.
-            server.revoke_agent_run(&grant.revocation_id);
+        if let Err(e) = self.write_tmp_creds(&grant) {
             let _ = std::fs::remove_file(&self.tmp_path);
             return Err(RenewError::Transient(e));
+        }
+        let activated = server.activate_replacement_run(
+            &current_active_ids,
+            grant.revocation_id.clone(),
+            ActiveAgentRun {
+                thread_id: self.thread_id.clone(),
+                domain_id: self.initial_domain.clone(),
+            },
+        );
+        if !activated {
+            let _ = std::fs::remove_file(&self.tmp_path);
+            self.revoke_all_locked(&mut st);
+            return Err(RenewError::Fatal("MCP session grant was revoked".into()));
+        }
+        if let Err(e) = std::fs::rename(&self.tmp_path, &self.creds_path) {
+            server.revoke_agent_run(&grant.revocation_id);
+            let _ = std::fs::remove_file(&self.tmp_path);
+            return Err(RenewError::Transient(e.to_string()));
         }
         let revoke_old_at = now + self.overlap_grace;
         for (_, revoke_after) in &mut st.active_tokens {
@@ -667,8 +744,8 @@ impl Server {
 
     /// Authorize a local MCP agent-run request. In addition to full Biscuit + P-256 verification
     /// and persistent store revocations, requires the token's root revocation id to be in THIS
-    /// server process's live `active_runs` set so revoked, superseded, and prior-process tokens
-    /// cannot survive revocation or server restart.
+    /// server process's live `active_runs` map AND verifies the thread is still active in the
+    /// exact authorization domain pinned when the grant was minted.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn authorize_mcp_request(
         &self,
@@ -682,11 +759,21 @@ impl Server {
         now: u64,
     ) -> Result<(), Refusal> {
         let revoked = |ids: &[Vec<u8>]| {
-            let active = {
+            let active_run = {
                 let runs = self.active_runs.lock().unwrap();
-                ids.first().is_some_and(|root_id| runs.contains(root_id))
+                ids.first().and_then(|root_id| runs.get(root_id).cloned())
             };
-            if !active {
+            let Some(run) = active_run else {
+                return true;
+            };
+            let domain_ok = self
+                .engine
+                .verify_active_thread_domain(&run.thread_id)
+                .is_ok_and(|current| current == run.domain_id);
+            if !domain_ok {
+                if let Some(root_id) = ids.first() {
+                    self.active_runs.lock().unwrap().remove(root_id);
+                }
                 return true;
             }
             self.engine
@@ -1417,6 +1504,29 @@ mod tests {
         let recovered: crate::mcp::BridgeCreds =
             serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
         assert_ne!(recovered.token, after_sleep.token);
+
+        // 3. Atomic compare-and-activate refuses replacement if predecessor was revoked concurrently.
+        let current_rev_id = nc_trust::revocation_ids(&recovered.token, server.authority.public())
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let candidate = server
+            .issue_unregistered_agent_run(&tid, Duration::from_secs(60))
+            .unwrap();
+        server.revoke_agent_run(&current_rev_id);
+        assert!(
+            !server.activate_replacement_run(
+                &[current_rev_id],
+                candidate.revocation_id.clone(),
+                ActiveAgentRun {
+                    thread_id: tid.clone(),
+                    domain_id: None,
+                },
+            ),
+            "replacement must not activate once predecessor was revoked"
+        );
+        assert!(!server.is_agent_run_active(&candidate.revocation_id));
 
         rotator.close();
         assert!(server.active_runs.lock().unwrap().is_empty());

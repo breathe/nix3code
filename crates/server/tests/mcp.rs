@@ -2743,6 +2743,26 @@ async fn mcp_renewal_security_invariants_revocation_both_moved_domain_and_restar
         .unwrap();
     server.engine.assign_account(&acc, Some(&dom_work)).unwrap();
 
+    // IMMEDIATELY (before any new turn or renewal): the live session's old grant must already
+    // be refused at request authorization because it was pinned to `dom_oss`, not `dom_work`.
+    let old_key = FileKey::from_bytes(&hex::decode(&old_creds.key_hex).unwrap()).unwrap();
+    let (st_mid, body_mid) = post_mcp(
+        mcp_addr,
+        &old_key,
+        &old_creds.token,
+        &tid_move,
+        json!({ "jsonrpc": "2.0", "id": 20, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st_mid, StatusCode::UNAUTHORIZED);
+    assert!(
+        body_mid["raw"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("revoked"),
+        "live grant pinned to old domain must be rejected immediately on request"
+    );
+
     fake.script(vec![Step::Text("turn 2".into())]);
     server
         .engine
@@ -2767,7 +2787,6 @@ async fn mcp_renewal_security_invariants_revocation_both_moved_domain_and_restar
         launches_before + 2,
         "provider session must restart immediately when thread domain changes"
     );
-    let old_key = FileKey::from_bytes(&hex::decode(&old_creds.key_hex).unwrap()).unwrap();
     let (st_old, _) = post_mcp(
         mcp_addr,
         &old_key,
@@ -3073,8 +3092,14 @@ async fn mcp_bridge_dispatches_concurrent_requests_without_hol_blocking_and_pres
         "s3cr3t-value"
     );
 
-    // 4. Revoke the grant and verify non-200 HTTP errors preserve the caller's JSON-RPC id.
+    // 4. Revoke the grant: unauthorized notifications must produce NO reply, while requests
+    // must receive a matching-id 401 error.
     w.server.revoke_agent_run(&grant.revocation_id);
+    let denied_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
     let denied_req = json!({
         "jsonrpc": "2.0",
         "id": "err-id-401",
@@ -3082,7 +3107,7 @@ async fn mcp_bridge_dispatches_concurrent_requests_without_hol_blocking_and_pres
         "params": {}
     });
     stdin
-        .write_all(format!("{denied_req}\n").as_bytes())
+        .write_all(format!("{denied_notif}\n{denied_req}\n").as_bytes())
         .await
         .unwrap();
     let err_reply: Value = serde_json::from_str(

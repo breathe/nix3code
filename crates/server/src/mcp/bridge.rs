@@ -35,11 +35,22 @@ type BridgeError = Box<dyn std::error::Error + Send + Sync>;
 /// head-of-line blocks status checks or reads over the same bridge.
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
 
-fn extract_rpc_id(body: &[u8]) -> Value {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("id").cloned())
-        .unwrap_or(Value::Null)
+#[derive(Debug, PartialEq)]
+enum RpcReplyId {
+    /// JSON-RPC 2.0 notification (object with no `"id"` member): never emit a reply.
+    Notification,
+    /// Request with an explicit `"id"` (including explicit `null`) or malformed JSON (`null`).
+    Reply(Value),
+}
+
+fn classify_rpc_id(body: &[u8]) -> RpcReplyId {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(map)) => match map.get("id") {
+            Some(id) => RpcReplyId::Reply(id.clone()),
+            None => RpcReplyId::Notification,
+        },
+        _ => RpcReplyId::Reply(Value::Null),
+    }
 }
 
 fn rpc_error_frame(id: Value, message: String) -> Vec<u8> {
@@ -51,82 +62,144 @@ fn rpc_error_frame(id: Value, message: String) -> Vec<u8> {
     .expect("json-rpc error frame serializes")
 }
 
+/// Convert an HTTP response or transport error from `POST /v1/mcp` into the JSON-RPC stdout
+/// frame to emit (if any). Preserves request `id`s on empty or non-200 HTTP errors and never
+/// emits unsolicited replies for JSON-RPC notifications.
+fn response_frame(body: &[u8], result: Result<(StatusCode, Bytes), String>) -> Option<Vec<u8>> {
+    let reply_id = classify_rpc_id(body);
+    match result {
+        Ok((StatusCode::ACCEPTED, _)) => None,
+        Ok((StatusCode::OK, resp_bytes)) => {
+            if resp_bytes.is_empty() {
+                None
+            } else {
+                Some(resp_bytes.to_vec())
+            }
+        }
+        Ok((status, resp_bytes)) => match reply_id {
+            RpcReplyId::Notification => None,
+            RpcReplyId::Reply(id) => {
+                let msg = String::from_utf8_lossy(&resp_bytes);
+                let detail = if msg.trim().is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {msg}")
+                };
+                Some(rpc_error_frame(id, detail))
+            }
+        },
+        Err(err) => match reply_id {
+            RpcReplyId::Notification => None,
+            RpcReplyId::Reply(id) => Some(rpc_error_frame(
+                id,
+                format!("bridge transport error: {err}"),
+            )),
+        },
+    }
+}
+
 /// Stdio-to-HTTP MCP bridge (`nix3code mcp-bridge`): reads newline-delimited JSON-RPC 2.0
-/// frames from stdin, dispatches them concurrently (bounded by [`MAX_IN_FLIGHT_REQUESTS`]),
-/// re-reads the run's rotated credentials file per request, signs each with the active ephemeral
-/// P-256 key and attenuated Biscuit token, POSTs to `POST /v1/mcp`, and writes serialized
-/// JSON-RPC reply lines to stdout with matching request `id`s.
+/// frames from stdin, dispatches them concurrently (bounded by [`MAX_IN_FLIGHT_REQUESTS`]) with
+/// bounded input/output backpressure, re-reads the run's rotated credentials file per request,
+/// signs each with the active ephemeral P-256 key and attenuated Biscuit token, POSTs to
+/// `POST /v1/mcp`, and writes serialized JSON-RPC reply lines to stdout with matching request
+/// `id`s. Exits promptly if stdout closes.
 pub async fn run_bridge() -> Result<(), BridgeError> {
     use std::io::{BufRead, Write};
     use std::sync::Arc;
 
     // Fail fast at launch if the credentials path is missing or malformed.
     let _ = bridge_credentials()?;
-    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<String>>();
+    let (line_tx, mut line_rx) =
+        tokio::sync::mpsc::channel::<std::io::Result<String>>(MAX_IN_FLIGHT_REQUESTS);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
-            if line_tx.send(line).is_err() {
+            if line_tx.blocking_send(line).is_err() {
                 break;
             }
         }
     });
 
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(MAX_IN_FLIGHT_REQUESTS * 2);
+    let (stdout_closed_tx, mut stdout_closed_rx) = tokio::sync::watch::channel(false);
     let writer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let mut stdout = std::io::stdout().lock();
-        while let Some(frame) = out_rx.blocking_recv() {
-            stdout.write_all(&frame)?;
-            if !frame.ends_with(b"\n") {
-                stdout.write_all(b"\n")?;
+        let res = (|| -> std::io::Result<()> {
+            while let Some(frame) = out_rx.blocking_recv() {
+                stdout.write_all(&frame)?;
+                if !frame.ends_with(b"\n") {
+                    stdout.write_all(b"\n")?;
+                }
+                stdout.flush()?;
             }
-            stdout.flush()?;
-        }
-        Ok(())
+            Ok(())
+        })();
+        let _ = stdout_closed_tx.send(true);
+        res
     });
 
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
-    while let Some(line) = line_rx.recv().await {
-        let line = line?;
+    let mut read_err: Option<std::io::Error> = None;
+    loop {
+        let next_line = tokio::select! {
+            biased;
+            changed = stdout_closed_rx.changed() => {
+                if changed.is_err() || *stdout_closed_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            line = line_rx.recv() => line,
+        };
+        let Some(line) = next_line else {
+            break;
+        };
+        let line = match line {
+            Ok(line) => line,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let body = trimmed.as_bytes().to_vec();
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break;
+        let permit = tokio::select! {
+            biased;
+            changed = stdout_closed_rx.changed() => {
+                if changed.is_err() || *stdout_closed_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            p = sem.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            },
         };
         let out = out_tx.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let frame = match post_with_rotation_retry(&body).await {
-                Ok((status, resp_bytes)) => {
-                    if status == StatusCode::ACCEPTED || resp_bytes.is_empty() {
-                        None
-                    } else if status != StatusCode::OK {
-                        let msg = String::from_utf8_lossy(&resp_bytes);
-                        Some(rpc_error_frame(
-                            extract_rpc_id(&body),
-                            format!("HTTP {status}: {msg}"),
-                        ))
-                    } else {
-                        Some(resp_bytes.to_vec())
-                    }
-                }
-                Err(err) => Some(rpc_error_frame(
-                    extract_rpc_id(&body),
-                    format!("bridge transport error: {err}"),
-                )),
-            };
-            if let Some(bytes) = frame {
-                let _ = out.send(bytes);
+            let res = post_with_rotation_retry(&body)
+                .await
+                .map_err(|e| e.to_string());
+            if let Some(bytes) = response_frame(&body, res) {
+                let _ = out.send(bytes).await;
             }
         });
     }
 
-    // Dropping `out_tx` allows `writer` to finish once every spawned request completes.
+    // Stop reading further stdin and wait for in-flight requests + stdout writer to drain.
+    drop(line_rx);
     drop(out_tx);
-    writer.await??;
+    let write_res = writer.await?;
+    if let Some(e) = read_err {
+        return Err(e.into());
+    }
+    write_res?;
     Ok(())
 }
 
@@ -222,4 +295,60 @@ pub async fn refresh_shell(last: bool) -> Result<(), BridgeError> {
     out.write_all(&[0])?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_frame_preserves_ids_on_empty_http_errors_and_silences_notifications() {
+        let req = br#"{"jsonrpc":"2.0","id":42,"method":"tools/list"}"#;
+        let notif = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let explicit_null = br#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#;
+        let malformed = b"not-json";
+
+        // Empty HTTP 401 and 500 must still produce a JSON-RPC error with the caller's id.
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::INTERNAL_SERVER_ERROR] {
+            let frame = response_frame(req, Ok((status, Bytes::new())))
+                .expect("empty HTTP error must emit error reply for request");
+            let parsed: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(parsed["id"], 42);
+            assert!(
+                parsed["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("HTTP")
+            );
+        }
+
+        // Notifications (absent "id") must never receive unsolicited replies on errors.
+        assert!(
+            response_frame(
+                notif,
+                Ok((StatusCode::UNAUTHORIZED, Bytes::from_static(b"revoked")))
+            )
+            .is_none()
+        );
+        assert!(
+            response_frame(notif, Ok((StatusCode::INTERNAL_SERVER_ERROR, Bytes::new()))).is_none()
+        );
+        assert!(response_frame(notif, Err("connection refused".into())).is_none());
+
+        // Explicit `"id": null` and malformed JSON still receive `"id": null`.
+        let null_frame =
+            response_frame(explicit_null, Ok((StatusCode::UNAUTHORIZED, Bytes::new())))
+                .expect("explicit null id gets error reply");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&null_frame).unwrap()["id"],
+            Value::Null
+        );
+
+        let bad_frame = response_frame(malformed, Err("boom".into()))
+            .expect("malformed JSON gets null-id error reply");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bad_frame).unwrap()["id"],
+            Value::Null
+        );
+    }
 }
