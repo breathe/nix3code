@@ -30,12 +30,35 @@ pub struct BridgeCreds {
 
 type BridgeError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Maximum concurrent JSON-RPC requests dispatched by one stdio `mcp-bridge` process so a
+/// blocking call (`provable_prove`, `provable_admit` approval, `request_secret`) never
+/// head-of-line blocks status checks or reads over the same bridge.
+const MAX_IN_FLIGHT_REQUESTS: usize = 16;
+
+fn extract_rpc_id(body: &[u8]) -> Value {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("id").cloned())
+        .unwrap_or(Value::Null)
+}
+
+fn rpc_error_frame(id: Value, message: String) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32000, "message": message },
+    }))
+    .expect("json-rpc error frame serializes")
+}
+
 /// Stdio-to-HTTP MCP bridge (`nix3code mcp-bridge`): reads newline-delimited JSON-RPC 2.0
-/// frames from stdin, re-reads the run's rotated credentials file, signs each request with the
-/// active ephemeral P-256 key and attenuated Biscuit token, POSTs to `POST /v1/mcp`, and writes
-/// the JSON-RPC reply line to stdout.
+/// frames from stdin, dispatches them concurrently (bounded by [`MAX_IN_FLIGHT_REQUESTS`]),
+/// re-reads the run's rotated credentials file per request, signs each with the active ephemeral
+/// P-256 key and attenuated Biscuit token, POSTs to `POST /v1/mcp`, and writes serialized
+/// JSON-RPC reply lines to stdout with matching request `id`s.
 pub async fn run_bridge() -> Result<(), BridgeError> {
     use std::io::{BufRead, Write};
+    use std::sync::Arc;
 
     // Fail fast at launch if the credentials path is missing or malformed.
     let _ = bridge_credentials()?;
@@ -49,36 +72,61 @@ pub async fn run_bridge() -> Result<(), BridgeError> {
         }
     });
 
-    let mut stdout = std::io::stdout();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let mut stdout = std::io::stdout().lock();
+        while let Some(frame) = out_rx.blocking_recv() {
+            stdout.write_all(&frame)?;
+            if !frame.ends_with(b"\n") {
+                stdout.write_all(b"\n")?;
+            }
+            stdout.flush()?;
+        }
+        Ok(())
+    });
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
     while let Some(line) = line_rx.recv().await {
         let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let body = trimmed.as_bytes();
-        let (status, resp_bytes) = post_with_rotation_retry(body).await?;
-        if status == StatusCode::ACCEPTED || resp_bytes.is_empty() {
-            continue;
-        }
-        if status != StatusCode::OK {
-            let msg = String::from_utf8_lossy(&resp_bytes);
-            let err_line = serde_json::to_string(&json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32000, "message": format!("HTTP {status}: {msg}") },
-            }))?;
-            stdout.write_all(err_line.as_bytes())?;
-            stdout.write_all(b"\n")?;
-            stdout.flush()?;
-            continue;
-        }
-        stdout.write_all(&resp_bytes)?;
-        if !resp_bytes.ends_with(b"\n") {
-            stdout.write_all(b"\n")?;
-        }
-        stdout.flush()?;
+        let body = trimmed.as_bytes().to_vec();
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        let out = out_tx.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let frame = match post_with_rotation_retry(&body).await {
+                Ok((status, resp_bytes)) => {
+                    if status == StatusCode::ACCEPTED || resp_bytes.is_empty() {
+                        None
+                    } else if status != StatusCode::OK {
+                        let msg = String::from_utf8_lossy(&resp_bytes);
+                        Some(rpc_error_frame(
+                            extract_rpc_id(&body),
+                            format!("HTTP {status}: {msg}"),
+                        ))
+                    } else {
+                        Some(resp_bytes.to_vec())
+                    }
+                }
+                Err(err) => Some(rpc_error_frame(
+                    extract_rpc_id(&body),
+                    format!("bridge transport error: {err}"),
+                )),
+            };
+            if let Some(bytes) = frame {
+                let _ = out.send(bytes);
+            }
+        });
     }
+
+    // Dropping `out_tx` allows `writer` to finish once every spawned request completes.
+    drop(out_tx);
+    writer.await??;
     Ok(())
 }
 

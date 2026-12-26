@@ -48,8 +48,10 @@ pub struct Server {
     /// The Tailscale login that may enroll devices: the owner of the server's node.
     pub owner: String,
     pub identify: Arc<dyn Identify>,
-    /// Revoked ephemeral agent-run token ids (in memory; runs never survive restarts).
-    revoked_runs: Mutex<HashSet<Vec<u8>>>,
+    /// Live (non-revoked) ephemeral agent-run root token ids minted by THIS server process.
+    /// Starts empty on restart so prior-process tokens (including copied superseded tokens)
+    /// are immediately rejected across restarts without growing persistent storage.
+    active_runs: Mutex<HashSet<Vec<u8>>>,
     /// Set when the server stops: every connection closes, so a graceful shutdown finishes.
     stop: tokio::sync::watch::Sender<bool>,
 }
@@ -71,7 +73,7 @@ impl Server {
             verifier,
             owner,
             identify,
-            revoked_runs: Mutex::default(),
+            active_runs: Mutex::default(),
             stop: tokio::sync::watch::channel(false).0,
         }
     }
@@ -92,6 +94,10 @@ impl Server {
             .into_iter()
             .next()
             .ok_or_else(|| Refusal::Token("no revocation id".into()))?;
+        self.active_runs
+            .lock()
+            .unwrap()
+            .insert(revocation_id.clone());
         Ok(AgentRunGrant {
             token,
             key,
@@ -101,10 +107,19 @@ impl Server {
 
     /// Immediately revoke an ephemeral agent-run token (for example when its turn ends).
     pub fn revoke_agent_run(&self, revocation_id: &[u8]) {
-        self.revoked_runs
-            .lock()
-            .unwrap()
-            .insert(revocation_id.to_vec());
+        self.active_runs.lock().unwrap().remove(revocation_id);
+    }
+
+    /// True when `revocation_id` is still an active, non-revoked agent-run grant on this server.
+    pub(crate) fn is_agent_run_active(&self, revocation_id: &[u8]) -> bool {
+        let in_mem = self.active_runs.lock().unwrap().contains(revocation_id);
+        if !in_mem {
+            return false;
+        }
+        !self
+            .engine
+            .with_store(|s| s.is_revoked(&[revocation_id.to_vec()]))
+            .unwrap_or(true)
     }
 
     /// Wire automatic per-session MCP bridge provisioning into [`Engine`]: every spawned agent
@@ -175,6 +190,21 @@ struct McpRunRotator {
     state: Mutex<McpRunState>,
 }
 
+enum RenewError {
+    /// Permanent authority or lifecycle denial: fail closed and stop background renewal.
+    Fatal(String),
+    /// Transient I/O failure: preserve the background worker and retry after backoff.
+    Transient(String),
+}
+
+impl RenewError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Fatal(msg) | Self::Transient(msg) => msg,
+        }
+    }
+}
+
 impl McpRunRotator {
     fn write_creds(&self, grant: &AgentRunGrant) -> Result<(), String> {
         let creds = crate::mcp::BridgeCreds {
@@ -215,38 +245,70 @@ impl McpRunRotator {
         }
     }
 
-    /// Rotate credentials when within `renew_margin` of expiry (or already past expiry, e.g.
-    /// after host sleep), after re-verifying that the thread is still active in its original
-    /// authorization domain. Never extends revoked or changed authority.
-    fn refresh_if_needed(&self) -> Result<(), String> {
+    /// Re-verify live authority (never extending explicitly revoked credentials or changed
+    /// domains), revoke any due superseded tokens, and rotate when within `renew_margin` of
+    /// expiry (or already past expiry, e.g. after host sleep).
+    fn refresh_if_needed(&self) -> Result<(), RenewError> {
         let mut st = self.state.lock().unwrap();
         if st.closed {
-            return Err("MCP session credentials already closed".into());
+            return Err(RenewError::Fatal(
+                "MCP session credentials already closed".into(),
+            ));
         }
         let now = SystemTime::now();
         self.revoke_due_locked(&mut st, now);
-        if now + self.renew_margin < st.expires_at {
-            return Ok(());
-        }
         let Some(server) = self.server.upgrade() else {
             st.closed = true;
-            return Err("server shut down".into());
+            return Err(RenewError::Fatal("server shut down".into()));
         };
+
+        // Never mint a replacement after an explicit external revocation of the active grant.
+        let mut has_active = false;
+        let mut externally_revoked = false;
+        for (rev_id, revoke_after) in &st.active_tokens {
+            if revoke_after.is_none() {
+                has_active = true;
+                if !server.is_agent_run_active(rev_id) {
+                    externally_revoked = true;
+                    break;
+                }
+            }
+        }
+        if !has_active || externally_revoked {
+            self.revoke_all_locked(&mut st);
+            return Err(RenewError::Fatal("MCP session grant was revoked".into()));
+        }
+
+        // Always verify domain invariants before allowing session reuse or token renewal so
+        // moving both project and login to another domain immediately invalidates the old run.
         match server.engine.verify_active_thread_domain(&self.thread_id) {
             Ok(current_domain) if current_domain == self.initial_domain => {}
             Ok(_) => {
                 self.revoke_all_locked(&mut st);
-                return Err("thread authorization domain changed".into());
+                return Err(RenewError::Fatal(
+                    "thread authorization domain changed".into(),
+                ));
             }
             Err(e) => {
                 self.revoke_all_locked(&mut st);
-                return Err(format!("thread authority no longer valid: {e}"));
+                return Err(RenewError::Fatal(format!(
+                    "thread authority no longer valid: {e}"
+                )));
             }
+        }
+
+        if now + self.renew_margin < st.expires_at {
+            return Ok(());
         }
         let grant = server
             .mint_agent_run(&self.thread_id, self.ttl)
-            .map_err(|e| e.to_string())?;
-        self.write_creds(&grant)?;
+            .map_err(|e| RenewError::Fatal(e.to_string()))?;
+        if let Err(e) = self.write_creds(&grant) {
+            // Do not leave an untracked grant active or a partial temp file on disk.
+            server.revoke_agent_run(&grant.revocation_id);
+            let _ = std::fs::remove_file(&self.tmp_path);
+            return Err(RenewError::Transient(e));
+        }
         let revoke_old_at = now + self.overlap_grace;
         for (_, revoke_after) in &mut st.active_tokens {
             if revoke_after.is_none() {
@@ -348,13 +410,21 @@ impl McpBridgeFactory for ServerMcpFactory {
         }
 
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let transient_backoff =
+            (self.ttl / 8).clamp(Duration::from_millis(50), Duration::from_secs(30));
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let bg = Arc::downgrade(&rotator);
             handle.spawn(async move {
+                let mut retry_delay: Option<Duration> = None;
                 loop {
-                    let Some(r) = bg.upgrade() else { break };
-                    let Some(wait) = r.next_wake() else { break };
-                    drop(r);
+                    let wait = match retry_delay.take() {
+                        Some(backoff) => backoff,
+                        None => {
+                            let Some(r) = bg.upgrade() else { break };
+                            let Some(w) = r.next_wake() else { break };
+                            w
+                        }
+                    };
                     tokio::select! {
                         changed = stop_rx.changed() => {
                             if changed.is_err() || *stop_rx.borrow() {
@@ -364,9 +434,16 @@ impl McpBridgeFactory for ServerMcpFactory {
                         _ = wake.notified() => {}
                         _ = tokio::time::sleep(wait) => {
                             let Some(r) = bg.upgrade() else { break };
-                            if let Err(e) = r.refresh_if_needed() {
-                                tracing::debug!(thread = %r.thread_id, error = %e, "MCP credential background renewal stopped");
-                                break;
+                            match r.refresh_if_needed() {
+                                Ok(()) => {}
+                                Err(RenewError::Fatal(e)) => {
+                                    tracing::debug!(thread = %r.thread_id, error = %e, "MCP credential background renewal stopped");
+                                    break;
+                                }
+                                Err(RenewError::Transient(e)) => {
+                                    tracing::warn!(thread = %r.thread_id, error = %e, "transient MCP credential renewal failure; will retry");
+                                    retry_delay = Some(transient_backoff);
+                                }
                             }
                         }
                     }
@@ -384,8 +461,11 @@ impl McpBridgeFactory for ServerMcpFactory {
             )],
         };
         let renew_rotator = rotator.clone();
-        let renew_fn: crate::engine::McpRenewFn =
-            Arc::new(move || renew_rotator.refresh_if_needed());
+        let renew_fn: crate::engine::McpRenewFn = Arc::new(move || {
+            renew_rotator
+                .refresh_if_needed()
+                .map_err(RenewError::into_message)
+        });
         Ok(McpSessionGuard::with_renew(
             server_cfg,
             renew_fn,
@@ -576,11 +656,38 @@ impl Server {
         now: u64,
     ) -> Result<(), Refusal> {
         let revoked = |ids: &[Vec<u8>]| {
-            {
-                let runs = self.revoked_runs.lock().unwrap();
-                if ids.iter().any(|id| runs.contains(id)) {
-                    return true;
-                }
+            self.engine
+                .with_store(|s| s.is_revoked(ids))
+                .unwrap_or(true)
+        };
+        self.verifier
+            .authorize_all(token, proof, method, path, body, peer, ops, &revoked, now)
+            .map(drop)
+    }
+
+    /// Authorize a local MCP agent-run request. In addition to full Biscuit + P-256 verification
+    /// and persistent store revocations, requires the token's root revocation id to be in THIS
+    /// server process's live `active_runs` set so revoked, superseded, and prior-process tokens
+    /// cannot survive revocation or server restart.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn authorize_mcp_request(
+        &self,
+        token: &str,
+        proof: &Proof,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        peer: &Peer,
+        ops: &[Operation],
+        now: u64,
+    ) -> Result<(), Refusal> {
+        let revoked = |ids: &[Vec<u8>]| {
+            let active = {
+                let runs = self.active_runs.lock().unwrap();
+                ids.first().is_some_and(|root_id| runs.contains(root_id))
+            };
+            if !active {
+                return true;
             }
             self.engine
                 .with_store(|s| s.is_revoked(ids))
@@ -1166,4 +1273,156 @@ fn enroll_poll(server: &Server, caller: &Caller, a: ops::EnrollPoll) -> Result<V
         .map_err(store_fail)?;
     tracing::info!(label = %e.label, user = %e.user, "device enrolled");
     ok(ops::EnrollStatus::Approved { token })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Config, Engine, Launcher};
+    use crate::tailnet::Identify;
+    use nc_claude::SpawnConfig;
+    use nc_trust::{Authority, Peer, Verifier, unix_now};
+
+    struct NoopLauncher;
+    impl Launcher for NoopLauncher {
+        fn launch(&self, _cfg: &SpawnConfig) -> std::io::Result<nc_agent::Transport> {
+            Err(std::io::Error::other("unused"))
+        }
+    }
+
+    struct DummyIdentify;
+    impl Identify for DummyIdentify {
+        fn whois(
+            &self,
+            _addr: SocketAddr,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Peer, crate::tailnet::Error>> + Send + '_>,
+        > {
+            Box::pin(async {
+                Ok(Peer {
+                    node: "local".into(),
+                    user: Some("owner@example".into()),
+                    tags: vec![],
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rotator_handles_post_sleep_expiry_and_transient_write_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "nc-rotator-unit-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let proj = dir.join("repo");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let engine = Engine::open(
+            Config {
+                home: dir.join("home"),
+                claude: PathBuf::from("/nonexistent"),
+                git: PathBuf::from("/usr/bin/git"),
+                env: vec![],
+                permission_mode: "default".into(),
+                interrupt_grace: Duration::from_millis(100),
+            },
+            Arc::new(NoopLauncher),
+        )
+        .unwrap();
+        let authority = Authority::generate();
+        let verifier = Verifier::new(authority.public(), unix_now() - 5);
+        let server = Arc::new(Server::new(
+            engine,
+            authority,
+            verifier,
+            "owner@example".into(),
+            Arc::new(DummyIdentify),
+        ));
+
+        let pid = server.engine.add_project(&proj, "repo").unwrap();
+        let acc = server
+            .engine
+            .add_account_for("claude", "personal", None)
+            .unwrap();
+        let tid = server
+            .engine
+            .create_thread(&pid, &acc, "Sleep recovery", "haiku")
+            .unwrap();
+
+        let root_dir = server.engine.home().join("mcp-runs");
+        let run_dir = root_dir.join("run-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let creds_path = run_dir.join("creds.json");
+        let tmp_path = root_dir.join("run-1.tmp");
+
+        let grant1 = server
+            .mint_agent_run(&tid, Duration::from_secs(3600))
+            .unwrap();
+        let rotator = McpRunRotator {
+            server: Arc::downgrade(&server),
+            mcp_addr: "127.0.0.1:7341".parse().unwrap(),
+            thread_id: tid.clone(),
+            initial_domain: None,
+            run_dir: run_dir.clone(),
+            creds_path: creds_path.clone(),
+            tmp_path: tmp_path.clone(),
+            ttl: Duration::from_secs(3600),
+            renew_margin: Duration::from_secs(1800),
+            overlap_grace: Duration::from_secs(60),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            state: Mutex::new(McpRunState {
+                closed: false,
+                expires_at: SystemTime::now() - Duration::from_secs(3600),
+                active_tokens: vec![(grant1.revocation_id.clone(), None)],
+            }),
+        };
+        rotator.write_creds(&grant1).unwrap();
+
+        // 1. Forced post-sleep expiry: synchronous refresh rotates immediately.
+        assert!(rotator.refresh_if_needed().is_ok());
+        let after_sleep: crate::mcp::BridgeCreds =
+            serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
+        assert_ne!(after_sleep.token, grant1.token);
+
+        // Expire grace on grant1 and force a transient write failure (obstruct creds_path with a dir).
+        {
+            let mut st = rotator.state.lock().unwrap();
+            for (_, revoke_after) in &mut st.active_tokens {
+                if revoke_after.is_some() {
+                    *revoke_after = Some(SystemTime::now() - Duration::from_secs(1));
+                }
+            }
+            st.expires_at = SystemTime::now() - Duration::from_secs(1);
+        }
+        let backup = dir.join("creds.bak");
+        std::fs::rename(&creds_path, &backup).unwrap();
+        std::fs::create_dir(&creds_path).unwrap();
+
+        let err = rotator
+            .refresh_if_needed()
+            .expect_err("obstructed target should fail transiently");
+        assert!(
+            matches!(err, RenewError::Transient(_)),
+            "expected Transient error"
+        );
+        // No leaked untracked grant and no leftover temp file.
+        assert_eq!(server.active_runs.lock().unwrap().len(), 1);
+        assert!(!tmp_path.exists());
+
+        // 2. Once the obstruction clears, a subsequent renewal succeeds cleanly.
+        std::fs::remove_dir(&creds_path).unwrap();
+        std::fs::rename(&backup, &creds_path).unwrap();
+        assert!(rotator.refresh_if_needed().is_ok());
+        let recovered: crate::mcp::BridgeCreds =
+            serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
+        assert_ne!(recovered.token, after_sleep.token);
+
+        rotator.close();
+        assert!(server.active_runs.lock().unwrap().is_empty());
+        assert!(!run_dir.exists());
+
+        server.engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

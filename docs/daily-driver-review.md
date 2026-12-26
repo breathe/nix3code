@@ -55,12 +55,14 @@ until delegated work settles. Keep nix3code's existing event store and trust mod
 
 ## Leave a build running
 
-The [MCP bridge](../crates/server/src/mcp.rs) still processes requests in order.
-[Admissions](../crates/server/src/admissions.rs) now return a task receipt after
-launch. In a live trial, request status on that bridge while the build runs, then
-restart the server and compare the result with the named Provable attempt.
-Check that a cancellation racing publication reports what actually landed.
-Proving remains synchronous.
+The [MCP bridge](../crates/server/src/mcp/bridge.rs) dispatches requests
+concurrently (bounded, preserving JSON-RPC request IDs on errors) so a blocking
+approval or `request_secret` does not stall status checks or reads on the same
+bridge. [Admissions](../crates/server/src/admissions.rs) return a task receipt
+after launch. In a live trial, request status on that bridge while the build
+runs, then restart the server and compare the result with the named Provable
+attempt. Check that a cancellation racing publication reports what actually
+landed. Proving remains synchronous.
 
 ## Trial and exit criteria
 

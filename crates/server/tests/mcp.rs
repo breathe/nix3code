@@ -2312,8 +2312,8 @@ async fn mcp_bridge_renews_expiring_credentials_revokes_old_tokens_and_refuses_r
         let _ = listener::serve_mcp(mcp_listener, srv_bg).await;
     });
 
-    // Short 2-second TTL so rotation, grace revocation, and authority refusal run quickly.
-    server.attach_mcp_bridge_with_ttl(mcp_addr, nix3code_bin(), Duration::from_secs(2));
+    // 4-second TTL: rotates at 2s, grace-revokes superseded token at 3s (1s before natural expiry).
+    server.attach_mcp_bridge_with_ttl(mcp_addr, nix3code_bin(), Duration::from_secs(4));
 
     let dom_id = server
         .engine
@@ -2342,6 +2342,7 @@ async fn mcp_bridge_renews_expiring_credentials_revokes_old_tokens_and_refuses_r
         .create_thread(&pid, &acc, "Long-lived thread", "haiku")
         .unwrap();
 
+    let initial_mint = Instant::now();
     fake.script(vec![Step::Text("turn 1 ok".into())]);
     server.engine.send(&tid, "turn 1").await.unwrap();
 
@@ -2411,11 +2412,12 @@ async fn mcp_bridge_renews_expiring_credentials_revokes_old_tokens_and_refuses_r
     assert_ne!(rotated_creds.token, initial_creds.token);
     assert_ne!(rotated_creds.key_hex, initial_creds.key_hex);
 
-    // Wait past the initial token's overlap grace / TTL and confirm the old token is rejected.
+    // Wait past the initial token's overlap grace (before natural 4s expiry) and confirm
+    // the superseded token is actively revoked rather than merely naturally expired.
     let old_key = FileKey::from_bytes(&hex::decode(&initial_creds.key_hex).unwrap()).unwrap();
     let revoke_deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let (st, _) = post_mcp(
+        let (st, body) = post_mcp(
             mcp_addr,
             &old_key,
             &initial_creds.token,
@@ -2424,11 +2426,20 @@ async fn mcp_bridge_renews_expiring_credentials_revokes_old_tokens_and_refuses_r
         )
         .await;
         if st == StatusCode::UNAUTHORIZED {
+            let reason = body["raw"].as_str().unwrap_or_default();
+            assert!(
+                reason.contains("revoked"),
+                "expected active revocation before expiry, got: {reason}"
+            );
+            assert!(
+                Instant::now() < initial_mint + Duration::from_secs(4),
+                "superseded token was not revoked before its natural 4s expiry"
+            );
             break;
         }
         assert!(
             Instant::now() < revoke_deadline,
-            "superseded token was not revoked/expired in time"
+            "superseded token was not revoked in time"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2535,4 +2546,562 @@ async fn mcp_bridge_renews_expiring_credentials_revokes_old_tokens_and_refuses_r
 
     server.engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mcp_renewal_security_invariants_revocation_both_moved_domain_and_restart() {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!(
+        "nc-mcp-invariants-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let proj = dir.join("repo");
+    let other_dir = dir.join("other");
+    let spare_dir = dir.join("spare");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::create_dir_all(&spare_dir).unwrap();
+
+    let fake = Fake::default();
+    let launches = Arc::new(AtomicUsize::new(0));
+    let captured_mcp: Arc<Mutex<Vec<nc_agent::McpServerConfig>>> = Arc::default();
+    struct CountingLauncher {
+        fake: Fake,
+        launches: Arc<AtomicUsize>,
+        captured: Arc<Mutex<Vec<nc_agent::McpServerConfig>>>,
+    }
+    impl Launcher for CountingLauncher {
+        fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            *self.captured.lock().unwrap() = cfg.mcp_servers.clone();
+            Ok(self.fake.launch(&cfg.start))
+        }
+    }
+
+    let home = dir.join("home");
+    let engine = Engine::open(
+        Config {
+            home: home.clone(),
+            claude: "/nix/store/fake/bin/claude".into(),
+            git: nc_server::testkit::git(),
+            env: vec![],
+            permission_mode: "default".into(),
+            interrupt_grace: Duration::from_millis(200),
+        },
+        Arc::new(CountingLauncher {
+            fake: fake.clone(),
+            launches: launches.clone(),
+            captured: captured_mcp.clone(),
+        }),
+    )
+    .unwrap();
+    engine.recover().await.unwrap();
+
+    let authority_bytes = Authority::generate().to_bytes();
+    let authority = Authority::from_bytes(&authority_bytes).unwrap();
+    let verifier = Verifier::new(authority.public(), unix_now() - 5);
+    let identify: Arc<dyn Identify> = Arc::new(StaticPeer(Mutex::new(Peer {
+        node: "linux.example.ts.net.".into(),
+        user: None,
+        tags: vec!["tag:server".into()],
+    })));
+    let server = Arc::new(Server::new(
+        engine,
+        authority,
+        verifier,
+        OWNER.into(),
+        identify.clone(),
+    ));
+
+    let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr = mcp_listener.local_addr().unwrap();
+    tokio::spawn(listener::serve_mcp(mcp_listener, server.clone()));
+
+    // 1. Explicit external revocation while a session is alive must NOT regain authority on rotation.
+    server.attach_mcp_bridge_with_ttl(mcp_addr, nix3code_bin(), Duration::from_secs(2));
+    let dom_oss = server
+        .engine
+        .set_domain(None, "oss", &[proj.to_string_lossy().into_owned()], &[])
+        .unwrap();
+    let dom_work = server
+        .engine
+        .set_domain(
+            None,
+            "work",
+            &[other_dir.to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+    let pid = server.engine.add_project(&proj, "repo").unwrap();
+    let acc = server
+        .engine
+        .add_account_for("claude", "personal", None)
+        .unwrap();
+    server.engine.assign_account(&acc, Some(&dom_oss)).unwrap();
+    let tid_rev = server
+        .engine
+        .create_thread(&pid, &acc, "Revoked live run", "haiku")
+        .unwrap();
+
+    fake.script(vec![Step::Text("alive".into())]);
+    server.engine.send(&tid_rev, "start").await.unwrap();
+    let creds_path = PathBuf::from(
+        captured_mcp.lock().unwrap()[0]
+            .env
+            .iter()
+            .find(|(k, _)| k == nc_server::mcp::BRIDGE_CREDS_ENV)
+            .unwrap()
+            .1
+            .clone(),
+    );
+    let creds_before: nc_server::mcp::BridgeCreds =
+        serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
+    let rev_id = nc_trust::revocation_ids(&creds_before.token, server.authority.public())
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    server.revoke_agent_run(&rev_id);
+
+    // Wait past the 1s rotation interval: credentials must NOT be replaced with a fresh token.
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let creds_after: nc_server::mcp::BridgeCreds =
+        serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
+    assert_eq!(
+        creds_after.token, creds_before.token,
+        "explicitly revoked session must never mint a replacement grant"
+    );
+    let rev_key = FileKey::from_bytes(&hex::decode(&creds_after.key_hex).unwrap()).unwrap();
+    let (st, body) = post_mcp(
+        mcp_addr,
+        &rev_key,
+        &creds_after.token,
+        &tid_rev,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(body["raw"].as_str().unwrap_or_default().contains("revoked"));
+
+    // 2. Moving BOTH the login and project into a new matching domain while the 24h grant is
+    // still fresh must immediately invalidate the old provider session on the next turn.
+    server.attach_mcp_bridge(mcp_addr, nix3code_bin());
+    let tid_move = server
+        .engine
+        .create_thread(&pid, &acc, "Moved domain thread", "haiku")
+        .unwrap();
+    let launches_before = launches.load(Ordering::SeqCst);
+    fake.script(vec![Step::Text("turn 1".into())]);
+    server.engine.send(&tid_move, "first").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server
+        .engine
+        .thread(&tid_move)
+        .unwrap()
+        .unwrap()
+        .thread
+        .active_turn_id
+        .is_some()
+    {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(launches.load(Ordering::SeqCst), launches_before + 1);
+    let old_creds_path = PathBuf::from(
+        captured_mcp.lock().unwrap()[0]
+            .env
+            .iter()
+            .find(|(k, _)| k == nc_server::mcp::BRIDGE_CREDS_ENV)
+            .unwrap()
+            .1
+            .clone(),
+    );
+    let old_creds: nc_server::mcp::BridgeCreds =
+        serde_json::from_slice(&std::fs::read(&old_creds_path).unwrap()).unwrap();
+
+    // Move BOTH project root and account into `dom_work` (both match, so same_domain still passes).
+    server
+        .engine
+        .set_domain(
+            Some(&dom_oss),
+            "oss",
+            &[spare_dir.to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+    server
+        .engine
+        .set_domain(
+            Some(&dom_work),
+            "work",
+            &[proj.to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+    server.engine.assign_account(&acc, Some(&dom_work)).unwrap();
+
+    fake.script(vec![Step::Text("turn 2".into())]);
+    server
+        .engine
+        .send(&tid_move, "second in new domain")
+        .await
+        .unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while server
+        .engine
+        .thread(&tid_move)
+        .unwrap()
+        .unwrap()
+        .thread
+        .active_turn_id
+        .is_some()
+    {
+        assert!(Instant::now() < deadline2);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        launches_before + 2,
+        "provider session must restart immediately when thread domain changes"
+    );
+    let old_key = FileKey::from_bytes(&hex::decode(&old_creds.key_hex).unwrap()).unwrap();
+    let (st_old, _) = post_mcp(
+        mcp_addr,
+        &old_key,
+        &old_creds.token,
+        &tid_move,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st_old, StatusCode::UNAUTHORIZED);
+
+    // 3. Server restart with the SAME persistent root authority must reject copied tokens
+    // minted before the restart (even if still unexpired).
+    let copied_grant = server
+        .mint_agent_run(&tid_move, Duration::from_secs(3600))
+        .unwrap();
+    let (st_pre, _) = post_mcp(
+        mcp_addr,
+        &copied_grant.key,
+        &copied_grant.token,
+        &tid_move,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st_pre, StatusCode::OK);
+
+    server.engine.shutdown().await;
+
+    let engine2 = Engine::open(
+        Config {
+            home: home.clone(),
+            claude: "/nix/store/fake/bin/claude".into(),
+            git: nc_server::testkit::git(),
+            env: vec![],
+            permission_mode: "default".into(),
+            interrupt_grace: Duration::from_millis(200),
+        },
+        Arc::new(CountingLauncher {
+            fake: fake.clone(),
+            launches: launches.clone(),
+            captured: captured_mcp.clone(),
+        }),
+    )
+    .unwrap();
+    engine2.recover().await.unwrap();
+    let authority2 = Authority::from_bytes(&authority_bytes).unwrap();
+    let verifier2 = Verifier::new(authority2.public(), unix_now() - 5);
+    let server2 = Arc::new(Server::new(
+        engine2,
+        authority2,
+        verifier2,
+        OWNER.into(),
+        identify,
+    ));
+    let mcp_listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr2 = mcp_listener2.local_addr().unwrap();
+    tokio::spawn(listener::serve_mcp(mcp_listener2, server2.clone()));
+
+    let (st_post, body_post) = post_mcp(
+        mcp_addr2,
+        &copied_grant.key,
+        &copied_grant.token,
+        &tid_move,
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st_post, StatusCode::UNAUTHORIZED);
+    assert!(
+        body_post["raw"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("revoked"),
+        "copied prior-process token must be rejected as revoked after server restart"
+    );
+
+    server2.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mcp_run_dir_rotation_visible_under_real_os_confinement_and_isolates_siblings() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!(
+        "nc-mcp-confine-rot-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let home = dir.join("home");
+    let repo = dir.join("repo");
+    let account = home.join("accounts/own");
+    let run_own = home.join("mcp-runs/run-own");
+    let run_other = home.join("mcp-runs/run-other");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&account).unwrap();
+    std::fs::create_dir_all(&run_own).unwrap();
+    std::fs::create_dir_all(&run_other).unwrap();
+    std::fs::write(home.join("root.key"), "secret-root").unwrap();
+    std::fs::write(run_own.join("creds.json"), "v1").unwrap();
+    std::fs::write(run_other.join("creds.json"), "sibling-secret").unwrap();
+
+    let (mut policy, _) = nc_server::confinement::build_session_policy(
+        &home,
+        "p1",
+        &repo,
+        &repo,
+        &[],
+        &account,
+        &[],
+        None,
+    );
+    policy.read_only.push(run_own.clone());
+
+    if let Err(reason) = policy.probe() {
+        // Skip cleanly if running inside a nested sandbox that forbids Seatbelt/bwrap.
+        eprintln!("skipping real OS confinement rotation check: {reason}");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let script = format!(
+        "set -u\n\
+         cat '{}'; echo\n\
+         if cat '{}' 2>/dev/null; then echo LEAK_SIBLING; else echo BLOCKED_SIBLING; fi\n\
+         if touch '{}' 2>/dev/null; then echo WRITE_ALLOWED; else echo WRITE_DENIED; fi\n\
+         read _go\n\
+         cat '{}'; echo\n",
+        run_own.join("creds.json").display(),
+        run_other.join("creds.json").display(),
+        run_own.join("tamper").display(),
+        run_own.join("creds.json").display(),
+    );
+    let mut cmd = policy
+        .command(
+            std::path::Path::new("/bin/sh"),
+            &[
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from(script),
+            ],
+        )
+        .unwrap();
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    assert_eq!(stdout.next_line().await.unwrap().unwrap(), "v1");
+    assert_eq!(
+        stdout.next_line().await.unwrap().unwrap(),
+        "BLOCKED_SIBLING"
+    );
+    assert_eq!(stdout.next_line().await.unwrap().unwrap(), "WRITE_DENIED");
+
+    // Atomically rotate creds.json from outside the exposed per-run directory.
+    let tmp = home.join("mcp-runs/run-own.tmp");
+    std::fs::write(&tmp, "v2").unwrap();
+    std::fs::rename(&tmp, run_own.join("creds.json")).unwrap();
+
+    stdin.write_all(b"go\n").await.unwrap();
+    drop(stdin);
+    assert_eq!(stdout.next_line().await.unwrap().unwrap(), "v2");
+    assert!(child.wait().await.unwrap().success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mcp_bridge_dispatches_concurrent_requests_without_hol_blocking_and_preserves_error_ids() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let w = world("concurrent-bridge").await;
+    let proj = w.dir.join("repo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let pid = w.server.engine.add_project(&proj, "repo").unwrap();
+    let acc = w
+        .server
+        .engine
+        .add_account_for("claude", "personal", None)
+        .unwrap();
+    let tid = w
+        .server
+        .engine
+        .create_thread(&pid, &acc, "Concurrent bridge thread", "haiku")
+        .unwrap();
+
+    // Hold a turn open so `request_secret` stays pending while a second call runs on the bridge.
+    w.fake.script(vec![Step::Hang("waiting".into())]);
+    w.server.engine.send(&tid, "hold turn").await.unwrap();
+
+    let grant = w
+        .server
+        .mint_agent_run(&tid, Duration::from_secs(60))
+        .unwrap();
+    let creds_path = w.dir.join("concurrent-bridge-creds.json");
+    let creds = nc_server::mcp::BridgeCreds {
+        addr: w.addr.to_string(),
+        thread_id: tid.clone(),
+        token: grant.token.clone(),
+        key_hex: hex::encode(grant.key.to_bytes()),
+    };
+    std::fs::write(&creds_path, serde_json::to_vec(&creds).unwrap()).unwrap();
+
+    let mut child = tokio::process::Command::new(nix3code_bin())
+        .arg("mcp-bridge")
+        .env(nc_server::mcp::BRIDGE_CREDS_ENV, &creds_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    // 1. Send a blocking `request_secret` as id=101, then immediately send `thread_set_title` as id=102.
+    let secret_req = json!({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "tools/call",
+        "params": {
+            "name": "request_secret",
+            "arguments": {
+                "name": "API_KEY",
+                "prompt": "Enter key",
+                "timeout_secs": 30
+            }
+        }
+    });
+    let fast_req = json!({
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "tools/call",
+        "params": {
+            "name": "thread_set_title",
+            "arguments": { "title": "Completed while secret pending" }
+        }
+    });
+    stdin
+        .write_all(format!("{secret_req}\n{fast_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    // 2. id=102 MUST arrive before id=101 is answered (proving no head-of-line blocking).
+    let first_reply: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first_reply["id"], 102);
+    assert_eq!(first_reply["result"]["isError"], false);
+    assert_eq!(
+        w.server.engine.thread(&tid).unwrap().unwrap().thread.title,
+        "Completed while secret pending"
+    );
+
+    // 3. Now resolve the pending `request_secret` and verify id=101 returns the secret cleanly.
+    let req_id = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let detail = w.server.engine.thread(&tid).unwrap().unwrap();
+            if let Some(r) = detail
+                .requests
+                .iter()
+                .find(|r| r.tool_name == "RequestSecret")
+            {
+                break r.id.clone();
+            }
+            assert!(Instant::now() < deadline, "secret request did not open");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    w.server
+        .engine
+        .respond_with(
+            &tid,
+            &req_id,
+            true,
+            Some(json!({ "secret": "s3cr3t-value" })),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let second_reply: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(second_reply["id"], 101);
+    assert_eq!(second_reply["result"]["isError"], false);
+    assert_eq!(
+        second_reply["result"]["structuredContent"]["secret"],
+        "s3cr3t-value"
+    );
+
+    // 4. Revoke the grant and verify non-200 HTTP errors preserve the caller's JSON-RPC id.
+    w.server.revoke_agent_run(&grant.revocation_id);
+    let denied_req = json!({
+        "jsonrpc": "2.0",
+        "id": "err-id-401",
+        "method": "tools/list",
+        "params": {}
+    });
+    stdin
+        .write_all(format!("{denied_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let err_reply: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(err_reply["id"], "err-id-401");
+    assert!(
+        err_reply["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("401")
+    );
+
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+    w.server.engine.shutdown().await;
 }

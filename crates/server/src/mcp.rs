@@ -193,7 +193,7 @@ pub(crate) async fn handle(
             thread: caller_thread.clone(),
         });
     }
-    if let Err(e) = server.authorize_request(
+    if let Err(e) = server.authorize_mcp_request(
         &token,
         &proof,
         MCP_METHOD,
