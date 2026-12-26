@@ -193,7 +193,7 @@ pub(crate) async fn handle(
             thread: caller_thread.clone(),
         });
     }
-    if let Err(e) = server.authorize_mcp_request(
+    let pinned_domain = match server.authorize_mcp_request(
         &token,
         &proof,
         MCP_METHOD,
@@ -203,8 +203,9 @@ pub(crate) async fn handle(
         &ops,
         unix_now(),
     ) {
-        return (StatusCode::UNAUTHORIZED, e.to_string()).into_response();
-    }
+        Ok(domain) => domain,
+        Err(e) => return (StatusCode::UNAUTHORIZED, e.to_string()).into_response(),
+    };
 
     match req.method.as_str() {
         "shell/refresh" => {
@@ -239,7 +240,15 @@ pub(crate) async fn handle(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match dispatch_tool(&server, &caller_thread, name, args).await {
+            match dispatch_tool(
+                &server,
+                &caller_thread,
+                pinned_domain.as_deref(),
+                name,
+                args,
+            )
+            .await
+            {
                 Ok(payload) => rpc_ok(id, tool_result(payload, false)),
                 Err(msg) => rpc_ok(id, tool_result(json!({ "error": msg }), true)),
             }
@@ -251,10 +260,19 @@ pub(crate) async fn handle(
 async fn dispatch_tool(
     server: &Server,
     caller_thread: &str,
+    pinned_domain: Option<&str>,
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
-    if let Some(res) = threads::dispatch(&server.engine, caller_thread, name, args.clone()).await {
+    if let Some(res) = threads::dispatch(
+        &server.engine,
+        caller_thread,
+        pinned_domain,
+        name,
+        args.clone(),
+    )
+    .await
+    {
         return res;
     }
     if let Some(res) = provable::dispatch(&server.engine, caller_thread, name, args).await {

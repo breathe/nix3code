@@ -242,10 +242,11 @@ impl Server {
             .map(drop)
     }
 
-    /// Authorize a local MCP agent-run request. In addition to full Biscuit + P-256 verification
-    /// and persistent store revocations, requires the token's root revocation id to be in THIS
-    /// server process's live `active_runs` map AND verifies the thread is still active in the
-    /// exact authorization domain pinned when the grant was minted.
+    /// Authorize a local MCP agent-run request and return the grant's pinned authorization domain.
+    /// In addition to full Biscuit + P-256 verification and persistent store revocations, requires
+    /// the token's root revocation id to be in THIS server process's live `active_runs` map AND
+    /// verifies the thread is still active in the exact authorization domain pinned when the grant
+    /// was minted.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn authorize_mcp_request(
         &self,
@@ -257,7 +258,8 @@ impl Server {
         peer: &Peer,
         ops: &[Operation],
         now: u64,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Option<String>, Refusal> {
+        let pinned_domain = Mutex::new(None::<Option<String>>);
         let revoked = |ids: &[Vec<u8>]| {
             let active_run = {
                 let runs = self.active_runs.lock().unwrap();
@@ -276,13 +278,14 @@ impl Server {
                 }
                 return true;
             }
+            *pinned_domain.lock().unwrap() = Some(run.domain_id);
             self.engine
                 .with_store(|s| s.is_revoked(ids))
                 .unwrap_or(true)
         };
         self.verifier
-            .authorize_all(token, proof, method, path, body, peer, ops, &revoked, now)
-            .map(drop)
+            .authorize_all(token, proof, method, path, body, peer, ops, &revoked, now)?;
+        pinned_domain.into_inner().unwrap().ok_or(Refusal::Revoked)
     }
 
     /// Only the owner, from a user-owned node, may enroll a device.

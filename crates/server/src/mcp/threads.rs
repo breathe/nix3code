@@ -29,6 +29,7 @@ pub(super) fn operation_for(name: &str) -> Option<&'static str> {
 pub(super) async fn dispatch(
     e: &Engine,
     caller_thread: &str,
+    pinned_domain: Option<&str>,
     name: &str,
     args: Value,
 ) -> Option<Result<Value, String>> {
@@ -37,9 +38,19 @@ pub(super) async fn dispatch(
         "thread_search" => Some(dispatch_thread_search(e, caller_thread, args)),
         "thread_read" => Some(dispatch_thread_read(e, caller_thread, args)),
         "thread_send" => Some(dispatch_thread_send(e, caller_thread, args).await),
-        "review_cancel" => Some(dispatch_review_cancel(e, caller_thread, args)),
+        "review_cancel" => Some(dispatch_review_cancel(
+            e,
+            caller_thread,
+            pinned_domain,
+            args,
+        )),
         "thread_set_title" => Some(dispatch_thread_set_title(e, caller_thread, args)),
-        "usage_summary" => Some(dispatch_usage_summary(e, caller_thread, args)),
+        "usage_summary" => Some(dispatch_usage_summary(
+            e,
+            caller_thread,
+            pinned_domain,
+            args,
+        )),
         "delegate_task" => Some(dispatch_delegate_task(e, caller_thread, args).await),
         "task_status" => Some(dispatch_task_status(e, caller_thread, args)),
         "task_cancel" => Some(dispatch_task_cancel(e, caller_thread, args).await),
@@ -183,7 +194,12 @@ async fn dispatch_thread_send(
     serde_json::to_value(receipt).map_err(|err| err.to_string())
 }
 
-fn dispatch_review_cancel(e: &Engine, caller_thread: &str, args: Value) -> Result<Value, String> {
+fn dispatch_review_cancel(
+    e: &Engine,
+    caller_thread: &str,
+    pinned_domain: Option<&str>,
+    args: Value,
+) -> Result<Value, String> {
     let target = args["thread_id"]
         .as_str()
         .ok_or_else(|| "missing thread_id".to_owned())?;
@@ -191,12 +207,17 @@ fn dispatch_review_cancel(e: &Engine, caller_thread: &str, args: Value) -> Resul
         .as_str()
         .ok_or_else(|| "missing receipt_id".to_owned())?;
     let cancelled = e
-        .cancel_review(Some(caller_thread), target, receipt_id)
+        .cancel_review(Some((caller_thread, pinned_domain)), target, receipt_id)
         .map_err(|err| err.to_string())?;
     Ok(json!({ "thread_id": target, "receipt_id": receipt_id, "cancelled": cancelled }))
 }
 
-fn dispatch_usage_summary(e: &Engine, caller_thread: &str, args: Value) -> Result<Value, String> {
+fn dispatch_usage_summary(
+    e: &Engine,
+    caller_thread: &str,
+    pinned_domain: Option<&str>,
+    args: Value,
+) -> Result<Value, String> {
     let project_id = args["project_id"].as_str();
     let window_hours = match args.get("window_hours") {
         None | Some(Value::Null) => None,
@@ -208,7 +229,7 @@ fn dispatch_usage_summary(e: &Engine, caller_thread: &str, args: Value) -> Resul
         ),
     };
     let summary = e
-        .usage_summary_for_agent(caller_thread, project_id, window_hours)
+        .usage_summary_for_agent(caller_thread, pinned_domain, project_id, window_hours)
         .map_err(|err| err.to_string())?;
     serde_json::to_value(summary).map_err(|err| err.to_string())
 }

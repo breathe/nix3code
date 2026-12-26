@@ -221,12 +221,13 @@ impl Engine {
     }
 
     /// Cancel a pending peer-review return notice (while queued or after its turn started)
-    /// without interrupting the reviewer's turn. When `caller_id` is `Some`, validates domain
-    /// membership before probing pending reviews (preventing cross-domain existence oracles)
-    /// and requires `caller_id` to be the original requester.
+    /// without interrupting the reviewer's turn. When `caller` is `Some((caller_id, pinned_domain))`,
+    /// validates the grant's pinned domain and caller/reviewer domain membership under the same
+    /// store lock before probing pending reviews (preventing cross-domain existence oracles and
+    /// concurrent domain-move races), and requires `caller_id` to be the original requester.
     pub fn cancel_review(
         &self,
-        caller_id: Option<&str>,
+        caller: Option<(&str, Option<&str>)>,
         reviewer_id: &str,
         receipt_or_binding: &str,
     ) -> Result<bool> {
@@ -237,21 +238,23 @@ impl Engine {
             ));
         }
         let mut store = self.inner.store.lock().unwrap();
-        if let Some(caller) = caller_id {
+        if let Some((caller_id, pinned_domain)) = caller {
             let shell = self.inner.restrict_subscriptions(store.shell()?);
             let caller_thread = shell
                 .threads
                 .iter()
-                .find(|t| t.id == caller)
-                .ok_or_else(|| Error::NotFound(format!("thread {caller}")))?;
+                .find(|t| t.id == caller_id)
+                .ok_or_else(|| Error::NotFound(format!("thread {caller_id}")))?;
             let reviewer_thread = shell
                 .threads
                 .iter()
                 .find(|t| t.id == reviewer_id)
                 .ok_or_else(|| Error::NotFound(format!("thread {reviewer_id}")))?;
-            if thread_domain_id(&shell, caller_thread)?
-                != thread_domain_id(&shell, reviewer_thread)?
-            {
+            let caller_domain = thread_domain_id(&shell, caller_thread)?;
+            if caller_domain != pinned_domain {
+                return Err(Error::Invalid("thread authorization domain changed".into()));
+            }
+            if caller_domain != thread_domain_id(&shell, reviewer_thread)? {
                 return Err(Error::Invalid(format!(
                     "thread {reviewer_id} belongs to another authorization domain"
                 )));
@@ -260,11 +263,11 @@ impl Engine {
         let Some(pending) = store.pending_review_for(reviewer_id, receipt_or_binding)? else {
             return Ok(false);
         };
-        if let Some(caller) = caller_id
-            && pending.caller != caller
+        if let Some((caller_id, _)) = caller
+            && pending.caller != caller_id
         {
             return Err(Error::Invalid(format!(
-                "thread {caller} did not request review {receipt_or_binding}"
+                "thread {caller_id} did not request review {receipt_or_binding}"
             )));
         }
         self.inner.append_locked(
@@ -294,12 +297,14 @@ impl Engine {
             .usage_summary(since_ms, None, project_id)?)
     }
 
-    /// Domain-scoped usage summary for an MCP agent: resolves current domain membership and
-    /// aggregates turn history under one store lock (matching `thread_list`/`thread_read`
-    /// domain semantics so out-of-domain projects and spend are excluded atomically).
+    /// Domain-scoped usage summary for an MCP agent: verifies the caller still belongs to the
+    /// grant's pinned `expected_domain` and aggregates turn history under one store lock
+    /// (matching `thread_list`/`thread_read` domain semantics so out-of-domain projects and
+    /// concurrent domain moves are rejected atomically).
     pub fn usage_summary_for_agent(
         &self,
         caller_thread_id: &str,
+        expected_domain: Option<&str>,
         project_id: Option<&str>,
         window_hours: Option<u32>,
     ) -> Result<nc_protocol::wire::ops::UsageSummary> {
@@ -312,6 +317,9 @@ impl Engine {
             .find(|t| t.id == caller_thread_id)
             .ok_or_else(|| Error::NotFound(format!("thread {caller_thread_id}")))?;
         let caller_domain = thread_domain_id(&shell, caller)?;
+        if caller_domain != expected_domain {
+            return Err(Error::Invalid("thread authorization domain changed".into()));
+        }
         let allowed: std::collections::HashSet<String> = shell
             .threads
             .iter()
