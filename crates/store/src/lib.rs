@@ -39,6 +39,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/015_grants.sql"),
     include_str!("migrations/016_review.sql"),
     include_str!("migrations/017_admissions.sql"),
+    include_str!("migrations/018_wakeup_state.sql"),
 ];
 
 #[derive(Debug)]
@@ -109,6 +110,19 @@ pub struct ThreadSearchHit {
     pub updated_at: i64,
 }
 
+/// Durable wakeup accounting updates committed atomically with an event batch.
+#[derive(Debug, Default, Clone)]
+pub struct WakeupCommit {
+    /// `(thread_id, hop)` updates recorded when an agent-initiated send/wakeup commits.
+    pub wakeups: Vec<(String, u8)>,
+    /// Threads whose consecutive agent-hop counter resets to `0` on a human message/turn.
+    pub reset_hops: Vec<String>,
+    /// Turn IDs whose cancellation-suppression rows clear once their `TurnEnded` commits.
+    pub clear_suppressed: Vec<String>,
+    /// When `wakeups` is non-empty, prune `wakeup_events` strictly older than this unix-ms cutoff.
+    pub prune_before_ms: Option<i64>,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         Self::init(Connection::open(path)?)
@@ -172,6 +186,19 @@ impl Store {
         events: &[Event],
         request_id: Option<&str>,
     ) -> Result<u64> {
+        self.append_with_receipt_and_wakeup(at, events, request_id, &WakeupCommit::default())
+    }
+
+    /// Atomically commit events, optional `thread_send` receipt, and durable wakeup accounting
+    /// (hop depth, rolling budget timestamps, and cancellation-suppression cleanup) in one SQLite
+    /// transaction so any invariant violation or receipt conflict rolls back everything together.
+    pub fn append_with_receipt_and_wakeup(
+        &mut self,
+        at: i64,
+        events: &[Event],
+        request_id: Option<&str>,
+        wakeup: &WakeupCommit,
+    ) -> Result<u64> {
         let review = events
             .iter()
             .any(|e| matches!(e, Event::MessageQueued { review: true, .. }));
@@ -231,6 +258,20 @@ impl Store {
                 }
                 _ => {}
             }
+            if let Event::ThreadDeleted { thread_id } = e {
+                tx.execute(
+                    "DELETE FROM thread_wakeup_state WHERE thread_id = ?1",
+                    [thread_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM wakeup_events WHERE thread_id = ?1",
+                    [thread_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM suppressed_turn_wakeups WHERE thread_id = ?1",
+                    [thread_id],
+                )?;
+            }
         }
         if let Some(request_id) = request_id {
             use nc_protocol::Sender;
@@ -282,8 +323,95 @@ impl Store {
                 params![caller,target,request_id,id,delivery,at,review.then_some(id)],
             )?;
         }
+        for thread_id in &wakeup.reset_hops {
+            tx.execute(
+                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, 0)
+                 ON CONFLICT(thread_id) DO UPDATE SET hop = 0",
+                [thread_id],
+            )?;
+        }
+        if !wakeup.wakeups.is_empty()
+            && let Some(cutoff) = wakeup.prune_before_ms
+        {
+            tx.execute("DELETE FROM wakeup_events WHERE at_ms < ?1", [cutoff])?;
+        }
+        for (thread_id, hop) in &wakeup.wakeups {
+            tx.execute(
+                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET hop = excluded.hop",
+                params![thread_id, i64::from(*hop)],
+            )?;
+            tx.execute(
+                "INSERT INTO wakeup_events (thread_id, at_ms) VALUES (?1, ?2)",
+                params![thread_id, at],
+            )?;
+        }
+        for turn_id in &wakeup.clear_suppressed {
+            tx.execute(
+                "DELETE FROM suppressed_turn_wakeups WHERE turn_id = ?1",
+                [turn_id],
+            )?;
+        }
         tx.commit()?;
         Ok(seq)
+    }
+
+    /// Consecutive agent-to-agent wakeup hop depth recorded for `thread_id` (0 if none).
+    pub fn wakeup_hop(&self, thread_id: &str) -> Result<u8> {
+        let hop: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT hop FROM thread_wakeup_state WHERE thread_id = ?1",
+                [thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hop.unwrap_or(0).clamp(0, i64::from(u8::MAX)) as u8)
+    }
+
+    /// Count agent-initiated wakeups delivered to `thread_id` at or after `since_ms`.
+    pub fn recent_wakeup_count(&self, thread_id: &str, since_ms: i64) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM wakeup_events WHERE thread_id = ?1 AND at_ms >= ?2",
+            params![thread_id, since_ms],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Whether `turn_id` was explicitly cancelled by its parent and must suppress completion
+    /// wakeups (and must not be auto-continued across a restart).
+    pub fn is_turn_wakeup_suppressed(&self, turn_id: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM suppressed_turn_wakeups WHERE turn_id = ?1",
+                [turn_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Persist cancellation suppression for `turn_id` only if it is currently the active turn of
+    /// `thread_id`. Returns `true` if suppression is now recorded for the active turn.
+    pub fn suppress_turn_wakeup(&self, thread_id: &str, turn_id: &str) -> Result<bool> {
+        let active: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT active_turn_id FROM threads WHERE id = ?1",
+                [thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active.flatten().as_deref() != Some(turn_id) {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO suppressed_turn_wakeups (turn_id, thread_id) VALUES (?1, ?2)",
+            params![turn_id, thread_id],
+        )?;
+        Ok(true)
     }
 
     /// Drop every projection and replay the whole log into it.

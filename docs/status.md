@@ -76,8 +76,9 @@ shrink to nothing.
   HTML/browser previews and scheduled tasks.
   The server commits send receipts with intake, removes a queued message when its turn
   commits, and queues an eligible parent notice when the child finishes. Provider
-  execution can still be interrupted after intake. Cancellation suppression and hop
-  accounting are process-local. One-shot replies from existing reviewers are live
+  execution can still be interrupted after intake. Cancellation suppression and wakeup
+  hop/budget accounting persist atomically in SQLite across restarts (and cancelled child
+  turns do not auto-continue on recovery). One-shot replies from existing reviewers are live
   through MCP. The native sidebars link both participants while a review is
   queued, running, waiting for approval or interrupted. Withdrawing a queued
   request or calling `review_cancel` / `thread.review.cancel` after the turn starts cancels the

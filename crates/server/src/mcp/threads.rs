@@ -53,7 +53,7 @@ pub(super) async fn dispatch(
         )),
         "delegate_task" => Some(dispatch_delegate_task(e, caller_thread, args).await),
         "task_status" => Some(dispatch_task_status(e, caller_thread, args)),
-        "task_cancel" => Some(dispatch_task_cancel(e, caller_thread, args).await),
+        "task_cancel" => Some(dispatch_task_cancel(e, caller_thread, pinned_domain, args).await),
         "request_secret" => Some(dispatch_request_secret(e, caller_thread, args).await),
         _ => None,
     }
@@ -284,13 +284,14 @@ fn dispatch_task_status(e: &Engine, caller_thread: &str, args: Value) -> Result<
 async fn dispatch_task_cancel(
     e: &Engine,
     caller_thread: &str,
+    pinned_domain: Option<&str>,
     args: Value,
 ) -> Result<Value, String> {
     let target = args["thread_id"]
         .as_str()
         .ok_or_else(|| "missing thread_id".to_owned())?;
     let cancelled = e
-        .cancel_child_task(caller_thread, target)
+        .cancel_child_task(caller_thread, Some(pinned_domain), target)
         .await
         .map_err(|err| err.to_string())?;
     Ok(json!({ "thread_id": target, "cancelled": cancelled }))

@@ -30,12 +30,6 @@ impl Engine {
         attachments: &[ops::Attachment],
     ) -> Result<String> {
         let combined = self.compose_with_attachments(thread_id, text, attachments)?;
-        // A human user message resets any agent-to-agent wakeup hop counter on this thread.
-        self.inner
-            .turn_hops
-            .lock()
-            .unwrap()
-            .insert(thread_id.to_owned(), 0);
         self.send_from(thread_id, &combined, None, None)
             .await
             .map(|(id, _)| id)
@@ -140,11 +134,6 @@ impl Engine {
         attachments: &[ops::Attachment],
     ) -> Result<String> {
         let combined = self.compose_with_attachments(thread_id, text, attachments)?;
-        self.inner
-            .turn_hops
-            .lock()
-            .unwrap()
-            .insert(thread_id.to_owned(), 0);
         self.steer_from(thread_id, &combined, None, None)
             .await
             .map(|(id, _)| id)

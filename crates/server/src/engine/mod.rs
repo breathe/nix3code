@@ -13,7 +13,7 @@ mod pump;
 mod terminals;
 mod threads;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -424,12 +424,6 @@ pub(super) struct Inner {
     ended: mpsc::UnboundedSender<Ended>,
     /// In-flight `thread_send` deduplication keyed by `(caller_thread_id, target_thread_id, client_request_id)`.
     pub(super) in_flight_sends: Arc<Mutex<InFlightSendMap>>,
-    /// Consecutive agent-to-agent wakeup hop depth per thread (resets to 0 on a human user turn).
-    pub(super) turn_hops: Mutex<HashMap<String, u8>>,
-    /// Rolling-window timestamps (unix ms) of agent-initiated wakeups delivered to each thread.
-    pub(super) wakeup_budget: Mutex<HashMap<String, Vec<i64>>>,
-    /// Child turns explicitly cancelled by their parent (suppresses redundant wakeup).
-    pub(super) suppressed_wakeups: Mutex<HashSet<String>>,
     /// Host-side Nix devShell resolver and cache (`provable shell-env`).
     pub(super) devshell: crate::devshell::DevShellResolver,
     /// DevShell declaration fingerprint active on each thread's live provider session.
@@ -503,9 +497,6 @@ impl Engine {
                 before: Mutex::default(),
                 ended,
                 in_flight_sends: Arc::new(Mutex::default()),
-                turn_hops: Mutex::default(),
-                wakeup_budget: Mutex::default(),
-                suppressed_wakeups: Mutex::default(),
                 devshell: crate::devshell::DevShellResolver::default(),
                 session_devshell_fp: Mutex::default(),
                 session_mcp_renew: Mutex::default(),
@@ -638,19 +629,35 @@ impl Engine {
             };
             // Decide before closing the turn so the last interruption and
             // its parent notice commit together when the crash cap is reached.
+            // A child turn explicitly cancelled by its parent before the crash
+            // stays cancelled (no resurrection and no spurious parent wakeup).
+            let suppressed = self
+                .inner
+                .store
+                .lock()
+                .unwrap()
+                .is_turn_wakeup_suppressed(&turn_id)?;
             let mut detail = self
                 .thread(&thread.id)?
                 .ok_or_else(|| Error::NotFound(thread.id.clone()))?;
             if let Some(last) = detail.turns.last_mut() {
                 last.cause = Some(cause.into());
             }
-            let resume = continuation_allowed(&detail, now_ms());
+            let resume = !suppressed && continuation_allowed(&detail, now_ms());
+            let end_cause = if suppressed {
+                "cancelled"
+            } else if resume {
+                cause
+            } else {
+                "restart_limit"
+            };
             self.inner.append(vec![Event::TurnEnded {
                 thread_id: thread.id.clone(),
                 turn_id: turn_id.clone(),
                 outcome: Outcome::Interrupted,
-                cause: Some(if resume { cause } else { "restart_limit" }.into()),
-                error: (!resume).then(|| "Too many server restarts to continue".into()),
+                cause: Some(end_cause.into()),
+                error: (!suppressed && !resume)
+                    .then(|| "Too many server restarts to continue".into()),
                 cost_usd: None,
             }])?;
             if resume {
@@ -661,6 +668,8 @@ impl Engine {
                 {
                     tracing::warn!(thread = %thread.id, error = %e, "could not continue");
                 }
+            } else if suppressed {
+                tracing::info!(thread = %thread.id, turn = %turn_id, "not continuing: child task was cancelled before restart");
             } else {
                 tracing::warn!(thread = %thread.id, "not continuing: too many restarts in a row");
             }
@@ -828,7 +837,25 @@ impl Inner {
         request_id: Option<&str>,
     ) -> Result<u64> {
         let at = now_ms();
-        let intake_hop = self.intake_wakeup(&events)?;
+        let mut wakeup = nc_store::WakeupCommit::default();
+        // A genuine human user send/steer (not a restart continuation or provider background
+        // turn) resets the thread's consecutive agent-to-agent wakeup hop counter atomically.
+        if matches!(
+            events.first(),
+            Some(Event::MessageQueued { sender: None, .. })
+                | Some(Event::TurnStarted {
+                    continues: None,
+                    origin: None,
+                    sender: None,
+                    ..
+                })
+        ) && let Some(tid) = events[0].thread_id()
+        {
+            wakeup.reset_hops.push(tid.to_owned());
+        }
+        if let Some((target, hop)) = self.intake_wakeup(store, &events, at)? {
+            wakeup.wakeups.push((target, hop));
+        }
         let mut ended = Vec::new();
         for i in 0..events.len() {
             let Event::TurnEnded {
@@ -840,38 +867,37 @@ impl Inner {
             else {
                 continue;
             };
+            wakeup.clear_suppressed.push(turn_id.clone());
             // Recovery starts a continuation and drains queues itself. Do not
             // report that interruption as the child's final result.
             let wake = !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown"));
             let notice = if wake {
-                self.completion_notice(store, &events[i])?
+                self.completion_notice(store, &events[i], at, &wakeup.wakeups)?
             } else {
                 None
             };
+            let parent = notice
+                .as_ref()
+                .and_then(|(event, hop)| event.thread_id().map(|id| (id.to_owned(), *hop)));
+            if let Some((ref target, hop)) = parent {
+                wakeup.wakeups.push((target.clone(), hop));
+            }
             ended.push(Ended {
                 thread_id: thread_id.clone(),
                 turn_id: turn_id.clone(),
                 wake,
-                parent: notice
-                    .as_ref()
-                    .and_then(|(event, hop)| event.thread_id().map(|id| (id.to_owned(), *hop))),
+                parent,
             });
             if let Some((event, _)) = notice {
                 events.push(event);
             }
         }
-        let last = store.append_with_send_receipt(at, &events, request_id)?;
-        let first = last + 1 - events.len() as u64;
-        if let Some(hop) = intake_hop
-            && let Some(target) = events[0].thread_id()
-        {
-            self.record_wakeup(target, hop);
+        if !wakeup.wakeups.is_empty() {
+            wakeup.prune_before_ms = Some(at.saturating_sub(agent_tools::WAKEUP_WINDOW_MS));
         }
+        let last = store.append_with_receipt_and_wakeup(at, &events, request_id, &wakeup)?;
+        let first = last + 1 - events.len() as u64;
         for end in ended {
-            self.suppressed_wakeups.lock().unwrap().remove(&end.turn_id);
-            if let Some((parent, hop)) = &end.parent {
-                self.record_wakeup(parent, *hop);
-            }
             let prefix = format!("{}/", end.turn_id);
             self.secret_waiters
                 .lock()

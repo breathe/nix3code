@@ -145,15 +145,13 @@ impl Engine {
             None => parent.model.clone(),
         };
 
-        // Check hop depth before creating the child thread.
+        // Check durable hop depth before creating the worktree or child thread.
         let parent_hop = self
             .inner
-            .turn_hops
+            .store
             .lock()
             .unwrap()
-            .get(parent_thread_id)
-            .copied()
-            .unwrap_or(0);
+            .wakeup_hop(parent_thread_id)?;
         if parent_hop.saturating_add(1) > MAX_WAKEUP_HOPS {
             return Err(Error::Invalid(format!(
                 "delegation depth limit ({MAX_WAKEUP_HOPS}) reached"
@@ -225,32 +223,75 @@ impl Engine {
         })
     }
 
-    /// Cancel a direct child thread delegated by `caller_thread_id`: unqueues any pending
-    /// messages and interrupts the active turn if running.
+    /// Cancel a direct child thread delegated by `caller_thread_id`: validates caller/child
+    /// domain (and optional grant-pinned domain) and parent ownership, unqueues pending messages,
+    /// and durably suppresses completion wakeups for the active turn under one store lock before
+    /// interrupting the running provider turn.
     pub async fn cancel_child_task(
         &self,
         caller_thread_id: &str,
+        expected_domain: Option<Option<&str>>,
         child_thread_id: &str,
     ) -> Result<bool> {
-        let detail = self.read_thread_for_agent(caller_thread_id, child_thread_id)?;
-        if detail.thread.parent_thread_id.as_deref() != Some(caller_thread_id) {
-            return Err(Error::Invalid(format!(
-                "thread {child_thread_id} is not a child of {caller_thread_id}"
-            )));
-        }
-        for q in &detail.queued {
-            let _ = self.unqueue(child_thread_id, &q.id);
-        }
-        if let Some(turn_id) = detail.thread.active_turn_id {
-            self.inner
-                .suppressed_wakeups
-                .lock()
-                .unwrap()
-                .insert(turn_id);
-            self.interrupt(child_thread_id).await?;
-            Ok(true)
+        let (had_queued, had_active) = {
+            let mut store = self.inner.store.lock().unwrap();
+            let shell = self.inner.restrict_subscriptions(store.shell()?);
+            let caller = shell
+                .threads
+                .iter()
+                .find(|t| t.id == caller_thread_id)
+                .ok_or_else(|| Error::NotFound(format!("thread {caller_thread_id}")))?;
+            let child = shell
+                .threads
+                .iter()
+                .find(|t| t.id == child_thread_id)
+                .ok_or_else(|| Error::NotFound(format!("thread {child_thread_id}")))?;
+            let caller_domain = thread_domain_id(&shell, caller)?;
+            if let Some(pinned) = expected_domain
+                && caller_domain != pinned
+            {
+                return Err(Error::Invalid("thread authorization domain changed".into()));
+            }
+            if caller_domain != thread_domain_id(&shell, child)? {
+                return Err(Error::Invalid(format!(
+                    "thread {child_thread_id} belongs to another authorization domain"
+                )));
+            }
+            if child.parent_thread_id.as_deref() != Some(caller_thread_id) {
+                return Err(Error::Invalid(format!(
+                    "thread {child_thread_id} is not a child of {caller_thread_id}"
+                )));
+            }
+            let detail = store
+                .thread(child_thread_id)?
+                .ok_or_else(|| Error::NotFound(format!("thread {child_thread_id}")))?;
+            let had_active = if let Some(turn_id) = detail.thread.active_turn_id {
+                store.suppress_turn_wakeup(child_thread_id, &turn_id)?
+            } else {
+                false
+            };
+            let unqueue_events: Vec<Event> = detail
+                .queued
+                .iter()
+                .map(|q| Event::MessageUnqueued {
+                    thread_id: child_thread_id.to_owned(),
+                    message_id: q.id.clone(),
+                    started_turn: None,
+                })
+                .collect();
+            let had_queued = !unqueue_events.is_empty();
+            if had_queued {
+                self.inner.append_locked(&mut store, unqueue_events, None)?;
+            }
+            (had_queued, had_active)
+        };
+        if had_active {
+            match self.interrupt(child_thread_id).await {
+                Ok(()) | Err(Error::NotRunning(_)) => Ok(true),
+                Err(e) => Err(e),
+            }
         } else {
-            Ok(!detail.queued.is_empty())
+            Ok(had_queued)
         }
     }
 

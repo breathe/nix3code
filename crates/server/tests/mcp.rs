@@ -3469,7 +3469,7 @@ async fn mcp_usage_summary_is_domain_scoped_and_aggregates_turn_costs() {
     );
 
     // Passing a stale pinned domain (simulating a concurrent domain move between auth and
-    // store lock acquisition) must be rejected atomically for both usage and review_cancel.
+    // store lock acquisition) must be rejected atomically for usage, review_cancel, and task_cancel.
     assert!(
         e.usage_summary_for_agent(&t_oss, Some(&dom_work), None, Some(24))
             .unwrap_err()
@@ -3478,6 +3478,13 @@ async fn mcp_usage_summary_is_domain_scoped_and_aggregates_turn_costs() {
     );
     assert!(
         e.cancel_review(Some((&t_oss, Some(&dom_work))), &t_oss, "any")
+            .unwrap_err()
+            .to_string()
+            .contains("domain changed")
+    );
+    assert!(
+        e.cancel_child_task(&t_oss, Some(Some(&dom_work)), &t_oss)
+            .await
             .unwrap_err()
             .to_string()
             .contains("domain changed")

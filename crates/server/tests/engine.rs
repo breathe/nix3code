@@ -1234,3 +1234,150 @@ async fn previously_adopted_login_keeps_identity_but_starts_signed_out() {
     assert_eq!(std::fs::read_to_string(old).unwrap(), "legacy@example.com");
     assert!(w.home.join("accounts").join(id).join("signed-in").is_file());
 }
+
+#[tokio::test]
+async fn cancelled_child_turn_stays_suppressed_and_does_not_resume_after_crash() {
+    let w = World::new("cancel-suppress-restart");
+    let fake = Fake::default();
+    fake.script(vec![Step::Deaf("working".into())]);
+    // Extra scripts to prove neither child continuation nor parent wakeup runs after recovery.
+    fake.script(vec![Step::Text("unexpected".into())]);
+    let e = w.engine(&fake);
+    let parent = w.thread(&e);
+    let mut rx = e.subscribe();
+
+    let (child, turn_id) = e
+        .delegate_child_thread(&parent, "long review", None, false, None)
+        .await
+        .unwrap();
+    until(
+        &mut rx,
+        "child streaming",
+        |ev| matches!(ev, Event::ItemTextAppended { thread_id, .. } if thread_id == &child),
+    )
+    .await;
+
+    // Parent cancels while child is deaf to interrupts: suppression persists before TurnEnded.
+    assert!(
+        e.cancel_child_task(&parent, Some(None), &child)
+            .await
+            .unwrap()
+    );
+    assert!(
+        e.with_store(|s| s.is_turn_wakeup_suppressed(&turn_id))
+            .unwrap()
+    );
+    assert_eq!(
+        e.thread(&child)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .as_deref(),
+        Some(turn_id.as_str())
+    );
+
+    // Simulate crash before interrupt watchdog finishes.
+    drop(rx);
+    drop(e);
+
+    // Recovery must close the cancelled child turn without auto-continuing or waking the parent.
+    let e = w.engine(&fake);
+    e.recover().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let child_detail = e.thread(&child).unwrap().unwrap();
+    assert_eq!(child_detail.turns.len(), 1);
+    assert_eq!(child_detail.turns[0].status, TurnStatus::Interrupted);
+    assert_eq!(child_detail.turns[0].cause.as_deref(), Some("cancelled"));
+    assert!(child_detail.thread.active_turn_id.is_none());
+    assert!(
+        !e.with_store(|s| s.is_turn_wakeup_suppressed(&turn_id))
+            .unwrap()
+    );
+
+    let parent_detail = e.thread(&parent).unwrap().unwrap();
+    assert!(parent_detail.turns.is_empty());
+    assert!(parent_detail.queued.is_empty());
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_wakeup_hop_limit_persists_across_restart_until_human_turn() {
+    let w = World::new("durable-hops");
+    let fake = Fake::default();
+    for _ in 0..12 {
+        fake.script(vec![Step::Text("done".into())]);
+    }
+    let e = w.engine(&fake);
+    let root = w.thread(&e);
+
+    // Chain 4 hops: root (0) -> h1 (1) -> h2 (2) -> h3 (3) -> h4 (4).
+    let mut current = root.clone();
+    for step in 1..=4 {
+        let mut rx = e.subscribe();
+        let (next, _) = e
+            .delegate_child_thread(&current, &format!("hop {step}"), None, false, None)
+            .await
+            .unwrap();
+        until(
+            &mut rx,
+            "hop turn ended",
+            |ev| matches!(ev, Event::TurnEnded { thread_id, .. } if thread_id == &next),
+        )
+        .await;
+        // Wait for any queued completion wakeup on `current` to settle before chaining.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while e
+            .thread(&current)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .is_some()
+            || !e.thread(&current).unwrap().unwrap().queued.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        current = next;
+    }
+
+    // Restart the server: hop depth 4 on `current` must persist in SQLite.
+    e.shutdown().await;
+    drop(e);
+
+    let e = w.engine(&fake);
+    e.recover().await.unwrap();
+    assert_eq!(e.with_store(|s| s.wakeup_hop(&current)).unwrap(), 4);
+    let err = e
+        .delegate_child_thread(&current, "hop 5", None, false, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("delegation depth limit"), "{err}");
+
+    // A human turn on `current` resets its durable hop counter to 0, surviving another restart.
+    let mut rx = e.subscribe();
+    e.send(&current, "human reset").await.unwrap();
+    until(
+        &mut rx,
+        "human turn ended",
+        |ev| matches!(ev, Event::TurnEnded { thread_id, .. } if thread_id == &current),
+    )
+    .await;
+    assert_eq!(e.with_store(|s| s.wakeup_hop(&current)).unwrap(), 0);
+
+    e.shutdown().await;
+    drop(e);
+
+    let e = w.engine(&fake);
+    e.recover().await.unwrap();
+    assert_eq!(e.with_store(|s| s.wakeup_hop(&current)).unwrap(), 0);
+    let (after_reset, _) = e
+        .delegate_child_thread(&current, "hop 1 after human", None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(e.with_store(|s| s.wakeup_hop(&after_reset)).unwrap(), 1);
+    e.shutdown().await;
+}

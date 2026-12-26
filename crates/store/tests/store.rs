@@ -804,3 +804,124 @@ fn usage_summary_aggregates_turns_costs_windows_and_thread_filters() {
     assert_eq!(scoped.by_project.len(), 1);
     assert_eq!(scoped.by_project[0].project_id, "p");
 }
+
+#[test]
+fn wakeup_state_commits_atomically_survives_rebuild_and_cleans_up_on_delete() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.append(1, &setup()).unwrap();
+    // Non-active turn cannot be suppressed.
+    assert!(!s.suppress_turn_wakeup(T, "u1").unwrap());
+    assert!(!s.is_turn_wakeup_suppressed("u1").unwrap());
+
+    // Start u1 and record wakeup hop + budget timestamp atomically.
+    let commit = nc_store::WakeupCommit {
+        wakeups: vec![(T.into(), 2)],
+        ..Default::default()
+    };
+    s.append_with_receipt_and_wakeup(
+        1000,
+        &[Event::TurnStarted {
+            thread_id: T.into(),
+            turn_id: "u1".into(),
+            continues: None,
+            origin: None,
+            sender: None,
+        }],
+        None,
+        &commit,
+    )
+    .unwrap();
+    assert_eq!(s.wakeup_hop(T).unwrap(), 2);
+    assert_eq!(s.recent_wakeup_count(T, 500).unwrap(), 1);
+    assert!(s.suppress_turn_wakeup(T, "u1").unwrap());
+    assert!(s.is_turn_wakeup_suppressed("u1").unwrap());
+
+    // A batch that violates a projection invariant (starting a second turn while u1 is active)
+    // must roll back its wakeup mutations and suppression cleanup too.
+    let bad = nc_store::WakeupCommit {
+        wakeups: vec![(T.into(), 4)],
+        clear_suppressed: vec!["u1".into()],
+        ..Default::default()
+    };
+    assert!(
+        s.append_with_receipt_and_wakeup(
+            2000,
+            &[Event::TurnStarted {
+                thread_id: T.into(),
+                turn_id: "u2".into(),
+                continues: None,
+                origin: None,
+                sender: None,
+            }],
+            None,
+            &bad,
+        )
+        .is_err()
+    );
+    assert_eq!(s.wakeup_hop(T).unwrap(), 2);
+    assert_eq!(s.recent_wakeup_count(T, 500).unwrap(), 1);
+    assert!(s.is_turn_wakeup_suppressed("u1").unwrap());
+
+    // Operational wakeup state survives projection rebuilds.
+    s.rebuild().unwrap();
+    assert_eq!(s.wakeup_hop(T).unwrap(), 2);
+    assert_eq!(s.recent_wakeup_count(T, 500).unwrap(), 1);
+    assert!(s.is_turn_wakeup_suppressed("u1").unwrap());
+
+    // Ending u1 with clear_suppressed removes the suppression row atomically; pruning drops old
+    // wakeup timestamps while keeping the new one.
+    let end_commit = nc_store::WakeupCommit {
+        wakeups: vec![(T.into(), 3)],
+        clear_suppressed: vec!["u1".into()],
+        prune_before_ms: Some(1500),
+        ..Default::default()
+    };
+    s.append_with_receipt_and_wakeup(
+        2000,
+        &[Event::TurnEnded {
+            thread_id: T.into(),
+            turn_id: "u1".into(),
+            outcome: Outcome::Interrupted,
+            cause: Some("cancelled".into()),
+            error: None,
+            cost_usd: None,
+        }],
+        None,
+        &end_commit,
+    )
+    .unwrap();
+    assert!(!s.is_turn_wakeup_suppressed("u1").unwrap());
+    assert_eq!(s.wakeup_hop(T).unwrap(), 3);
+    assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 1);
+
+    // Human turn resets hop to 0 atomically.
+    let reset = nc_store::WakeupCommit {
+        reset_hops: vec![T.into()],
+        ..Default::default()
+    };
+    s.append_with_receipt_and_wakeup(
+        3000,
+        &[Event::MessageQueued {
+            review: false,
+            thread_id: T.into(),
+            message_id: "m1".into(),
+            text: "human".into(),
+            sender: None,
+        }],
+        None,
+        &reset,
+    )
+    .unwrap();
+    assert_eq!(s.wakeup_hop(T).unwrap(), 0);
+
+    // Deleting the thread cleans up its operational wakeup rows.
+    s.append(
+        4000,
+        &[Event::ThreadDeleted {
+            thread_id: T.into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(s.wakeup_hop(T).unwrap(), 0);
+    assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 0);
+}
