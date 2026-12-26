@@ -2048,3 +2048,167 @@ async fn in_flight_interrupt_serializes_before_replacement_turn_on_reused_sessio
     assert_eq!(detail.turns[1].status, TurnStatus::Completed);
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn stale_pump_events_do_not_end_replacement_session_turn() {
+    let w = World::new("stale-pump-events");
+    let prov = GatedProvider::new();
+    let e = Engine::open_with_providers(
+        Config {
+            home: w.home.clone(),
+            claude: "/nix/store/fake-claude/bin/claude".into(),
+            git: nc_server::testkit::git(),
+            env: vec![],
+            permission_mode: "default".into(),
+            interrupt_grace: Duration::from_millis(80),
+        },
+        vec![prov.clone()],
+    )
+    .unwrap();
+    e.set_confinement_mode(nc_server::engine::ConfinementMode::Disabled);
+    let p = e.add_project(&w.project, "proj").unwrap();
+    let a = e.add_account("personal").unwrap();
+    let t = e.create_thread(&p, &a, "Replaced", "haiku").unwrap();
+    let sid = e.thread(&t).unwrap().unwrap().thread.provider_session_id;
+
+    // Start turn 1 on session 1, capture its event channel, then force session 1 out via
+    // unanswered interrupt watchdog (leaving session 1's pump still subscribed to old_tx).
+    let mut rx = e.subscribe();
+    let turn_1 = e.send(&t, "first").await.unwrap();
+    let old_tx = prov.event_tx.lock().unwrap().clone().unwrap();
+    e.interrupt_turn(&t, Some(&turn_1)).await.unwrap();
+    until(
+        &mut rx,
+        "watchdog ended turn 1",
+        |ev| matches!(ev, Event::TurnEnded { thread_id, turn_id, .. } if thread_id == &t && turn_id == &turn_1),
+    )
+    .await;
+
+    // Start replacement turn 2 on a brand-new session 2.
+    let turn_2 = e.send(&t, "second").await.unwrap();
+    assert_ne!(turn_2, turn_1);
+
+    // Deliver a late buffered TurnEnded on the RETIRED session 1 pump: it must be ignored.
+    old_tx
+        .send(nc_agent::Event::TurnEnded(nc_agent::TurnEnd {
+            session_id: sid.clone(),
+            outcome: nc_agent::Outcome::Completed,
+            result: None,
+            errors: vec![],
+            cost_usd: None,
+            duration_ms: None,
+            num_turns: None,
+            denials: vec![],
+        }))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        e.thread(&t)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .as_deref(),
+        Some(turn_2.as_str()),
+        "stale pump TurnEnded must never terminate a replacement session's turn"
+    );
+
+    // The active session 2 still completes turn 2 cleanly.
+    prov.emit_turn_end(&sid, nc_agent::Outcome::Completed);
+    until(
+        &mut rx,
+        "turn 2 ended",
+        |ev| matches!(ev, Event::TurnEnded { thread_id, turn_id, .. } if thread_id == &t && turn_id == &turn_2),
+    )
+    .await;
+    assert_eq!(
+        e.thread(&t).unwrap().unwrap().turns[1].status,
+        TurnStatus::Completed
+    );
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_during_provider_startup_preserves_turn_for_recovery_and_archive_blocks_send() {
+    let w = World::new("shutdown-startup-and-archive");
+    let prov = GatedProvider::new();
+    prov.gate_start
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = Engine::open_with_providers(
+        Config {
+            home: w.home.clone(),
+            claude: "/nix/store/fake-claude/bin/claude".into(),
+            git: nc_server::testkit::git(),
+            env: vec![],
+            permission_mode: "default".into(),
+            interrupt_grace: Duration::from_secs(2),
+        },
+        vec![prov.clone()],
+    )
+    .unwrap();
+    e.set_confinement_mode(nc_server::engine::ConfinementMode::Disabled);
+    let p = e.add_project(&w.project, "proj").unwrap();
+    let a = e.add_account("personal").unwrap();
+    let t = e.create_thread(&p, &a, "Graceful", "haiku").unwrap();
+
+    // Archived thread refuses new turns cleanly.
+    let t_arch = e.create_thread(&p, &a, "Archived", "haiku").unwrap();
+    e.archive_thread(&t_arch, true).await.unwrap();
+    assert!(
+        e.send(&t_arch, "blocked")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("archived")
+    );
+
+    // Start turn on `t`, block inside Provider::start, and trigger graceful shutdown.
+    let e_start = e.clone();
+    let t_start = t.clone();
+    let start_task = tokio::spawn(async move { e_start.send(&t_start, "work").await });
+    prov.start_entered.notified().await;
+    let turn_1 = e
+        .thread(&t)
+        .unwrap()
+        .unwrap()
+        .thread
+        .active_turn_id
+        .expect("TurnStarted committed before ensure_session");
+
+    e.shutdown().await;
+    prov.release_start.notify_one();
+    assert!(matches!(
+        start_task.await.unwrap(),
+        Err(nc_server::engine::Error::NotRunning(_))
+    ));
+
+    // Turn must remain running (NOT permanently Failed) so recovery continues it after restart.
+    let detail_before = e.thread(&t).unwrap().unwrap();
+    assert_eq!(detail_before.turns.len(), 1);
+    assert_eq!(detail_before.turns[0].status, TurnStatus::Running);
+    assert_eq!(
+        detail_before.thread.active_turn_id.as_deref(),
+        Some(turn_1.as_str())
+    );
+    drop(e);
+
+    let fake = Fake::default();
+    fake.script(vec![Step::Text("resumed after shutdown".into())]);
+    let e2 = w.engine(&fake);
+    let mut rx = e2.subscribe();
+    e2.recover().await.unwrap();
+    until(
+        &mut rx,
+        "continued turn completed",
+        |ev| matches!(ev, Event::TurnEnded { thread_id, outcome: nc_protocol::Outcome::Completed, .. } if thread_id == &t),
+    )
+    .await;
+    let detail_after = e2.thread(&t).unwrap().unwrap();
+    assert_eq!(detail_after.turns.len(), 2);
+    assert_eq!(
+        detail_after.turns[0].cause.as_deref(),
+        Some("server_shutdown")
+    );
+    assert_eq!(detail_after.turns[1].status, TurnStatus::Completed);
+    e2.shutdown().await;
+}

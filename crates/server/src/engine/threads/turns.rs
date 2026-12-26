@@ -499,6 +499,9 @@ impl Engine {
         let detail = self
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if detail.thread.archived {
+            return Err(Error::Invalid(format!("thread {thread_id} is archived")));
+        }
         if detail.thread.active_turn_id.is_some() {
             return Err(Error::Busy(thread_id.to_owned()));
         }
@@ -566,6 +569,23 @@ impl Engine {
         }
         let op_lock = self.inner.thread_op_lock(thread_id);
         let _op_guard = op_lock.lock().await;
+        // Re-read under the lifecycle lock so an archive/delete or concurrent turn start that
+        // completed during git checkpoint capture cannot race into turn intake.
+        let detail = match self.thread(thread_id)? {
+            Some(d) => d,
+            None => {
+                self.inner.before.lock().unwrap().remove(&turn_id);
+                return Err(Error::NotFound(format!("thread {thread_id}")));
+            }
+        };
+        if detail.thread.archived {
+            self.inner.before.lock().unwrap().remove(&turn_id);
+            return Err(Error::Invalid(format!("thread {thread_id} is archived")));
+        }
+        if detail.thread.active_turn_id.is_some() {
+            self.inner.before.lock().unwrap().remove(&turn_id);
+            return Err(Error::Busy(thread_id.to_owned()));
+        }
         if let Err(e) = self.inner.append_intake(batch, request_id) {
             self.inner.before.lock().unwrap().remove(&turn_id);
             if matches!(e, Error::Store(nc_store::Error::Invariant(_)))
@@ -579,14 +599,18 @@ impl Engine {
         let (session, shell_failed) = match self.ensure_session(&detail).await {
             Ok(pair) => pair,
             Err(e) => {
-                self.inner.append(vec![Event::TurnEnded {
-                    thread_id: thread_id.to_owned(),
-                    turn_id,
-                    outcome: Outcome::Failed,
-                    cause: Some("provider_start".into()),
-                    error: Some(e.to_string()),
-                    cost_usd: None,
-                }])?;
+                // During graceful shutdown, leave the committed turn running so recover()
+                // continues it cleanly on next start rather than failing it permanently.
+                if !self.inner.shutting_down.load(Ordering::SeqCst) {
+                    self.inner.append(vec![Event::TurnEnded {
+                        thread_id: thread_id.to_owned(),
+                        turn_id,
+                        outcome: Outcome::Failed,
+                        cause: Some("provider_start".into()),
+                        error: Some(e.to_string()),
+                        cost_usd: None,
+                    }])?;
+                }
                 return Err(e);
             }
         };
@@ -626,14 +650,16 @@ impl Engine {
             .await
             .map_err(|e| Error::Provider(e.to_string()))
         {
-            self.inner.append(vec![Event::TurnEnded {
-                thread_id: thread_id.to_owned(),
-                turn_id,
-                outcome: Outcome::Failed,
-                cause: Some("provider_start".into()),
-                error: Some(e.to_string()),
-                cost_usd: None,
-            }])?;
+            if !self.inner.shutting_down.load(Ordering::SeqCst) {
+                self.inner.append(vec![Event::TurnEnded {
+                    thread_id: thread_id.to_owned(),
+                    turn_id,
+                    outcome: Outcome::Failed,
+                    cause: Some("provider_start".into()),
+                    error: Some(e.to_string()),
+                    cost_usd: None,
+                }])?;
+            }
             return Err(e);
         }
         Ok(turn_id)

@@ -49,42 +49,53 @@ pub(super) async fn pump(
                 let Some(ev) = ev else { break };
                 let Some(inner) = inner.upgrade() else { break };
                 let exited = matches!(ev, nc_agent::Event::Exited { .. });
-                let is_current = if exited {
-                    let removed = {
-                        let mut runs = inner.runs.lock().unwrap();
-                        if let Some(me) = session.upgrade()
-                            && runs.get(&thread_id).is_some_and(|s| Arc::ptr_eq(s, &me))
-                        {
+                let is_current = {
+                    let mut runs = inner.runs.lock().unwrap();
+                    if let Some(me) = session.upgrade()
+                        && runs.get(&thread_id).is_some_and(|s| Arc::ptr_eq(s, &me))
+                    {
+                        if exited {
                             runs.remove(&thread_id);
-                            true
-                        } else {
-                            false
                         }
-                    };
-                    if removed {
-                        inner
-                            .session_devshell_fp
-                            .lock()
-                            .unwrap()
-                            .remove(&thread_id);
-                        inner
-                            .session_mcp_renew
-                            .lock()
-                            .unwrap()
-                            .remove(&thread_id);
+                        true
+                    } else {
+                        false
                     }
-                    removed
-                } else {
-                    true
                 };
-                handle(&inner, &thread_id, &mut st, ev, is_current);
+                if exited && is_current {
+                    inner
+                        .session_devshell_fp
+                        .lock()
+                        .unwrap()
+                        .remove(&thread_id);
+                    inner
+                        .session_mcp_renew
+                        .lock()
+                        .unwrap()
+                        .remove(&thread_id);
+                }
+                if !is_current {
+                    if exited {
+                        break;
+                    }
+                    continue;
+                }
+                handle(&inner, &thread_id, &mut st, ev);
                 if exited {
                     break;
                 }
             }
             _ = tick.tick() => {
                 let Some(inner) = inner.upgrade() else { break };
-                flush(&inner, &thread_id, &mut st);
+                let is_current = {
+                    let runs = inner.runs.lock().unwrap();
+                    session
+                        .upgrade()
+                        .is_some_and(|me| runs.get(&thread_id).is_some_and(|s| Arc::ptr_eq(s, &me)))
+                };
+                if is_current {
+                    flush(&inner, &thread_id, &mut st);
+                }
             }
         }
     }
@@ -122,13 +133,7 @@ fn flush(inner: &Inner, thread_id: &str, st: &mut TurnState) {
     record(inner, events);
 }
 
-fn handle(
-    inner: &Inner,
-    thread_id: &str,
-    st: &mut TurnState,
-    ev: nc_agent::Event,
-    is_current: bool,
-) {
+fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Event) {
     use nc_agent::Event as A;
     let tid = || thread_id.to_owned();
     // Never bind `st.turn_id` on session-level `Init` or `Exited`, and clear any stale turn id
@@ -372,10 +377,7 @@ fn handle(
             if inner.shutting_down.load(Ordering::SeqCst) {
                 return; // leave the turn running, for the next start to continue
             }
-            let turn_id = st
-                .turn_id
-                .take()
-                .or_else(|| is_current.then(|| inner.active_turn(thread_id)).flatten());
+            let turn_id = st.turn_id.take().or_else(|| inner.active_turn(thread_id));
             if let Some(turn_id) = turn_id {
                 record(
                     inner,
