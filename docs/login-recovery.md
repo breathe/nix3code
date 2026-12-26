@@ -52,9 +52,12 @@ of the Provable coordinator. The file stays in place between runs so that
 every contender opens the same inode. A busy lock returns 75.
 
 Run `provable shell -- scripts/test-login-recovery` on macOS. It creates
-a temporary project and home, waits for a shell to hold the lock, kills
-only the coordinator it started, then checks that a second shell cannot
-enter until the first releases the lock. It needs no simulator.
+a temporary project and home, verifies a contender is refused with status 75
+while the holder is active, kills only the coordinator it started, and then
+checks the lock invariant: a contender may never enter while the old holder is
+still alive or running its exit trap (returning 75 until release when the
+holder survives, or succeeding immediately only once guarded Provable has
+stopped the old holder and closed its descriptor). It needs no simulator.
 
 This only serializes cooperating tests sharing that home. It cannot stop
 other Xcode jobs, ensure cleanup after a hard kill, or establish that every

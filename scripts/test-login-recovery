@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Reproduce coordinator loss without booting Xcode or borrowing a real service.
+# Verify the local ios-logins lock invariant across coordinator loss without
+# booting Xcode or borrowing a real service.
 # Run with provable shell -- scripts/test-login-recovery on macOS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -9,13 +10,17 @@ export HOME="$trial"
 cleanup() {
   touch "$trial/release"
   # A stranded command has its own bounded wait even if this driver dies.
-  if [[ -f "$trial/ready" ]]; then
+  if [[ -f "$trial/holder.pid" ]]; then
+    local holder_pid
+    holder_pid=$(cat "$trial/holder.pid" 2>/dev/null || true)
     for _ in {1..100}; do
-      [[ -f "$trial/ended" ]] && break
+      if [[ -z "$holder_pid" ]] || ! kill -0 "$holder_pid" 2>/dev/null; then
+        break
+      fi
       sleep 0.05
     done
-    if [[ ! -f "$trial/ended" ]]; then
-      echo "Trial still active in $trial" >&2
+    if [[ -n "$holder_pid" ]] && kill -0 "$holder_pid" 2>/dev/null; then
+      echo "Trial still active in $trial (pid $holder_pid)" >&2
       exit 1
     fi
   fi
@@ -27,7 +32,15 @@ cp scripts/login-lock.sh "$trial/project/inputs/"
 cat > "$trial/project/inputs/hold" <<'HOLD'
 set -euo pipefail
 source ./login-lock.sh
-trap 'touch "$HOME/ended"' EXIT
+on_exit() {
+  if [[ -e "$HOME/overlap" || -e "$HOME/after-kill" ]]; then
+    touch "$HOME/overlap-while-active"
+  fi
+  touch "$HOME/ended"
+}
+trap on_exit EXIT
+trap 'exit 143' TERM
+echo "$$" > "$HOME/holder.pid"
 touch "$HOME/ready"
 for _ in {1..600}; do
   if [[ -f "$HOME/release" ]]; then exit 0; fi
@@ -60,29 +73,72 @@ for _ in {1..400}; do
   sleep 0.05
 done
 [[ -f "$trial/ready" ]] || { cat "$trial/log" >&2; exit 1; }
-# Only the process started by this script. Wait for its death before contending.
+holder_pid=$(cat "$trial/holder.pid")
+
+# 1. While the old holder is active, a contender must be refused with status 75.
+status=0
+"$BASH" -ec 'source scripts/login-lock.sh; touch "$HOME/overlap"' || status=$?
+if [[ -e "$trial/overlap" || $status != 75 ]]; then
+  echo "Contender was not refused while the active holder held the lock (status=$status)" >&2
+  exit 1
+fi
+
+# 2. Kill only the coordinator started by this script and wait for its death.
 kill -KILL "$coordinator"
 status=0
 wait "$coordinator" 2>/dev/null || status=$?
 [[ $status == 137 ]]
+
+# 3. Contend after coordinator loss. A contender must never enter while the old
+#    holder is still active; immediate admission is valid once guarded Provable
+#    has stopped the old holder and its descriptor has closed.
 status=0
-"$BASH" -ec 'source scripts/login-lock.sh; touch "$HOME/overlap"' || status=$?
-if [[ -e "$trial/overlap" || $status != 75 ]]; then
-  echo "Replacement was not refused while the old command held the lock" >&2
+"$BASH" -ec 'source scripts/login-lock.sh; touch "$HOME/after-kill"' || status=$?
+if [[ $status == 75 ]]; then
+  if [[ -e "$trial/after-kill" ]]; then
+    echo "Contender wrote marker despite lock refusal" >&2
+    exit 1
+  fi
+  touch "$trial/release"
+  for _ in {1..100}; do
+    [[ -f "$trial/ended" ]] && ! kill -0 "$holder_pid" 2>/dev/null && break
+    sleep 0.05
+  done
+  [[ -f "$trial/ended" ]] || { echo "Old holder did not finish after release" >&2; exit 1; }
+  if kill -0 "$holder_pid" 2>/dev/null; then
+    echo "Old holder (pid $holder_pid) is still running after release" >&2
+    exit 1
+  fi
+  # The EXIT trap writes ended just before Bash closes its descriptors.
+  for _ in {1..100}; do
+    status=0
+    "$BASH" -ec 'source scripts/login-lock.sh' || status=$?
+    [[ $status == 75 ]] || break
+    sleep 0.05
+  done
+  [[ $status == 0 ]] || { echo "Replacement was not admitted after release (status=$status)" >&2; exit 1; }
+  outcome="refused while old holder remained active after coordinator loss, then admitted after release"
+elif [[ $status == 0 ]]; then
+  # Guarded Provable stopped the old holder; confirm it is truly gone and never overlapped.
+  for _ in {1..20}; do
+    kill -0 "$holder_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  if kill -0 "$holder_pid" 2>/dev/null; then
+    echo "Replacement entered while old holder (pid $holder_pid) was still alive" >&2
+    exit 1
+  fi
+  if [[ -e "$trial/overlap-while-active" ]]; then
+    echo "Replacement overlapped with old holder before exit" >&2
+    exit 1
+  fi
+  outcome="admitted immediately only after guarded Provable stopped the old holder"
+else
+  echo "Unexpected contender status after coordinator loss: $status" >&2
   exit 1
 fi
-touch "$trial/release"
-for _ in {1..100}; do
-  [[ -f "$trial/ended" ]] && break
-  sleep 0.05
-done
-[[ -f "$trial/ended" ]]
-# The EXIT trap writes ended just before Bash closes its descriptors.
-for _ in {1..100}; do
-  status=0
-  "$BASH" -ec 'source scripts/login-lock.sh' || status=$?
-  [[ $status == 75 ]] || break
-  sleep 0.05
-done
-[[ $status == 0 ]]
-echo "Replacement refused after coordinator loss, then admitted after release."
+if [[ -e "$trial/overlap-while-active" ]]; then
+  echo "Replacement overlapped with old holder before exit" >&2
+  exit 1
+fi
+echo "Active contender refused (75); post-kill contender $outcome."
