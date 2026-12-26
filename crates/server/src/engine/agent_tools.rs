@@ -250,23 +250,41 @@ fn last_assistant_summary_for_turn(
     Some(out)
 }
 
+/// Intake wakeup classification for an agent-initiated delivery batch.
+pub(super) enum IntakeWakeup {
+    Started {
+        thread_id: String,
+        hop: u8,
+    },
+    Queued {
+        thread_id: String,
+        message_id: String,
+        hop: u8,
+    },
+}
+
 impl Inner {
     /// Enforce durable hop-depth and per-target rolling-window budget for an agent-initiated
-    /// send/wakeup using the caller's locked SQLite store and any pending in-batch wakeups.
+    /// send/wakeup using the caller's locked SQLite store and any pending in-batch updates.
     fn check_wakeup_budget(
         &self,
         store: &nc_store::Store,
         caller_thread_id: &str,
         target_thread_id: &str,
         at_ms: i64,
-        pending_wakeups: &[(String, u8)],
+        pending: Option<&nc_store::WakeupCommit>,
     ) -> Result<u8> {
-        let caller_hop = pending_wakeups
-            .iter()
-            .rev()
-            .find(|(t, _)| t == caller_thread_id)
-            .map(|(_, h)| *h)
-            .unwrap_or(store.wakeup_hop(caller_thread_id)?);
+        let caller_hop = match pending.and_then(|p| {
+            p.wakeups
+                .iter()
+                .rev()
+                .chain(p.set_hops.iter().rev())
+                .find(|(t, _)| t == caller_thread_id)
+                .map(|(_, h)| *h)
+        }) {
+            Some(h) => h,
+            None => store.wakeup_hop(caller_thread_id)?,
+        };
         let next_hop = caller_hop.saturating_add(1);
         if next_hop > MAX_WAKEUP_HOPS {
             return Err(Error::Invalid(format!(
@@ -274,10 +292,18 @@ impl Inner {
             )));
         }
         let since_ms = at_ms.saturating_sub(WAKEUP_WINDOW_MS);
-        let pending_for_target = pending_wakeups
-            .iter()
-            .filter(|(t, _)| t == target_thread_id)
-            .count();
+        let pending_for_target = pending
+            .map(|p| {
+                p.wakeups
+                    .iter()
+                    .filter(|(t, _)| t == target_thread_id)
+                    .count()
+                    + p.queued_wakeups
+                        .iter()
+                        .filter(|(t, _, _)| t == target_thread_id)
+                        .count()
+            })
+            .unwrap_or(0);
         let recent = store.recent_wakeup_count(target_thread_id, since_ms)? + pending_for_target;
         if recent >= MAX_WAKEUPS_PER_WINDOW {
             return Err(Error::Invalid(format!(
@@ -294,11 +320,15 @@ impl Inner {
         store: &nc_store::Store,
         events: &[Event],
         at_ms: i64,
-    ) -> Result<Option<(String, u8)>> {
+    ) -> Result<Option<IntakeWakeup>> {
+        if matches!(events.last(), Some(Event::MessageUnqueued { .. })) {
+            return Ok(None);
+        }
         match events {
             [
                 Event::MessageQueued {
                     thread_id,
+                    message_id,
                     sender:
                         Some(Sender::Agent {
                             thread_id: caller, ..
@@ -306,8 +336,15 @@ impl Inner {
                     ..
                 },
                 ..,
-            ]
-            | [
+            ] => {
+                let hop = self.check_wakeup_budget(store, caller, thread_id, at_ms, None)?;
+                Ok(Some(IntakeWakeup::Queued {
+                    thread_id: thread_id.clone(),
+                    message_id: message_id.clone(),
+                    hop,
+                }))
+            }
+            [
                 Event::TurnStarted {
                     thread_id,
                     sender:
@@ -317,9 +354,12 @@ impl Inner {
                     ..
                 },
                 ..,
-            ] if !matches!(events.last(), Some(Event::MessageUnqueued { .. })) => {
-                let hop = self.check_wakeup_budget(store, caller, thread_id, at_ms, &[])?;
-                Ok(Some((thread_id.clone(), hop)))
+            ] => {
+                let hop = self.check_wakeup_budget(store, caller, thread_id, at_ms, None)?;
+                Ok(Some(IntakeWakeup::Started {
+                    thread_id: thread_id.clone(),
+                    hop,
+                }))
             }
             _ => Ok(None),
         }
@@ -333,7 +373,7 @@ impl Inner {
         store: &nc_store::Store,
         event: &Event,
         at_ms: i64,
-        pending_wakeups: &[(String, u8)],
+        pending: &nc_store::WakeupCommit,
     ) -> Result<Option<(Event, u8)>> {
         let Event::TurnEnded {
             thread_id,
@@ -352,7 +392,7 @@ impl Inner {
             let shell = self.restrict_subscriptions(store.shell()?);
             // A refused return retires the binding without blocking TurnEnded.
             let allowed = review_pair(&shell, &recipient, thread_id).and_then(|_| {
-                self.check_wakeup_budget(store, thread_id, &recipient, at_ms, pending_wakeups)
+                self.check_wakeup_budget(store, thread_id, &recipient, at_ms, Some(pending))
             });
             let hop = match allowed {
                 Ok(hop) => hop,
@@ -394,8 +434,7 @@ impl Inner {
         let Some(child) = store.thread(thread_id)? else {
             return Ok(None);
         };
-        let hop = match self.check_wakeup_budget(store, thread_id, &parent, at_ms, pending_wakeups)
-        {
+        let hop = match self.check_wakeup_budget(store, thread_id, &parent, at_ms, Some(pending)) {
             Ok(hop) => hop,
             Err(e) => {
                 tracing::warn!(child = %thread_id, parent = %parent, error = %e, "skipping child completion wakeup (budget/hop cap)");

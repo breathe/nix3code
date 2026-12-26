@@ -1257,12 +1257,18 @@ async fn cancelled_child_turn_stays_suppressed_and_does_not_resume_after_crash()
     )
     .await;
 
-    // Parent cancels while child is deaf to interrupts: suppression persists before TurnEnded.
+    // Queue a follow-up on the child too so we verify queue removal + suppression commit together.
+    e.send(&child, "queued follow-up").await.unwrap();
+    assert_eq!(e.thread(&child).unwrap().unwrap().queued.len(), 1);
+
+    // Parent cancels while child is deaf to interrupts: queue removal and suppression persist
+    // together before TurnEnded.
     assert!(
         e.cancel_child_task(&parent, Some(None), &child)
             .await
             .unwrap()
     );
+    assert!(e.thread(&child).unwrap().unwrap().queued.is_empty());
     assert!(
         e.with_store(|s| s.is_turn_wakeup_suppressed(&turn_id))
             .unwrap()
@@ -1281,7 +1287,8 @@ async fn cancelled_child_turn_stays_suppressed_and_does_not_resume_after_crash()
     drop(rx);
     drop(e);
 
-    // Recovery must close the cancelled child turn without auto-continuing or waking the parent.
+    // Recovery must close the cancelled child turn without auto-continuing, draining stale
+    // queued work, or waking the parent.
     let e = w.engine(&fake);
     e.recover().await.unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1291,6 +1298,7 @@ async fn cancelled_child_turn_stays_suppressed_and_does_not_resume_after_crash()
     assert_eq!(child_detail.turns[0].status, TurnStatus::Interrupted);
     assert_eq!(child_detail.turns[0].cause.as_deref(), Some("cancelled"));
     assert!(child_detail.thread.active_turn_id.is_none());
+    assert!(child_detail.queued.is_empty());
     assert!(
         !e.with_store(|s| s.is_turn_wakeup_suppressed(&turn_id))
             .unwrap()
@@ -1299,6 +1307,274 @@ async fn cancelled_child_turn_stays_suppressed_and_does_not_resume_after_crash()
     let parent_detail = e.thread(&parent).unwrap().unwrap();
     assert!(parent_detail.turns.is_empty());
     assert!(parent_detail.queued.is_empty());
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupt_turn_pinned_to_ended_turn_does_not_interrupt_replacement() {
+    let w = World::new("pinned-interrupt");
+    let fake = Fake::default();
+    fake.script(vec![Step::Text("first done".into())]);
+    fake.script(vec![Step::Hang("second running".into())]);
+    let e = w.engine(&fake);
+    let t = w.thread(&e);
+
+    let mut rx = e.subscribe();
+    let turn_1 = e.send(&t, "first").await.unwrap();
+    until(&mut rx, "first ended", turn_ended).await;
+
+    let turn_2 = e.send(&t, "second").await.unwrap();
+    until(
+        &mut rx,
+        "second streaming",
+        |ev| matches!(ev, Event::ItemTextAppended { thread_id, .. } if thread_id == &t),
+    )
+    .await;
+
+    // A stale cancellation targeting turn_1 must refuse without interrupting turn_2.
+    assert!(matches!(
+        e.interrupt_turn(&t, Some(&turn_1)).await,
+        Err(nc_server::engine::Error::NotRunning(_))
+    ));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        e.thread(&t)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .as_deref(),
+        Some(turn_2.as_str())
+    );
+
+    // Targeting turn_2 directly interrupts it cleanly.
+    e.interrupt_turn(&t, Some(&turn_2)).await.unwrap();
+    until(&mut rx, "second ended", turn_ended).await;
+    assert!(
+        e.thread(&t)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .is_none()
+    );
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn human_promotion_does_not_erase_later_queued_agent_hop_cap() {
+    let w = World::new("human-then-agent-queue-hop");
+    let fake = Fake::default();
+    for _ in 0..16 {
+        fake.script(vec![Step::Text("done".into())]);
+    }
+    let e = w.engine(&fake);
+    let root = w.thread(&e);
+
+    // Build a depth-3 thread h3: root (0) -> h1 (1) -> h2 (2) -> h3 (3).
+    let mut h3 = root.clone();
+    for step in 1..=3 {
+        let mut rx = e.subscribe();
+        let (next, _) = e
+            .delegate_child_thread(&h3, &format!("hop {step}"), None, false, None)
+            .await
+            .unwrap();
+        until(
+            &mut rx,
+            "hop turn ended",
+            |ev| matches!(ev, Event::TurnEnded { thread_id, .. } if thread_id == &next),
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while e
+            .thread(&h3)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .is_some()
+            || !e.thread(&h3).unwrap().unwrap().queued.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h3 = next;
+    }
+    assert_eq!(e.with_store(|s| s.wakeup_hop(&h3)).unwrap(), 3);
+
+    // Make a busy target thread in the same domain (no domain).
+    let t_info = e.thread(&root).unwrap().unwrap().thread;
+    let target = e
+        .create_thread(&t_info.project_id, &t_info.account_id, "Target", "haiku")
+        .unwrap();
+    let fake_busy = Fake::default();
+    fake_busy.script(vec![Step::Hang("busy".into())]);
+    fake_busy.script(vec![Step::Hang("human running".into())]);
+    fake_busy.script(vec![Step::Text("agent ran".into())]);
+    e.shutdown().await;
+    drop(e);
+
+    let e = w.engine(&fake_busy);
+    e.recover().await.unwrap();
+    let mut rx = e.subscribe();
+    e.send(&target, "start busy").await.unwrap();
+    until(
+        &mut rx,
+        "busy streaming",
+        |ev| matches!(ev, Event::ItemTextAppended { thread_id, .. } if thread_id == &target),
+    )
+    .await;
+
+    // Queue a human message FIRST, then a depth-4 agent message from h3 SECOND.
+    e.send(&target, "queued human").await.unwrap();
+    let receipt = e
+        .send_to_thread(
+            &h3,
+            &target,
+            "queued depth-4 agent",
+            "queue",
+            Some("req-depth4"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.delivery, "queued");
+    assert_eq!(
+        e.with_store(|s| s.queued_wakeup_hop(&receipt.id)).unwrap(),
+        Some(4)
+    );
+
+    // End the initial turn: the queued human message promotes and runs at hop 0.
+    e.interrupt(&target).await.unwrap();
+    until(&mut rx, "human promoted streaming", |ev| {
+        matches!(ev, Event::ItemTextAppended { thread_id, text, .. } if thread_id == &target && text.contains("human running"))
+    })
+    .await;
+    assert_eq!(e.with_store(|s| s.wakeup_hop(&target)).unwrap(), 0);
+
+    // End the human turn: the queued depth-4 agent message promotes and restores hop 4.
+    e.interrupt(&target).await.unwrap();
+    until(&mut rx, "agent promoted ended", |ev| {
+        matches!(ev, Event::TurnEnded { thread_id, outcome: nc_protocol::Outcome::Completed, .. } if thread_id == &target)
+    })
+    .await;
+    assert_eq!(e.with_store(|s| s.wakeup_hop(&target)).unwrap(), 4);
+    assert_eq!(
+        e.with_store(|s| s.queued_wakeup_hop(&receipt.id)).unwrap(),
+        None
+    );
+
+    // Target is now at depth 4, so further agent delegation is blocked.
+    let err = e
+        .delegate_child_thread(&target, "hop 5", None, false, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("delegation depth limit"), "{err}");
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn admission_completion_notice_delivers_at_hop_cap_without_resetting_hop() {
+    let w = World::new("admission-hop-exempt");
+    let fake = Fake::default();
+    for _ in 0..12 {
+        fake.script(vec![Step::Text("done".into())]);
+    }
+    let e = w.engine(&fake);
+    let root = w.thread(&e);
+
+    // Reach hop 4 on `h4`.
+    let mut h4 = root.clone();
+    for step in 1..=4 {
+        let mut rx = e.subscribe();
+        let (next, _) = e
+            .delegate_child_thread(&h4, &format!("hop {step}"), None, false, None)
+            .await
+            .unwrap();
+        until(
+            &mut rx,
+            "hop turn ended",
+            |ev| matches!(ev, Event::TurnEnded { thread_id, .. } if thread_id == &next),
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while e
+            .thread(&h4)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .is_some()
+            || !e.thread(&h4).unwrap().unwrap().queued.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h4 = next;
+    }
+    assert_eq!(e.with_store(|s| s.wakeup_hop(&h4)).unwrap(), 4);
+    let turns_before = e.thread(&h4).unwrap().unwrap().turns.len();
+    let project_id = e.thread(&h4).unwrap().unwrap().thread.project_id;
+
+    // Simulate a terminal human-approved admission report queued via Store::finish_admission
+    // (the exact path `admissions.rs` uses), then restart so recover() promotes the queued report.
+    e.shutdown().await;
+    drop(e);
+    {
+        let mut store = nc_store::Store::open(&w.home.join("state.sqlite")).unwrap();
+        let adm = nc_store::Admission {
+            id: "adm-1".into(),
+            project: project_id,
+            cwd: w.project.display().to_string(),
+            target: "main".into(),
+            rev: "deadbeef".into(),
+            owner: h4.clone(),
+            started: 1,
+            state: "running".into(),
+            result: None,
+        };
+        store.claim_admission(&adm, "req-adm-1").unwrap();
+        store
+            .finish_admission(
+                "adm-1",
+                &serde_json::json!({"came": "admitted"}),
+                2,
+                vec![Event::MessageQueued {
+                    review: false,
+                    thread_id: h4.clone(),
+                    message_id: "adm-msg-1".into(),
+                    text: "Provable admission adm-1 ended with outcome admitted.".into(),
+                    sender: Some(nc_protocol::Sender::Agent {
+                        thread_id: h4.clone(),
+                        title: "Provable admission".into(),
+                    }),
+                }],
+            )
+            .unwrap();
+    }
+
+    let e = w.engine(&fake);
+    let mut rx = e.subscribe();
+    e.recover().await.unwrap();
+    until(
+        &mut rx,
+        "admission notice turn ended",
+        |ev| matches!(ev, Event::TurnEnded { thread_id, .. } if thread_id == &h4),
+    )
+    .await;
+
+    // The exempt system notice delivered even at hop 4, and promoting it did NOT reset hop to 0.
+    assert_eq!(
+        e.thread(&h4).unwrap().unwrap().turns.len(),
+        turns_before + 1
+    );
+    assert_eq!(e.with_store(|s| s.wakeup_hop(&h4)).unwrap(), 4);
+    let err = e
+        .delegate_child_thread(&h4, "still blocked", None, false, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("delegation depth limit"), "{err}");
     e.shutdown().await;
 }
 

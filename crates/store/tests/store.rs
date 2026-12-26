@@ -833,39 +833,100 @@ fn wakeup_state_commits_atomically_survives_rebuild_and_cleans_up_on_delete() {
     .unwrap();
     assert_eq!(s.wakeup_hop(T).unwrap(), 2);
     assert_eq!(s.recent_wakeup_count(T, 500).unwrap(), 1);
-    assert!(s.suppress_turn_wakeup(T, "u1").unwrap());
-    assert!(s.is_turn_wakeup_suppressed("u1").unwrap());
 
-    // A batch that violates a projection invariant (starting a second turn while u1 is active)
-    // must roll back its wakeup mutations and suppression cleanup too.
-    let bad = nc_store::WakeupCommit {
-        wakeups: vec![(T.into(), 4)],
-        clear_suppressed: vec!["u1".into()],
+    // Queue a depth-4 agent message: records its per-message hop and advances thread_wakeup_state
+    // monotonically (2 -> 4) so back-to-back queued ping-pong cannot bypass the hop cap.
+    let queued_commit = nc_store::WakeupCommit {
+        queued_wakeups: vec![(T.into(), "qm1".into(), 4)],
+        ..Default::default()
+    };
+    s.append_with_receipt_and_wakeup(
+        1200,
+        &[Event::MessageQueued {
+            review: false,
+            thread_id: T.into(),
+            message_id: "qm1".into(),
+            text: "queued agent".into(),
+            sender: Some(nc_protocol::Sender::Agent {
+                thread_id: "other".into(),
+                title: "Other".into(),
+            }),
+        }],
+        None,
+        &queued_commit,
+    )
+    .unwrap();
+    assert_eq!(s.wakeup_hop(T).unwrap(), 4);
+    assert_eq!(s.queued_wakeup_hop("qm1").unwrap(), Some(4));
+    assert_eq!(s.recent_wakeup_count(T, 500).unwrap(), 2);
+
+    // Suppressing a non-active turn inside an unqueue batch rolls back the entire transaction
+    // (leaving the queued message and its queued hop intact).
+    let bad_cancel = nc_store::WakeupCommit {
+        suppress_turns: vec![(T.into(), "wrong-turn".into())],
         ..Default::default()
     };
     assert!(
         s.append_with_receipt_and_wakeup(
-            2000,
-            &[Event::TurnStarted {
+            1300,
+            &[Event::MessageUnqueued {
                 thread_id: T.into(),
-                turn_id: "u2".into(),
-                continues: None,
-                origin: None,
-                sender: None,
+                message_id: "qm1".into(),
+                started_turn: None,
             }],
             None,
-            &bad,
+            &bad_cancel,
         )
         .is_err()
     );
-    assert_eq!(s.wakeup_hop(T).unwrap(), 2);
-    assert_eq!(s.recent_wakeup_count(T, 500).unwrap(), 1);
+    assert_eq!(s.thread(T).unwrap().unwrap().queued.len(), 1);
+    assert_eq!(s.queued_wakeup_hop("qm1").unwrap(), Some(4));
+    assert!(!s.is_turn_wakeup_suppressed("wrong-turn").unwrap());
+
+    // Atomic cancel: unqueue qm1 AND suppress active u1 in one SQLite transaction.
+    let cancel = nc_store::WakeupCommit {
+        suppress_turns: vec![(T.into(), "u1".into())],
+        ..Default::default()
+    };
+    s.append_with_receipt_and_wakeup(
+        1400,
+        &[Event::MessageUnqueued {
+            thread_id: T.into(),
+            message_id: "qm1".into(),
+            started_turn: None,
+        }],
+        None,
+        &cancel,
+    )
+    .unwrap();
+    assert!(s.thread(T).unwrap().unwrap().queued.is_empty());
+    assert_eq!(s.queued_wakeup_hop("qm1").unwrap(), None);
     assert!(s.is_turn_wakeup_suppressed("u1").unwrap());
+
+    // Re-queue qm2 at lower depth 3: thread_wakeup_state must NOT downgrade below 4, while qm2
+    // keeps its own queued hop 3 across rebuild().
+    s.append_with_receipt_and_wakeup(
+        1450,
+        &[Event::MessageQueued {
+            review: false,
+            thread_id: T.into(),
+            message_id: "qm2".into(),
+            text: "queued agent 2".into(),
+            sender: None,
+        }],
+        None,
+        &nc_store::WakeupCommit {
+            queued_wakeups: vec![(T.into(), "qm2".into(), 3)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
     // Operational wakeup state survives projection rebuilds.
     s.rebuild().unwrap();
-    assert_eq!(s.wakeup_hop(T).unwrap(), 2);
-    assert_eq!(s.recent_wakeup_count(T, 500).unwrap(), 1);
+    assert_eq!(s.wakeup_hop(T).unwrap(), 4);
+    assert_eq!(s.queued_wakeup_hop("qm2").unwrap(), Some(3));
+    assert_eq!(s.recent_wakeup_count(T, 500).unwrap(), 3);
     assert!(s.is_turn_wakeup_suppressed("u1").unwrap());
 
     // Ending u1 with clear_suppressed removes the suppression row atomically; pruning drops old
@@ -894,18 +955,18 @@ fn wakeup_state_commits_atomically_survives_rebuild_and_cleans_up_on_delete() {
     assert_eq!(s.wakeup_hop(T).unwrap(), 3);
     assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 1);
 
-    // Human turn resets hop to 0 atomically.
+    // set_hops updates thread_wakeup_state without inflating wakeup_events.
     let reset = nc_store::WakeupCommit {
-        reset_hops: vec![T.into()],
+        set_hops: vec![(T.into(), 0)],
         ..Default::default()
     };
     s.append_with_receipt_and_wakeup(
         3000,
-        &[Event::MessageQueued {
-            review: false,
+        &[Event::TurnStarted {
             thread_id: T.into(),
-            message_id: "m1".into(),
-            text: "human".into(),
+            turn_id: "u2".into(),
+            continues: None,
+            origin: None,
             sender: None,
         }],
         None,
@@ -913,8 +974,9 @@ fn wakeup_state_commits_atomically_survives_rebuild_and_cleans_up_on_delete() {
     )
     .unwrap();
     assert_eq!(s.wakeup_hop(T).unwrap(), 0);
+    assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 1);
 
-    // Deleting the thread cleans up its operational wakeup rows.
+    // Deleting the thread cleans up all operational wakeup rows.
     s.append(
         4000,
         &[Event::ThreadDeleted {
@@ -923,5 +985,6 @@ fn wakeup_state_commits_atomically_survives_rebuild_and_cleans_up_on_delete() {
     )
     .unwrap();
     assert_eq!(s.wakeup_hop(T).unwrap(), 0);
+    assert_eq!(s.queued_wakeup_hop("qm2").unwrap(), None);
     assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 0);
 }

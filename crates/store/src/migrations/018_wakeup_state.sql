@@ -1,9 +1,16 @@
--- Durable agent wakeup hop depth, rolling wakeup budget timestamps, and
--- parent-cancelled turn suppression. Operational tables survive projection rebuilds.
+-- Durable agent wakeup hop depth, per-queued-message hop depth, rolling wakeup
+-- budget timestamps, and parent-cancelled turn suppression. Operational tables
+-- survive projection rebuilds.
 CREATE TABLE thread_wakeup_state (
     thread_id TEXT PRIMARY KEY,
     hop       INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE queued_wakeup_hops (
+    message_id TEXT PRIMARY KEY,
+    thread_id  TEXT NOT NULL,
+    hop        INTEGER NOT NULL
+);
+CREATE INDEX queued_wakeup_hops_thread ON queued_wakeup_hops (thread_id);
 CREATE TABLE wakeup_events (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id TEXT NOT NULL,

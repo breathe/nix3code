@@ -224,16 +224,16 @@ impl Engine {
     }
 
     /// Cancel a direct child thread delegated by `caller_thread_id`: validates caller/child
-    /// domain (and optional grant-pinned domain) and parent ownership, unqueues pending messages,
-    /// and durably suppresses completion wakeups for the active turn under one store lock before
-    /// interrupting the running provider turn.
+    /// domain (and optional grant-pinned domain) and parent ownership, atomically unqueues
+    /// pending messages and suppresses completion wakeups for the validated active turn in one
+    /// SQLite transaction, then interrupts only that exact validated turn.
     pub async fn cancel_child_task(
         &self,
         caller_thread_id: &str,
         expected_domain: Option<Option<&str>>,
         child_thread_id: &str,
     ) -> Result<bool> {
-        let (had_queued, had_active) = {
+        let (had_queued, active_turn_id) = {
             let mut store = self.inner.store.lock().unwrap();
             let shell = self.inner.restrict_subscriptions(store.shell()?);
             let caller = shell
@@ -265,11 +265,6 @@ impl Engine {
             let detail = store
                 .thread(child_thread_id)?
                 .ok_or_else(|| Error::NotFound(format!("thread {child_thread_id}")))?;
-            let had_active = if let Some(turn_id) = detail.thread.active_turn_id {
-                store.suppress_turn_wakeup(child_thread_id, &turn_id)?
-            } else {
-                false
-            };
             let unqueue_events: Vec<Event> = detail
                 .queued
                 .iter()
@@ -280,13 +275,25 @@ impl Engine {
                 })
                 .collect();
             let had_queued = !unqueue_events.is_empty();
+            let active_turn_id = detail.thread.active_turn_id.clone();
             if had_queued {
-                self.inner.append_locked(&mut store, unqueue_events, None)?;
+                let suppress = active_turn_id
+                    .as_ref()
+                    .map(|turn_id| vec![(child_thread_id.to_owned(), turn_id.clone())])
+                    .unwrap_or_default();
+                self.inner.append_locked_with_suppress(
+                    &mut store,
+                    unqueue_events,
+                    None,
+                    suppress,
+                )?;
+            } else if let Some(ref turn_id) = active_turn_id {
+                store.suppress_turn_wakeup(child_thread_id, turn_id)?;
             }
-            (had_queued, had_active)
+            (had_queued, active_turn_id)
         };
-        if had_active {
-            match self.interrupt(child_thread_id).await {
+        if let Some(turn_id) = active_turn_id {
+            match self.interrupt_turn(child_thread_id, Some(&turn_id)).await {
                 Ok(()) | Err(Error::NotRunning(_)) => Ok(true),
                 Err(e) => Err(e),
             }

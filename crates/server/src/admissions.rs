@@ -634,6 +634,11 @@ impl Engine {
                 }
             }
             text.push_str(" This report grants no approval to retry.");
+            // Terminal admission reports are intentionally exempt from agent-to-agent wakeup
+            // hop/budget caps: every admission is explicitly human-approved, and its one-shot
+            // completion report must always reach watching threads. Because no queued_wakeup_hops
+            // row is recorded for these system notices, promoting one preserves the thread's
+            // existing hop counter rather than resetting it to 0.
             events.push(Event::MessageQueued {
                 review: false,
                 thread_id: thread.clone(),

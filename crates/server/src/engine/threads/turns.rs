@@ -283,14 +283,36 @@ impl Engine {
         }
     }
 
+    /// Interrupt the active turn on `thread_id`, if any.
     pub async fn interrupt(&self, thread_id: &str) -> Result<()> {
-        let detail = self
-            .thread(thread_id)?
-            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
-        let Some(turn_id) = detail.thread.active_turn_id else {
-            return Err(Error::NotRunning(format!("thread {thread_id}")));
+        self.interrupt_turn(thread_id, None).await
+    }
+
+    /// Interrupt the active turn on `thread_id`, optionally pinned to `expected_turn_id` so a
+    /// delayed cancellation can never interrupt a replacement turn that started afterwards.
+    pub async fn interrupt_turn(
+        &self,
+        thread_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<()> {
+        let (turn_id, session) = {
+            let store = self.inner.store.lock().unwrap();
+            let detail = store
+                .thread(thread_id)?
+                .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+            let Some(turn_id) = detail.thread.active_turn_id else {
+                return Err(Error::NotRunning(format!("thread {thread_id}")));
+            };
+            if let Some(expected) = expected_turn_id
+                && turn_id != expected
+            {
+                return Err(Error::NotRunning(format!(
+                    "turn {expected} is no longer active on thread {thread_id}"
+                )));
+            }
+            let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
+            (turn_id, session)
         };
-        let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
         match session {
             // The turn ends when the provider says so, and the pump records it. If it doesn't
             // within the grace period, the watchdog kills the session and ends the turn.
@@ -299,26 +321,44 @@ impl Engine {
                 tokio::spawn(interrupt_watchdog(
                     Arc::downgrade(&self.inner),
                     thread_id.to_owned(),
-                    turn_id,
+                    turn_id.clone(),
                     Arc::downgrade(&s),
                     grace,
                 ));
+                if let Some(expected) = expected_turn_id
+                    && self.inner.active_turn(thread_id).as_deref() != Some(expected)
+                {
+                    return Err(Error::NotRunning(format!(
+                        "turn {expected} is no longer active on thread {thread_id}"
+                    )));
+                }
                 match tokio::time::timeout(grace, s.interrupt()).await {
                     Ok(r) => r.map_err(|e| Error::Provider(e.to_string())),
                     Err(_) => Ok(()), // the watchdog takes it from here
                 }
             }
-            // Nothing is running it: end it here.
+            // Nothing is running it: end it here (atomically checked against `turn_id`).
             None => {
-                self.inner.append(vec![Event::TurnEnded {
+                match self.inner.append(vec![Event::TurnEnded {
                     thread_id: thread_id.to_owned(),
-                    turn_id,
+                    turn_id: turn_id.clone(),
                     outcome: Outcome::Interrupted,
                     cause: Some("no_provider".into()),
                     error: None,
                     cost_usd: None,
-                }])?;
-                Ok(())
+                }]) {
+                    Ok(_) => Ok(()),
+                    Err(Error::Store(nc_store::Error::Invariant(_)))
+                        if expected_turn_id.is_some()
+                            && self.inner.active_turn(thread_id).as_deref()
+                                != Some(turn_id.as_str()) =>
+                    {
+                        Err(Error::NotRunning(format!(
+                            "turn {turn_id} is no longer active on thread {thread_id}"
+                        )))
+                    }
+                    Err(e) => Err(e),
+                }
             }
         }
     }

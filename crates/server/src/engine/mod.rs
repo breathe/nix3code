@@ -833,28 +833,75 @@ impl Inner {
     fn append_locked(
         &self,
         store: &mut Store,
-        mut events: Vec<Event>,
+        events: Vec<Event>,
         request_id: Option<&str>,
     ) -> Result<u64> {
+        self.append_locked_with_suppress(store, events, request_id, Vec::new())
+    }
+
+    fn append_locked_with_suppress(
+        &self,
+        store: &mut Store,
+        mut events: Vec<Event>,
+        request_id: Option<&str>,
+        suppress_turns: Vec<(String, String)>,
+    ) -> Result<u64> {
         let at = now_ms();
-        let mut wakeup = nc_store::WakeupCommit::default();
-        // A genuine human user send/steer (not a restart continuation or provider background
-        // turn) resets the thread's consecutive agent-to-agent wakeup hop counter atomically.
-        if matches!(
-            events.first(),
-            Some(Event::MessageQueued { sender: None, .. })
-                | Some(Event::TurnStarted {
+        let mut wakeup = nc_store::WakeupCommit {
+            suppress_turns,
+            ..Default::default()
+        };
+        match events.as_slice() {
+            // A genuine human turn start or promotion (not a restart continuation or provider
+            // background turn) resets the thread's active hop counter to 0. Queued human messages
+            // wait until promotion so they never prematurely erase an active agent turn's hop,
+            // and later queued agent messages carry their own per-message hop until promoted.
+            [
+                Event::TurnStarted {
+                    thread_id,
                     continues: None,
                     origin: None,
                     sender: None,
                     ..
-                })
-        ) && let Some(tid) = events[0].thread_id()
-        {
-            wakeup.reset_hops.push(tid.to_owned());
+                },
+                ..,
+            ] => {
+                wakeup.set_hops.push((thread_id.clone(), 0));
+            }
+            // Promoting a queued agent message applies its intake-recorded hop depth (if any)
+            // without charging a second wakeup event. System admission reports have no queued hop
+            // row, so promoting them leaves the thread's current hop unchanged.
+            [
+                Event::TurnStarted {
+                    thread_id,
+                    sender: Some(nc_protocol::Sender::Agent { .. }),
+                    ..
+                },
+                ..,
+                Event::MessageUnqueued {
+                    message_id,
+                    started_turn: Some(_),
+                    ..
+                },
+            ] => {
+                if let Some(hop) = store.queued_wakeup_hop(message_id)? {
+                    wakeup.set_hops.push((thread_id.clone(), hop));
+                }
+            }
+            _ => {}
         }
-        if let Some((target, hop)) = self.intake_wakeup(store, &events, at)? {
-            wakeup.wakeups.push((target, hop));
+        match self.intake_wakeup(store, &events, at)? {
+            Some(agent_tools::IntakeWakeup::Started { thread_id, hop }) => {
+                wakeup.wakeups.push((thread_id, hop));
+            }
+            Some(agent_tools::IntakeWakeup::Queued {
+                thread_id,
+                message_id,
+                hop,
+            }) => {
+                wakeup.queued_wakeups.push((thread_id, message_id, hop));
+            }
+            None => {}
         }
         let mut ended = Vec::new();
         for i in 0..events.len() {
@@ -872,27 +919,34 @@ impl Inner {
             // report that interruption as the child's final result.
             let wake = !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown"));
             let notice = if wake {
-                self.completion_notice(store, &events[i], at, &wakeup.wakeups)?
+                self.completion_notice(store, &events[i], at, &wakeup)?
             } else {
                 None
             };
-            let parent = notice
-                .as_ref()
-                .and_then(|(event, hop)| event.thread_id().map(|id| (id.to_owned(), *hop)));
-            if let Some((ref target, hop)) = parent {
-                wakeup.wakeups.push((target.clone(), hop));
+            let parent = notice.as_ref().and_then(|(event, hop)| match event {
+                Event::MessageQueued {
+                    thread_id,
+                    message_id,
+                    ..
+                } => Some((thread_id.clone(), message_id.clone(), *hop)),
+                _ => None,
+            });
+            if let Some((ref target, ref message_id, hop)) = parent {
+                wakeup
+                    .queued_wakeups
+                    .push((target.clone(), message_id.clone(), hop));
             }
             ended.push(Ended {
                 thread_id: thread_id.clone(),
                 turn_id: turn_id.clone(),
                 wake,
-                parent,
+                parent: parent.map(|(target, _, hop)| (target, hop)),
             });
             if let Some((event, _)) = notice {
                 events.push(event);
             }
         }
-        if !wakeup.wakeups.is_empty() {
+        if !wakeup.wakeups.is_empty() || !wakeup.queued_wakeups.is_empty() {
             wakeup.prune_before_ms = Some(at.saturating_sub(agent_tools::WAKEUP_WINDOW_MS));
         }
         let last = store.append_with_receipt_and_wakeup(at, &events, request_id, &wakeup)?;

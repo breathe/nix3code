@@ -113,13 +113,23 @@ pub struct ThreadSearchHit {
 /// Durable wakeup accounting updates committed atomically with an event batch.
 #[derive(Debug, Default, Clone)]
 pub struct WakeupCommit {
-    /// `(thread_id, hop)` updates recorded when an agent-initiated send/wakeup commits.
+    /// `(thread_id, hop)` for direct agent-initiated turn starts: sets `thread_wakeup_state`
+    /// and records a rolling-window wakeup event.
     pub wakeups: Vec<(String, u8)>,
-    /// Threads whose consecutive agent-hop counter resets to `0` on a human message/turn.
-    pub reset_hops: Vec<String>,
+    /// `(thread_id, message_id, hop)` for queued agent messages/notices: persists the hop on
+    /// the queued message until promotion and records a rolling-window wakeup event at intake
+    /// without overwriting the target thread's currently running turn hop.
+    pub queued_wakeups: Vec<(String, String, u8)>,
+    /// `(thread_id, hop)` updates to `thread_wakeup_state` without charging a new wakeup event
+    /// (human turn starts/promotions set `0`; promoted agent messages apply their queued hop).
+    pub set_hops: Vec<(String, u8)>,
+    /// `(thread_id, turn_id)` turns to mark cancelled/suppressed atomically in the same
+    /// transaction (requires `turn_id` to currently be `active_turn_id` on `thread_id`).
+    pub suppress_turns: Vec<(String, String)>,
     /// Turn IDs whose cancellation-suppression rows clear once their `TurnEnded` commits.
     pub clear_suppressed: Vec<String>,
-    /// When `wakeups` is non-empty, prune `wakeup_events` strictly older than this unix-ms cutoff.
+    /// When `wakeups` or `queued_wakeups` is non-empty, prune `wakeup_events` strictly older
+    /// than this unix-ms cutoff.
     pub prune_before_ms: Option<i64>,
 }
 
@@ -258,9 +268,19 @@ impl Store {
                 }
                 _ => {}
             }
+            if let Event::MessageUnqueued { message_id, .. } = e {
+                tx.execute(
+                    "DELETE FROM queued_wakeup_hops WHERE message_id = ?1",
+                    [message_id],
+                )?;
+            }
             if let Event::ThreadDeleted { thread_id } = e {
                 tx.execute(
                     "DELETE FROM thread_wakeup_state WHERE thread_id = ?1",
+                    [thread_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM queued_wakeup_hops WHERE thread_id = ?1",
                     [thread_id],
                 )?;
                 tx.execute(
@@ -323,14 +343,14 @@ impl Store {
                 params![caller,target,request_id,id,delivery,at,review.then_some(id)],
             )?;
         }
-        for thread_id in &wakeup.reset_hops {
+        for (thread_id, hop) in &wakeup.set_hops {
             tx.execute(
-                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, 0)
-                 ON CONFLICT(thread_id) DO UPDATE SET hop = 0",
-                [thread_id],
+                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET hop = excluded.hop",
+                params![thread_id, i64::from(*hop)],
             )?;
         }
-        if !wakeup.wakeups.is_empty()
+        if (!wakeup.wakeups.is_empty() || !wakeup.queued_wakeups.is_empty())
             && let Some(cutoff) = wakeup.prune_before_ms
         {
             tx.execute("DELETE FROM wakeup_events WHERE at_ms < ?1", [cutoff])?;
@@ -344,6 +364,43 @@ impl Store {
             tx.execute(
                 "INSERT INTO wakeup_events (thread_id, at_ms) VALUES (?1, ?2)",
                 params![thread_id, at],
+            )?;
+        }
+        for (thread_id, message_id, hop) in &wakeup.queued_wakeups {
+            tx.execute(
+                "INSERT INTO queued_wakeup_hops (message_id, thread_id, hop) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(message_id) DO UPDATE SET hop = excluded.hop",
+                params![message_id, thread_id, i64::from(*hop)],
+            )?;
+            // Advance thread_wakeup_state monotonically at intake so immediate ping-pong
+            // `mode="queue"` loops still hit MAX_WAKEUP_HOPS before promotion, without allowing
+            // a lower-depth queued message to downgrade an active higher-depth turn.
+            tx.execute(
+                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET hop = MAX(thread_wakeup_state.hop, excluded.hop)",
+                params![thread_id, i64::from(*hop)],
+            )?;
+            tx.execute(
+                "INSERT INTO wakeup_events (thread_id, at_ms) VALUES (?1, ?2)",
+                params![thread_id, at],
+            )?;
+        }
+        for (thread_id, turn_id) in &wakeup.suppress_turns {
+            let active: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT active_turn_id FROM threads WHERE id = ?1",
+                    [thread_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if active.flatten().as_deref() != Some(turn_id.as_str()) {
+                return invariant(format!(
+                    "turn {turn_id} is not active on thread {thread_id}"
+                ));
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO suppressed_turn_wakeups (turn_id, thread_id) VALUES (?1, ?2)",
+                params![turn_id, thread_id],
             )?;
         }
         for turn_id in &wakeup.clear_suppressed {
@@ -367,6 +424,19 @@ impl Store {
             )
             .optional()?;
         Ok(hop.unwrap_or(0).clamp(0, i64::from(u8::MAX)) as u8)
+    }
+
+    /// Persisted hop depth attached to queued agent message `message_id`, if any.
+    pub fn queued_wakeup_hop(&self, message_id: &str) -> Result<Option<u8>> {
+        let hop: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT hop FROM queued_wakeup_hops WHERE message_id = ?1",
+                [message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hop.map(|h| h.clamp(0, i64::from(u8::MAX)) as u8))
     }
 
     /// Count agent-initiated wakeups delivered to `thread_id` at or after `since_ms`.
