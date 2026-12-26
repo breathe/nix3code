@@ -526,6 +526,16 @@ async fn restart_observes_one_shared_attempt_without_resubmitting() {
     assert_eq!(live["sample"]["next_after"], 8);
     assert_eq!(live["sample"]["events"][0]["kind"], "test");
     assert!(!live.to_string().contains("private"));
+    shown["schema"] = serde_json::json!("provable.attempt_shown.v3");
+    shown["began"] =
+        serde_json::json!({"name":"original","kind":"admission","of":"main","commit":joined.rev});
+    std::fs::write(&record, format!("{shown}\n")).unwrap();
+    let updated = read(&other).await.unwrap();
+    assert_eq!(updated["runs"], live["runs"]);
+    assert_eq!(updated["sample"], live["sample"]);
+    shown["began"]["kind"] = serde_json::json!("take");
+    std::fs::write(&record, format!("{shown}\n")).unwrap();
+    assert!(read(&other).await.is_err());
     shown["schema"] = serde_json::json!("provable.attempt_shown.v9");
     std::fs::write(&record, format!("{shown}\n")).unwrap();
     e.recover().await.unwrap();
@@ -546,7 +556,7 @@ async fn restart_observes_one_shared_attempt_without_resubmitting() {
             .unwrap()
             .matches("ARGS:sample")
             .count(),
-        1
+        2 // One authorized sample each for v2 and v3.
     );
     e.shutdown().await;
     drop(e);

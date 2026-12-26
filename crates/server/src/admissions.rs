@@ -176,8 +176,15 @@ fn run_link(r: &Value) -> Option<Value> {
     }))
 }
 
+fn has_run_links(v: &Value) -> bool {
+    matches!(
+        v["schema"].as_str(),
+        Some("provable.attempt_shown.v2" | "provable.attempt_shown.v3")
+    )
+}
+
 fn run_links(v: &Value) -> Vec<Value> {
-    if v["schema"] != "provable.attempt_shown.v2" {
+    if !has_run_links(v) {
         return vec![];
     }
     v["runs"]
@@ -212,8 +219,14 @@ enum Observation {
 // paths, keys or PIDs to agents, or use a PID from disk to signal a process.
 fn validate_attempt(job: &Admission, v: &Value) -> std::result::Result<(), Observation> {
     let b = &v["began"];
-    match v["schema"].as_str() {
-        Some("provable.attempt_shown.v1" | "provable.attempt_shown.v2") => {}
+    let target = match v["schema"].as_str() {
+        Some("provable.attempt_shown.v1" | "provable.attempt_shown.v2") => &b["target"],
+        Some("provable.attempt_shown.v3") => {
+            if b["kind"] != "admission" {
+                return Err(Observation::Unknown);
+            }
+            &b["of"]
+        }
         Some(name)
             if name.len() <= 80
                 && name.starts_with("provable.attempt_shown.v")
@@ -225,8 +238,9 @@ fn validate_attempt(job: &Admission, v: &Value) -> std::result::Result<(), Obser
         }
         Some(_) => return Err(Observation::Unsupported("unrecognized".into())),
         None => return Err(Observation::Unknown),
-    }
-    if b["name"] != job.id || b["target"] != job.target || b["commit"] != job.rev {
+    };
+    if b["name"] != job.id || target.as_str() != Some(job.target.as_str()) || b["commit"] != job.rev
+    {
         return Err(Observation::Unknown);
     }
     Ok(())
@@ -273,7 +287,7 @@ fn parse(job: &Admission, v: &Value) -> Observation {
             return Observation::Unknown;
         }
     }
-    let runs: Vec<_> = if v["schema"] == "provable.attempt_shown.v2" {
+    let runs: Vec<_> = if has_run_links(v) {
         run_links(v)
             .into_iter()
             .map(|link| link["run"].clone())
@@ -287,9 +301,17 @@ fn parse(job: &Admission, v: &Value) -> Observation {
             .cloned()
             .collect()
     };
-    Observation::Ended(
-        json!({"came":end["came"],"channel":end["channel"],"branch":end["branch"],"runs":runs,"unread":!v["unread"].is_null()}),
-    )
+    let mut result = json!({"came":end["came"],"channel":end["channel"],"branch":end["branch"],"runs":runs,"unread":!v["unread"].is_null()});
+    if v["schema"] == "provable.attempt_shown.v3" && !end["effect"].is_null() {
+        if !matches!(
+            end["effect"].as_str(),
+            Some("kept" | "undone" | "uncertain")
+        ) {
+            return Observation::Unknown;
+        }
+        result["effect"] = end["effect"].clone();
+    }
+    Observation::Ended(result)
 }
 
 pub(crate) struct Snapshot {
@@ -683,6 +705,27 @@ mod tests {
             panic!()
         };
         assert_eq!(result["runs"], json!(["r", "b"]));
+        let mut v3 = shown.clone();
+        v3["schema"] = json!("provable.attempt_shown.v3");
+        v3["began"] = json!({"name":"id","kind":"admission","of":"main","commit":"sha"});
+        assert!(matches!(parse(&job, &v3), Observation::Ended(ref value) if value == &result));
+        for field in ["name", "commit", "kind", "of"] {
+            let mut wrong = v3.clone();
+            wrong["began"]["target"] = json!("main");
+            wrong["began"][field] = json!("other");
+            assert!(matches!(parse(&job, &wrong), Observation::Unknown));
+        }
+        for effect in ["kept", "undone", "uncertain"] {
+            v3["end"]["effect"] = json!(effect);
+            assert!(
+                matches!(parse(&job, &v3), Observation::Ended(value) if value["effect"] == effect)
+            );
+        }
+        v3["end"]["effect"] = json!("private");
+        assert!(matches!(parse(&job, &v3), Observation::Unknown));
+        v3["state"] = json!("running");
+        v3["end"] = Value::Null;
+        assert!(matches!(parse(&job, &v3), Observation::Running));
         shown["state"] = json!("running");
         shown["end"] = Value::Null;
         assert!(matches!(parse(&job, &shown), Observation::Running));
