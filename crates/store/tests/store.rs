@@ -610,6 +610,10 @@ fn editing_withdrawing_or_archiving_cancels_review() {
             thread_id: T.into(),
             archived: true,
         },
+        Event::ReviewCancelled {
+            thread_id: T.into(),
+            binding: "q".into(),
+        },
     ] {
         let mut s = store();
         queue_review(&mut s);
@@ -672,4 +676,131 @@ fn admission_completion_is_atomic_and_replay_safe() {
         Some(result)
     );
     assert_eq!(s.thread(T).unwrap().unwrap().queued.len(), 1);
+}
+
+#[test]
+fn usage_summary_aggregates_turns_costs_windows_and_thread_filters() {
+    let mut s = store();
+    // Add a second project, codex account, and thread to test grouping and filtering.
+    s.append(
+        10,
+        &[
+            Event::ProjectAdded {
+                project_id: "p2".into(),
+                path: "/src/other".into(),
+                name: "other".into(),
+            },
+            Event::AccountAdded {
+                account_id: "a2".into(),
+                provider: "codex".into(),
+                label: "Codex".into(),
+                config_dir: "/tmp/a2".into(),
+            },
+            Event::ThreadCreated {
+                thread_id: "t2".into(),
+                project_id: "p2".into(),
+                account_id: "a2".into(),
+                title: "Second".into(),
+                model: "gpt-5".into(),
+                permission_mode: None,
+                provider_session_id: "s2".into(),
+                add_dirs: vec![],
+                worktree: None,
+                parent_thread_id: None,
+            },
+        ],
+    )
+    .unwrap();
+
+    // Old turn on thread T (claude, cost $0.10) at t=100.
+    s.append(
+        100,
+        &[
+            Event::TurnStarted {
+                thread_id: T.into(),
+                turn_id: "u1".into(),
+                continues: None,
+                origin: None,
+                sender: None,
+            },
+            Event::TurnEnded {
+                thread_id: T.into(),
+                turn_id: "u1".into(),
+                outcome: Outcome::Completed,
+                cause: None,
+                error: None,
+                cost_usd: Some(0.10),
+            },
+        ],
+    )
+    .unwrap();
+    // Recent failed turn on thread T (claude, cost $0.25) at t=1000.
+    s.append(
+        1000,
+        &[
+            Event::TurnStarted {
+                thread_id: T.into(),
+                turn_id: "u2".into(),
+                continues: None,
+                origin: None,
+                sender: None,
+            },
+            Event::TurnEnded {
+                thread_id: T.into(),
+                turn_id: "u2".into(),
+                outcome: Outcome::Failed,
+                cause: None,
+                error: Some("boom".into()),
+                cost_usd: Some(0.25),
+            },
+        ],
+    )
+    .unwrap();
+    // Recent completed turn on thread t2 (codex, no reported cost) at t=2000.
+    s.append(
+        2000,
+        &[
+            Event::TurnStarted {
+                thread_id: "t2".into(),
+                turn_id: "u3".into(),
+                continues: None,
+                origin: None,
+                sender: None,
+            },
+            Event::TurnEnded {
+                thread_id: "t2".into(),
+                turn_id: "u3".into(),
+                outcome: Outcome::Completed,
+                cause: None,
+                error: None,
+                cost_usd: None,
+            },
+        ],
+    )
+    .unwrap();
+
+    // All-time across everything.
+    let all = s.usage_summary(None, None, None).unwrap();
+    assert_eq!(all.total_turns, 3);
+    assert_eq!(all.completed_turns, 2);
+    assert_eq!(all.failed_turns, 1);
+    assert_eq!(all.turns_with_cost, 2);
+    assert!((all.total_cost_usd - 0.35).abs() < 1e-9);
+    assert_eq!(all.by_provider.len(), 2);
+    assert_eq!(all.by_provider[0].provider, "claude");
+    assert_eq!(all.by_provider[0].turns, 2);
+    assert_eq!(all.by_provider[1].provider, "codex");
+    assert_eq!(all.by_provider[1].turns_with_cost, 0);
+
+    // Time window excludes u1 (t=100).
+    let recent = s.usage_summary(Some(500), None, None).unwrap();
+    assert_eq!(recent.total_turns, 2);
+    assert!((recent.total_cost_usd - 0.25).abs() < 1e-9);
+
+    // Allowed-threads filter hides p2/t2 completely.
+    let only_t: std::collections::HashSet<String> = [T.to_owned()].into_iter().collect();
+    let scoped = s.usage_summary(None, Some(&only_t), None).unwrap();
+    assert_eq!(scoped.total_turns, 2);
+    assert_eq!(scoped.by_project.len(), 1);
+    assert_eq!(scoped.by_project[0].project_id, "p");
 }

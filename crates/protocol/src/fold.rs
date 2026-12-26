@@ -409,7 +409,8 @@ impl ThreadDetail {
             | Event::ThreadRenamed { .. }
             | Event::ThreadPinned { .. }
             | Event::ThreadArchived { .. }
-            | Event::ThreadDeleted { .. } => {}
+            | Event::ThreadDeleted { .. }
+            | Event::ReviewCancelled { .. } => {}
         }
     }
 }

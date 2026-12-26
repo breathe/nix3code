@@ -558,6 +558,189 @@ impl Store {
         params![target,turn],|r| Ok((r.get(0)?,r.get(1)?))).optional()?)
     }
 
+    /// Look up an active pending review binding on `target` by its receipt `delivery_id`
+    /// (or current `review_binding`, so callers holding either the queued id or active turn id
+    /// can cancel the return notice cleanly).
+    pub fn pending_review_for(
+        &self,
+        target: &str,
+        receipt_or_binding: &str,
+    ) -> Result<Option<nc_protocol::PendingReview>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT caller_thread_id, target_thread_id, delivery_id, review_binding
+                 FROM mcp_send_receipts
+                 WHERE target_thread_id = ?1 AND review_binding <> ''
+                   AND (delivery_id = ?2 OR review_binding = ?2)",
+                params![target, receipt_or_binding],
+                |r| {
+                    Ok(nc_protocol::PendingReview {
+                        caller: r.get(0)?,
+                        reviewer: r.get(1)?,
+                        message: r.get(2)?,
+                        binding: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Aggregate recorded turn counts and reported USD costs across SQLite history, optionally
+    /// bounded to a rolling start timestamp, a project, or a domain-scoped set of thread ids.
+    pub fn usage_summary(
+        &self,
+        since_ms: Option<i64>,
+        allowed_threads: Option<&std::collections::HashSet<String>>,
+        project_id: Option<&str>,
+    ) -> Result<nc_protocol::wire::ops::UsageSummary> {
+        use nc_protocol::wire::ops::{ModelUsage, ProjectUsage, ProviderUsage, UsageSummary};
+        use std::collections::BTreeMap;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT turns.thread_id, turns.status, turns.cost_usd,
+                    accounts.provider, threads.model,
+                    projects.id, projects.name
+             FROM turns
+             JOIN threads ON threads.id = turns.thread_id
+             JOIN accounts ON accounts.id = threads.account_id
+             JOIN projects ON projects.id = threads.project_id
+             WHERE (?1 IS NULL OR turns.started_at >= ?1)
+               AND (?2 IS NULL OR threads.project_id = ?2)",
+        )?;
+        let rows = stmt.query_map(params![since_ms, project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                dec_col::<TurnStatus>(r, 1)?,
+                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+
+        let mut total_turns = 0u64;
+        let mut completed_turns = 0u64;
+        let mut failed_turns = 0u64;
+        let mut interrupted_turns = 0u64;
+        let mut running_turns = 0u64;
+        let mut total_cost_usd = 0.0f64;
+        let mut turns_with_cost = 0u64;
+
+        let mut providers: BTreeMap<String, (u64, f64, u64)> = BTreeMap::new();
+        let mut models: BTreeMap<(String, String), (u64, f64, u64)> = BTreeMap::new();
+        let mut projects: BTreeMap<String, (String, u64, f64, u64)> = BTreeMap::new();
+
+        for row in rows {
+            let (tid, status, cost_usd, provider, model, pid, pname) = row?;
+            if let Some(allowed) = allowed_threads
+                && !allowed.contains(&tid)
+            {
+                continue;
+            }
+            total_turns += 1;
+            match status {
+                TurnStatus::Completed => completed_turns += 1,
+                TurnStatus::Failed => failed_turns += 1,
+                TurnStatus::Interrupted => interrupted_turns += 1,
+                TurnStatus::Running => running_turns += 1,
+            }
+            let (c, has_cost) = match cost_usd {
+                Some(v) if v.is_finite() && v >= 0.0 => (v, 1u64),
+                _ => (0.0, 0u64),
+            };
+            total_cost_usd += c;
+            turns_with_cost += has_cost;
+
+            let p = providers.entry(provider.clone()).or_default();
+            p.0 += 1;
+            p.1 += c;
+            p.2 += has_cost;
+
+            let m = models.entry((provider, model)).or_default();
+            m.0 += 1;
+            m.1 += c;
+            m.2 += has_cost;
+
+            let pr = projects.entry(pid).or_insert_with(|| (pname, 0, 0.0, 0));
+            pr.1 += 1;
+            pr.2 += c;
+            pr.3 += has_cost;
+        }
+
+        let mut by_provider: Vec<ProviderUsage> = providers
+            .into_iter()
+            .map(
+                |(provider, (turns, cost_usd, turns_with_cost))| ProviderUsage {
+                    provider,
+                    turns,
+                    cost_usd,
+                    turns_with_cost,
+                },
+            )
+            .collect();
+        by_provider.sort_by(|a, b| {
+            b.cost_usd
+                .total_cmp(&a.cost_usd)
+                .then_with(|| b.turns.cmp(&a.turns))
+                .then_with(|| a.provider.cmp(&b.provider))
+        });
+
+        let mut by_model: Vec<ModelUsage> = models
+            .into_iter()
+            .map(
+                |((provider, model), (turns, cost_usd, turns_with_cost))| ModelUsage {
+                    provider,
+                    model,
+                    turns,
+                    cost_usd,
+                    turns_with_cost,
+                },
+            )
+            .collect();
+        by_model.sort_by(|a, b| {
+            b.cost_usd
+                .total_cmp(&a.cost_usd)
+                .then_with(|| b.turns.cmp(&a.turns))
+                .then_with(|| a.provider.cmp(&b.provider))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+
+        let mut by_project: Vec<ProjectUsage> = projects
+            .into_iter()
+            .map(
+                |(project_id, (project_name, turns, cost_usd, turns_with_cost))| ProjectUsage {
+                    project_id,
+                    project_name,
+                    turns,
+                    cost_usd,
+                    turns_with_cost,
+                },
+            )
+            .collect();
+        by_project.sort_by(|a, b| {
+            b.cost_usd
+                .total_cmp(&a.cost_usd)
+                .then_with(|| b.turns.cmp(&a.turns))
+                .then_with(|| a.project_name.cmp(&b.project_name))
+        });
+
+        Ok(UsageSummary {
+            since_ms,
+            total_turns,
+            completed_turns,
+            failed_turns,
+            interrupted_turns,
+            running_turns,
+            total_cost_usd,
+            turns_with_cost,
+            by_provider,
+            by_model,
+            by_project,
+        })
+    }
+
     /// Read only the information needed to enqueue a linked child's result.
     /// Called under the engine's writer lock immediately before committing TurnEnded.
     pub fn completion_parent(&self, child_id: &str, turn_id: &str) -> Result<Option<String>> {
@@ -1152,6 +1335,7 @@ fn apply(tx: &Transaction, seq: u64, at: i64, e: &Event) -> Result<()> {
             tx.execute("DELETE FROM turns WHERE thread_id = ?1", [thread_id])?;
             tx.execute("DELETE FROM threads WHERE id = ?1", [thread_id])?;
         }
+        Event::ReviewCancelled { .. } => {}
         Event::TurnRolledBack {
             thread_id,
             target_turn_id,

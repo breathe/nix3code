@@ -63,6 +63,7 @@ async fn main() {
         ["grants", "list"] => grants_list(),
         ["grants", "revoke", id] => grants_revoke(id),
         ["turns"] => turns(),
+        ["usage", rest @ ..] => usage_report(rest),
         ["domains"] => domains_list(),
         ["domain", "run", name, "--", command @ ..] if !command.is_empty() => {
             domain_run(name, command)
@@ -75,7 +76,7 @@ async fn main() {
         ["mcp-bridge"] => nc_server::mcp::run_bridge().await,
         _ => {
             eprintln!(
-                "usage: nix3code serve [--port N] [--owner LOGIN] [--config PATH] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants external <thread> <public-key> | grants list | grants revoke <id> | turns | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
+                "usage: nix3code serve [--port N] [--owner LOGIN] [--config PATH] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants external <thread> <public-key> | grants list | grants revoke <id> | turns | usage [--hours N] | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
             );
             std::process::exit(2);
         }
@@ -509,6 +510,67 @@ fn devices_list() -> Result<(), Error> {
             d.user,
             d.label
         );
+    }
+    Ok(())
+}
+
+fn usage_report(args: &[&str]) -> Result<(), Error> {
+    let window_hours: Option<u32> = match args {
+        [] => None,
+        ["--hours", raw] => {
+            let n: u32 = raw
+                .parse()
+                .map_err(|_| format!("invalid --hours value {raw:?}"))?;
+            if n == 0 {
+                return Err("--hours must be >= 1".into());
+            }
+            Some(n)
+        }
+        _ => return Err("usage: nix3code usage [--hours N]".into()),
+    };
+    let since_ms = window_hours.map(|h| {
+        let clamped = i64::from(h.clamp(1, 24 * 365));
+        now_ms().saturating_sub(clamped * 3_600_000)
+    });
+    let u = store()?.usage_summary(since_ms, None, None)?;
+    match window_hours {
+        Some(h) => println!("Usage (last {h}h):"),
+        None => println!("Usage (all time):"),
+    }
+    println!(
+        "  turns: {} total ({} completed, {} failed, {} interrupted, {} running)",
+        u.total_turns, u.completed_turns, u.failed_turns, u.interrupted_turns, u.running_turns
+    );
+    println!(
+        "  cost:  ${:.4} ({} of {} turns reported cost)",
+        u.total_cost_usd, u.turns_with_cost, u.total_turns
+    );
+    if !u.by_provider.is_empty() {
+        println!("  by provider:");
+        for p in &u.by_provider {
+            println!(
+                "    {:<12} {:>5} turns  ${:.4} ({} with cost)",
+                p.provider, p.turns, p.cost_usd, p.turns_with_cost
+            );
+        }
+    }
+    if !u.by_model.is_empty() {
+        println!("  by model:");
+        for m in &u.by_model {
+            println!(
+                "    {:<12} {:<28} {:>5} turns  ${:.4}",
+                m.provider, m.model, m.turns, m.cost_usd
+            );
+        }
+    }
+    if !u.by_project.is_empty() {
+        println!("  by project:");
+        for p in &u.by_project {
+            println!(
+                "    {:<24} {:>5} turns  ${:.4}",
+                p.project_name, p.turns, p.cost_usd
+            );
+        }
     }
     Ok(())
 }

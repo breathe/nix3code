@@ -208,6 +208,114 @@ impl Engine {
         })
     }
 
+    /// Cancel a pending peer-review return notice (while queued or after its turn started)
+    /// without interrupting the reviewer's turn. When `caller_id` is `Some`, only the original
+    /// requesting thread may cancel its own return notice. Returns `true` if a pending review
+    /// notice was cancelled, or `false` if none was active.
+    pub fn cancel_review(
+        &self,
+        caller_id: Option<&str>,
+        reviewer_id: &str,
+        receipt_or_binding: &str,
+    ) -> Result<bool> {
+        let receipt_or_binding = receipt_or_binding.trim();
+        if receipt_or_binding.is_empty() {
+            return Err(Error::Invalid(
+                "review_cancel requires a non-empty receipt_id".into(),
+            ));
+        }
+        let mut store = self.inner.store.lock().unwrap();
+        let Some(pending) = store.pending_review_for(reviewer_id, receipt_or_binding)? else {
+            return Ok(false);
+        };
+        if let Some(caller) = caller_id {
+            if pending.caller != caller {
+                return Err(Error::Invalid(format!(
+                    "thread {caller} did not request review {receipt_or_binding}"
+                )));
+            }
+            let shell = self.inner.restrict_subscriptions(store.shell()?);
+            let caller_thread = shell
+                .threads
+                .iter()
+                .find(|t| t.id == caller)
+                .ok_or_else(|| Error::NotFound(format!("thread {caller}")))?;
+            let reviewer_thread = shell
+                .threads
+                .iter()
+                .find(|t| t.id == reviewer_id)
+                .ok_or_else(|| Error::NotFound(format!("thread {reviewer_id}")))?;
+            if thread_domain_id(&shell, caller_thread)?
+                != thread_domain_id(&shell, reviewer_thread)?
+            {
+                return Err(Error::Invalid(format!(
+                    "thread {reviewer_id} belongs to another authorization domain"
+                )));
+            }
+        }
+        self.inner.append_locked(
+            &mut store,
+            vec![Event::ReviewCancelled {
+                thread_id: reviewer_id.to_owned(),
+                binding: pending.binding,
+            }],
+            None,
+        )?;
+        Ok(true)
+    }
+
+    /// Aggregate recorded turn counts and reported USD costs across the server store,
+    /// optionally bounded by `project_id` and a rolling lookback `window_hours`.
+    pub fn usage_summary(
+        &self,
+        project_id: Option<&str>,
+        window_hours: Option<u32>,
+    ) -> Result<nc_protocol::wire::ops::UsageSummary> {
+        let since_ms = window_hours.map(|h| {
+            let clamped = i64::from(h.clamp(1, 24 * 365));
+            super::super::now_ms().saturating_sub(clamped * 3_600_000)
+        });
+        Ok(self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .usage_summary(since_ms, None, project_id)?)
+    }
+
+    /// Domain-scoped usage summary for an MCP agent: only includes threads within the calling
+    /// thread's authorization domain so spend and project names never leak across domains.
+    pub fn usage_summary_for_agent(
+        &self,
+        caller_thread_id: &str,
+        project_id: Option<&str>,
+        window_hours: Option<u32>,
+    ) -> Result<nc_protocol::wire::ops::UsageSummary> {
+        let shell = self.execution_shell()?;
+        let caller = shell
+            .threads
+            .iter()
+            .find(|t| t.id == caller_thread_id)
+            .ok_or_else(|| Error::NotFound(format!("thread {caller_thread_id}")))?;
+        let caller_domain = thread_domain_id(&shell, caller)?;
+        let allowed: std::collections::HashSet<String> = shell
+            .threads
+            .iter()
+            .filter(|t| thread_domain_id(&shell, t).is_ok_and(|d| d == caller_domain))
+            .map(|t| t.id.clone())
+            .collect();
+        let since_ms = window_hours.map(|h| {
+            let clamped = i64::from(h.clamp(1, 24 * 365));
+            super::super::now_ms().saturating_sub(clamped * 3_600_000)
+        });
+        Ok(self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .usage_summary(since_ms, Some(&allowed), project_id)?)
+    }
+
     /// Send a server-stamped agent message from `caller_thread_id` to `target_thread_id`.
     /// Enforces same authorization domain, target reach subset (anti-relay-laundering),
     /// fail-closed cross-provider permission bounds, idempotency via `client_request_id`,

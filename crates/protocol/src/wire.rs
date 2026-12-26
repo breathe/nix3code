@@ -469,6 +469,67 @@ pub mod ops {
         pub message_id: String,
     }
 
+    /// Cancel a pending peer-review return notice (while queued or after its turn has started)
+    /// without interrupting the reviewer's turn.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ThreadReviewCancel {
+        pub thread_id: String,
+        /// The receipt's delivery id (`PendingReview.message`).
+        pub message_id: String,
+    }
+
+    /// → [`UsageSummary`]
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    pub struct UsageSummaryGet {
+        #[serde(default)]
+        pub project_id: Option<String>,
+        /// Optional rolling lookback window in hours (omit for all recorded history).
+        #[serde(default)]
+        pub window_hours: Option<u32>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ProviderUsage {
+        pub provider: String,
+        pub turns: u64,
+        pub cost_usd: f64,
+        pub turns_with_cost: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ModelUsage {
+        pub provider: String,
+        pub model: String,
+        pub turns: u64,
+        pub cost_usd: f64,
+        pub turns_with_cost: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ProjectUsage {
+        pub project_id: String,
+        pub project_name: String,
+        pub turns: u64,
+        pub cost_usd: f64,
+        pub turns_with_cost: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct UsageSummary {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub since_ms: Option<i64>,
+        pub total_turns: u64,
+        pub completed_turns: u64,
+        pub failed_turns: u64,
+        pub interrupted_turns: u64,
+        pub running_turns: u64,
+        pub total_cost_usd: f64,
+        pub turns_with_cost: u64,
+        pub by_provider: Vec<ProviderUsage>,
+        pub by_model: Vec<ModelUsage>,
+        pub by_project: Vec<ProjectUsage>,
+    }
+
     /// → null
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct ThreadInterrupt {

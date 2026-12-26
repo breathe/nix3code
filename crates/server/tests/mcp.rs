@@ -3130,3 +3130,295 @@ async fn mcp_bridge_dispatches_concurrent_requests_without_hol_blocking_and_pres
     assert!(child.wait().await.unwrap().success());
     w.server.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_review_cancel_suppresses_active_turn_return_notice_and_enforces_requester_ownership() {
+    let w = world("review-cancel").await;
+    let e = &w.server.engine;
+    let proj = w.dir.join("repo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let pid = e.add_project(&proj, "repo").unwrap();
+    let acc = e.add_account_for("claude", "personal", None).unwrap();
+
+    let primary = e.create_thread(&pid, &acc, "Primary", "haiku").unwrap();
+    let bystander = e.create_thread(&pid, &acc, "Bystander", "haiku").unwrap();
+    let reviewer = e
+        .create_thread_with_mode(&pid, &acc, "Reviewer", "haiku", &[], None, Some("plan"))
+        .unwrap();
+
+    let primary_grant = w
+        .server
+        .mint_agent_run(&primary, Duration::from_secs(60))
+        .unwrap();
+    let bystander_grant = w
+        .server
+        .mint_agent_run(&bystander, Duration::from_secs(60))
+        .unwrap();
+
+    // Pause the reviewer's turn on an approval so we can cancel the return notice AFTER the turn starts.
+    w.fake.script(vec![
+        Step::Tool {
+            name: "Read".into(),
+            input: json!({}),
+        },
+        Step::Text("review completed without return notice".into()),
+    ]);
+
+    let (st, res) = post_mcp(
+        w.addr,
+        &primary_grant.key,
+        &primary_grant.token,
+        &primary,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "thread_send",
+                "arguments": {
+                    "thread_id": reviewer,
+                    "message": "please review this",
+                    "mode": "queue",
+                    "client_request_id": "rc-1",
+                    "notify_on_completion": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let receipt_id = res["result"]["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Wait until the reviewer's turn has started and reached the approval gate.
+    let approval_req_id = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let detail = e.thread(&reviewer).unwrap().unwrap();
+            if detail.thread.active_turn_id.is_some()
+                && let Some(req) = detail.requests.first()
+            {
+                break req.id.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reviewer turn did not reach gate"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    assert_eq!(e.shell().unwrap().reviews.len(), 1);
+
+    // 1. A bystander thread in the same domain cannot cancel primary's review notice.
+    let (_, bad_cancel) = post_mcp(
+        w.addr,
+        &bystander_grant.key,
+        &bystander_grant.token,
+        &bystander,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "review_cancel",
+                "arguments": { "thread_id": reviewer, "receipt_id": receipt_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_cancel["result"]["isError"], true);
+    assert_eq!(e.shell().unwrap().reviews.len(), 1);
+
+    // 2. Primary cancels the return notice while the reviewer's turn is running.
+    let (_, ok_cancel) = post_mcp(
+        w.addr,
+        &primary_grant.key,
+        &primary_grant.token,
+        &primary,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "review_cancel",
+                "arguments": { "thread_id": reviewer, "receipt_id": receipt_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ok_cancel["result"]["isError"], false);
+    assert_eq!(ok_cancel["result"]["structuredContent"]["cancelled"], true);
+    assert!(e.shell().unwrap().reviews.is_empty());
+
+    // 3. Re-cancelling is idempotent (`cancelled: false`).
+    let (_, again) = post_mcp(
+        w.addr,
+        &primary_grant.key,
+        &primary_grant.token,
+        &primary,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "review_cancel",
+                "arguments": { "thread_id": reviewer, "receipt_id": receipt_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(again["result"]["structuredContent"]["cancelled"], false);
+
+    // 4. Approve the reviewer's pending gate so its turn finishes cleanly without being interrupted.
+    e.respond(&reviewer, &approval_req_id, true).await.unwrap();
+    let finish_deadline = Instant::now() + Duration::from_secs(5);
+    while e
+        .thread(&reviewer)
+        .unwrap()
+        .unwrap()
+        .thread
+        .active_turn_id
+        .is_some()
+    {
+        assert!(Instant::now() < finish_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Reviewer completed its turn, and primary received NO return notice or queued turn.
+    let rev_detail = e.thread(&reviewer).unwrap().unwrap();
+    assert_eq!(rev_detail.turns.len(), 1);
+    assert_eq!(
+        rev_detail.turns[0].status,
+        nc_protocol::TurnStatus::Completed
+    );
+    let pri_detail = e.thread(&primary).unwrap().unwrap();
+    assert!(pri_detail.turns.is_empty());
+    assert!(pri_detail.queued.is_empty());
+
+    // 5. Retrying the original request still deduplicates cleanly (receipt preserved).
+    let (_, retry) = post_mcp(
+        w.addr,
+        &primary_grant.key,
+        &primary_grant.token,
+        &primary,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "thread_send",
+                "arguments": {
+                    "thread_id": reviewer,
+                    "message": "please review this",
+                    "mode": "queue",
+                    "client_request_id": "rc-1",
+                    "notify_on_completion": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(retry["result"]["structuredContent"]["deduplicated"], true);
+    assert_eq!(retry["result"]["structuredContent"]["id"], receipt_id);
+
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_usage_summary_is_domain_scoped_and_aggregates_turn_costs() {
+    let w = world("usage-summary").await;
+    let e = &w.server.engine;
+    let oss_dir = w.dir.join("oss-repo");
+    let work_dir = w.dir.join("work-repo");
+    std::fs::create_dir_all(&oss_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let dom_oss = e
+        .set_domain(None, "oss", &[oss_dir.to_string_lossy().into_owned()], &[])
+        .unwrap();
+    let dom_work = e
+        .set_domain(
+            None,
+            "work",
+            &[work_dir.to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+    let p_oss = e.add_project(&oss_dir, "oss-repo").unwrap();
+    let p_work = e.add_project(&work_dir, "work-repo").unwrap();
+    let a_oss = e
+        .add_account_for("claude", "OSS Claude", Some(&dom_oss))
+        .unwrap();
+    let a_work = e
+        .add_account_for("claude", "Work Claude", Some(&dom_work))
+        .unwrap();
+
+    let t_oss = e
+        .create_thread(&p_oss, &a_oss, "OSS thread", "haiku")
+        .unwrap();
+    let t_work = e
+        .create_thread(&p_work, &a_work, "Work thread", "haiku")
+        .unwrap();
+
+    w.fake.script(vec![Step::Text("oss done".into())]);
+    e.send(&t_oss, "run oss").await.unwrap();
+    w.fake.script(vec![Step::Text("work done".into())]);
+    e.send(&t_work, "run work").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while e
+        .thread(&t_oss)
+        .unwrap()
+        .unwrap()
+        .thread
+        .active_turn_id
+        .is_some()
+        || e.thread(&t_work)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .is_some()
+    {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let oss_grant = w
+        .server
+        .mint_agent_run(&t_oss, Duration::from_secs(60))
+        .unwrap();
+    let (st, reply) = post_mcp(
+        w.addr,
+        &oss_grant.key,
+        &oss_grant.token,
+        &t_oss,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "usage_summary",
+                "arguments": { "window_hours": 24 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reply["result"]["isError"], false);
+    let scoped = &reply["result"]["structuredContent"];
+    assert_eq!(scoped["total_turns"], 1);
+    assert_eq!(scoped["completed_turns"], 1);
+    let scoped_projects = scoped["by_project"].as_array().unwrap();
+    assert_eq!(scoped_projects.len(), 1);
+    assert_eq!(scoped_projects[0]["project_name"], "oss-repo");
+
+    // Owner-level summary sees both domains.
+    let owner = e.usage_summary(None, Some(24)).unwrap();
+    assert_eq!(owner.total_turns, 2);
+    assert_eq!(owner.by_project.len(), 2);
+
+    e.shutdown().await;
+}

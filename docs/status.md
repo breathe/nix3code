@@ -65,21 +65,23 @@ shrink to nothing.
   `User | Agent` sender provenance across protocol/store/UI (Iced & SwiftUI), `thread_list`,
   `thread_search`, compact `thread_read` (`messages` / `activity` / `raw`), `thread_send`
   (`auto` / `queue` / `steer`, `client_request_id` idempotency, domain/reach subset +
-  fail-closed cross-provider mode bounds, hop/budget caps), linked cross-provider
-  `delegate_task` with durable completion wakeup, `task_status`, `task_cancel`,
-  `thread_set_title`, and in-memory `request_secret`. Per-session MCP bridge credentials
-  rotate automatically before expiry (and synchronously on reused turns after host sleep)
-  within a per-run read-only directory, revoking superseded tokens and failing closed when
-  thread authority is archived or changes domain. Still missing: HTML/browser previews,
-  scheduled tasks, and usage meters.
+  fail-closed cross-provider mode bounds, hop/budget caps), `review_cancel` (plus owner
+  `thread.review.cancel` WS command to cancel an active return notice without interrupting the
+  reviewer's turn), linked cross-provider `delegate_task` with durable completion wakeup,
+  `task_status`, `task_cancel`, `thread_set_title`, domain-scoped `usage_summary` (plus
+  `usage.summary` WS command and `nix3code usage` CLI), and in-memory `request_secret`.
+  Per-session MCP bridge credentials rotate automatically before expiry (and synchronously on
+  reused turns after host sleep) within a per-run read-only directory, revoking superseded
+  tokens and failing closed when thread authority is archived or changes domain. Still missing:
+  HTML/browser previews and scheduled tasks.
   The server commits send receipts with intake, removes a queued message when its turn
   commits, and queues an eligible parent notice when the child finishes. Provider
   execution can still be interrupted after intake. Cancellation suppression and hop
   accounting are process-local. One-shot replies from existing reviewers are live
   through MCP. The native sidebars link both participants while a review is
   queued, running, waiting for approval or interrupted. Withdrawing a queued
-  request cancels the review. There is no separate control for cancelling
-  the return notice once the turn starts. See the [daily driver review](daily-driver-review.md)
+  request or calling `review_cancel` / `thread.review.cancel` after the turn starts cancels the
+  return notice without interrupting the reviewer. See the [daily driver review](daily-driver-review.md)
   for the persistent reviewer and recovery scenarios.
 - **Evidence panels & declarative fleets.** Single-host read-only Evidence panels are live
   across `nc-protocol`, `nc-server`, `nc-client`, `nc-ffi`, Iced, and SwiftUI (cached local

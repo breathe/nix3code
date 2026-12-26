@@ -189,6 +189,8 @@ pub enum Event {
     ThreadArchived { thread_id: String, archived: bool },
     /// The thread was deleted (and its worktree / checkpoint refs cleaned up).
     ThreadDeleted { thread_id: String },
+    /// A pending peer-review return notice was cancelled (while queued or after its turn started).
+    ReviewCancelled { thread_id: String, binding: String },
     /// The working directory was restored to a turn's checkpoint commit.
     TurnRolledBack {
         thread_id: String,
@@ -230,6 +232,7 @@ impl Event {
             | ThreadPinned { thread_id, .. }
             | ThreadArchived { thread_id, .. }
             | ThreadDeleted { thread_id, .. }
+            | ReviewCancelled { thread_id, .. }
             | TurnRolledBack { thread_id, .. } => Some(thread_id),
         }
     }
@@ -263,6 +266,7 @@ impl Event {
             ThreadPinned { .. } => "thread_pinned",
             ThreadArchived { .. } => "thread_archived",
             ThreadDeleted { .. } => "thread_deleted",
+            ReviewCancelled { .. } => "review_cancelled",
             TurnRolledBack { .. } => "turn_rolled_back",
         }
     }
@@ -379,6 +383,11 @@ impl Event {
             } if !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown")) => Bind {
                 reviewer: thread_id,
                 from: turn_id,
+                to: None,
+            },
+            Self::ReviewCancelled { thread_id, binding } => Bind {
+                reviewer: thread_id,
+                from: binding,
                 to: None,
             },
             Self::ThreadDeleted { thread_id }

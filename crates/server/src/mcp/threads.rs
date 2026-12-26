@@ -15,7 +15,9 @@ pub(super) fn operation_for(name: &str) -> Option<&'static str> {
         "thread_search" => Some("mcp.thread.search"),
         "thread_read" => Some("mcp.thread.read"),
         "thread_send" => Some("mcp.thread.send"),
+        "review_cancel" => Some("mcp.review.cancel"),
         "thread_set_title" => Some("mcp.thread.title"),
+        "usage_summary" => Some("mcp.usage"),
         "delegate_task" => Some("mcp.delegate"),
         "task_status" => Some("mcp.task.status"),
         "task_cancel" => Some("mcp.task.cancel"),
@@ -35,7 +37,9 @@ pub(super) async fn dispatch(
         "thread_search" => Some(dispatch_thread_search(e, caller_thread, args)),
         "thread_read" => Some(dispatch_thread_read(e, caller_thread, args)),
         "thread_send" => Some(dispatch_thread_send(e, caller_thread, args).await),
+        "review_cancel" => Some(dispatch_review_cancel(e, caller_thread, args)),
         "thread_set_title" => Some(dispatch_thread_set_title(e, caller_thread, args)),
+        "usage_summary" => Some(dispatch_usage_summary(e, caller_thread, args)),
         "delegate_task" => Some(dispatch_delegate_task(e, caller_thread, args).await),
         "task_status" => Some(dispatch_task_status(e, caller_thread, args)),
         "task_cancel" => Some(dispatch_task_cancel(e, caller_thread, args).await),
@@ -179,6 +183,36 @@ async fn dispatch_thread_send(
     serde_json::to_value(receipt).map_err(|err| err.to_string())
 }
 
+fn dispatch_review_cancel(e: &Engine, caller_thread: &str, args: Value) -> Result<Value, String> {
+    let target = args["thread_id"]
+        .as_str()
+        .ok_or_else(|| "missing thread_id".to_owned())?;
+    let receipt_id = args["receipt_id"]
+        .as_str()
+        .ok_or_else(|| "missing receipt_id".to_owned())?;
+    let cancelled = e
+        .cancel_review(Some(caller_thread), target, receipt_id)
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "thread_id": target, "receipt_id": receipt_id, "cancelled": cancelled }))
+}
+
+fn dispatch_usage_summary(e: &Engine, caller_thread: &str, args: Value) -> Result<Value, String> {
+    let project_id = args["project_id"].as_str();
+    let window_hours = match args.get("window_hours") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| "window_hours must be a positive integer".to_owned())?,
+        ),
+    };
+    let summary = e
+        .usage_summary_for_agent(caller_thread, project_id, window_hours)
+        .map_err(|err| err.to_string())?;
+    serde_json::to_value(summary).map_err(|err| err.to_string())
+}
+
 fn dispatch_thread_set_title(
     e: &Engine,
     caller_thread: &str,
@@ -314,6 +348,29 @@ pub(super) fn definitions() -> Vec<Value> {
                     "notify_on_completion": {"type":"boolean","description":"For an existing peer, use queue mode and a fresh client_request_id to receive one server-stamped result for this turn. Requires read and send. Linked children already notify their parent."}
                 },
                 "required": ["thread_id", "message"]
+            }
+        }),
+        json!({
+            "name": "review_cancel",
+            "description": "Cancel a pending one-shot peer-review return notice you requested (while queued or after the reviewer's turn has started) without interrupting the reviewer's turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string", "description": "Reviewer thread ID." },
+                    "receipt_id": { "type": "string", "description": "Receipt id returned by thread_send (or the active review turn id)." }
+                },
+                "required": ["thread_id", "receipt_id"]
+            }
+        }),
+        json!({
+            "name": "usage_summary",
+            "description": "Summarize recorded turn counts and reported USD costs across threads within the current authorization domain.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "window_hours": { "type": "integer", "minimum": 1, "maximum": 8760 }
+                }
             }
         }),
         json!({
