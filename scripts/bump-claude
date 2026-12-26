@@ -18,7 +18,7 @@ fi
 
 old=$(sed -n 's/^pub const PINNED_VERSION: &str = "\(.*\)";$/\1/p' crates/claude/src/lib.rs)
 nix/agents/claude/update "${1:-}"
-new=$(python3 -c 'import json;print(json.load(open("nix/agents/claude/manifest.json"))["version"])')
+new=$(nix eval --raw --impure --expr '(builtins.fromJSON (builtins.readFile ./nix/agents/claude/manifest.json)).version')
 if [ "$old" = "$new" ]; then
   echo "bump-claude: already at $new"
   exit 0

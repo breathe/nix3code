@@ -15,21 +15,20 @@ team=${NIX3CODE_TEAM:-$(cat apple/.team 2>/dev/null || true)}
 devices=$(mktemp)
 trap 'rm -f "$devices"' EXIT
 xcrun devicectl list devices --json-output "$devices" >/dev/null
-device=$(python3 - "$devices" "${1:-}" <<'PY'
-import json, sys
-want = sys.argv[2]
-for d in json.load(open(sys.argv[1]))["result"]["devices"]:
-    hw, props = d.get("hardwareProperties", {}), d.get("deviceProperties", {})
-    if hw.get("platform") != "iOS" or hw.get("reality") != "physical":
-        continue
-    name = props.get("name", "")
-    if (want and name == want) or (not want and d.get("connectionProperties", {}).get("tunnelState") == "connected"):
-        print(hw["udid"], d["identifier"], name)
-        break
-PY
-)
+device=$(jq -r --arg want "${1:-}" '
+  [ .result.devices[]
+    | select((.hardwareProperties.platform // "") == "iOS"
+          and (.hardwareProperties.reality // "") == "physical")
+    | . as $d
+    | ($d.deviceProperties.name // "") as $name
+    | select(($want != "" and $name == $want)
+          or ($want == "" and ($d.connectionProperties.tunnelState // "") == "connected"))
+    | [($d.hardwareProperties.udid // ""), ($d.identifier // ""), $name]
+    | @tsv
+  ] | first // empty
+' "$devices")
 [ -n "$device" ] || { echo "run-ios: no such iPhone connected" >&2; exit 1; }
-read -r udid id name <<<"$device"
+IFS=$'\t' read -r udid id name <<<"$device"
 echo "building for $name"
 
 scripts/build-apple debug ios >/dev/null

@@ -193,9 +193,9 @@ pub fn build_session_policy(
     // 3. Protect nix3code server state (`state.sqlite`, `root.key`, sibling accounts), re-allowing
     //    only this session's account config dir and isolated Cargo target directory.
     policy.private_dirs.push(server_home.to_path_buf());
-    // Keep native CLI state and retired recorder profiles out of the sandbox.
+    // Keep native CLI state, T3 Code state (`~/.t3`), and retired recorder profiles out of the sandbox.
     if let Some(home) = env_nonempty(host_env, "HOME") {
-        for name in [".codex", ".gemini", ".claude", ".nix-code/accounts"] {
+        for name in [".codex", ".gemini", ".claude", ".t3", ".nix-code/accounts"] {
             let native = Path::new(home).join(name);
             if native.is_dir() && !account_config_dir.starts_with(&native) {
                 policy.private_dirs.push(native);
@@ -409,6 +409,39 @@ mod tests {
         );
         assert!(msg.contains("simulated probe failure"));
         assert!(msg.contains("--allow-unconfined"));
+    }
+
+    #[test]
+    fn masks_t3_and_native_cli_state_dirs_when_present() {
+        let tmp = Scratch::new();
+        let fake_home = tmp.0.join("user-home");
+        let server_home = fake_home.join(".nix3code");
+        let repo = fake_home.join("repo");
+        let account = server_home.join("accounts/a1");
+        let t3_dir = fake_home.join(".t3");
+        let codex_dir = fake_home.join(".codex");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::create_dir_all(&t3_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+
+        let host_env = vec![("HOME".into(), fake_home.to_string_lossy().into_owned())];
+        let (policy, _) = build_session_policy(
+            &server_home,
+            "p1",
+            &repo,
+            &repo,
+            &[],
+            &account,
+            &host_env,
+            None,
+        );
+        assert!(
+            policy.private_dirs.contains(&t3_dir),
+            "~/.t3 must be masked in private_dirs"
+        );
+        assert!(policy.private_dirs.contains(&codex_dir));
+        assert!(policy.private_dirs.contains(&server_home));
     }
 
     #[cfg(target_os = "linux")]
