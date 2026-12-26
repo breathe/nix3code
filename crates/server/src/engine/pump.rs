@@ -49,17 +49,19 @@ pub(super) async fn pump(
                 let Some(ev) = ev else { break };
                 let Some(inner) = inner.upgrade() else { break };
                 let exited = matches!(ev, nc_agent::Event::Exited { .. });
-                let is_current = {
+                let (is_current, run_turn) = {
                     let mut runs = inner.runs.lock().unwrap();
                     if let Some(me) = session.upgrade()
-                        && runs.get(&thread_id).is_some_and(|s| Arc::ptr_eq(s, &me))
+                        && let Some(r) = runs.get(&thread_id)
+                        && Arc::ptr_eq(&r.session, &me)
                     {
+                        let turn = r.turn_id.clone();
                         if exited {
                             runs.remove(&thread_id);
                         }
-                        true
+                        (true, turn)
                     } else {
-                        false
+                        (false, None)
                     }
                 };
                 if exited && is_current {
@@ -80,20 +82,24 @@ pub(super) async fn pump(
                     }
                     continue;
                 }
-                handle(&inner, &thread_id, &mut st, ev);
+                handle(&inner, &thread_id, &session, run_turn, &mut st, ev);
                 if exited {
                     break;
                 }
             }
             _ = tick.tick() => {
                 let Some(inner) = inner.upgrade() else { break };
-                let is_current = {
+                let is_current_turn = {
                     let runs = inner.runs.lock().unwrap();
-                    session
-                        .upgrade()
-                        .is_some_and(|me| runs.get(&thread_id).is_some_and(|s| Arc::ptr_eq(s, &me)))
+                    session.upgrade().is_some_and(|me| {
+                        runs.get(&thread_id).is_some_and(|r| {
+                            Arc::ptr_eq(&r.session, &me)
+                                && st.turn_id.is_some()
+                                && r.turn_id == st.turn_id
+                        })
+                    })
                 };
-                if is_current {
+                if is_current_turn {
                     flush(&inner, &thread_id, &mut st);
                 }
             }
@@ -133,18 +139,23 @@ fn flush(inner: &Inner, thread_id: &str, st: &mut TurnState) {
     record(inner, events);
 }
 
-fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Event) {
+fn handle(
+    inner: &Inner,
+    thread_id: &str,
+    session: &Weak<dyn AgentSession>,
+    run_turn: Option<String>,
+    st: &mut TurnState,
+    ev: nc_agent::Event,
+) {
     use nc_agent::Event as A;
     let tid = || thread_id.to_owned();
-    // Never bind `st.turn_id` on session-level `Init` or `Exited`, and clear any stale turn id
-    // if the turn already ended externally (e.g. startup cancellation or watchdog) before a
-    // subsequent turn starts on this reused session.
-    if !matches!(ev, A::Init { .. } | A::Exited { .. }) {
-        let active = inner.active_turn(thread_id);
-        if st.turn_id.as_deref() != active.as_deref() {
-            *st = TurnState::default();
-            st.turn_id = active;
-        }
+    // Bind strictly to the turn id submitted to THIS session (`run_turn`), never to another
+    // session's active turn in the store. Session-level `Init` never binds `st.turn_id`.
+    if !matches!(ev, A::Init { .. } | A::Exited { .. })
+        && st.turn_id.as_deref() != run_turn.as_deref()
+    {
+        *st = TurnState::default();
+        st.turn_id = run_turn.clone();
     }
     if st.turn_id.is_none()
         && matches!(
@@ -152,7 +163,7 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Even
             A::BlockStarted { .. } | A::BlockDone { .. } | A::PermissionRequest(_)
         )
     {
-        own_turn(inner, thread_id, st);
+        own_turn(inner, thread_id, session, st);
     }
     match ev {
         A::Init { session_id, .. } => {
@@ -351,6 +362,15 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Even
         A::TurnEnded(end) => {
             flush(inner, thread_id, st);
             if let Some(turn_id) = st.turn_id.take() {
+                if let Some(me) = session.upgrade() {
+                    let mut runs = inner.runs.lock().unwrap();
+                    if let Some(r) = runs.get_mut(thread_id)
+                        && Arc::ptr_eq(&r.session, &me)
+                        && r.turn_id.as_deref() == Some(turn_id.as_str())
+                    {
+                        r.turn_id = None;
+                    }
+                }
                 let outcome = match end.outcome {
                     nc_agent::Outcome::Completed => Outcome::Completed,
                     nc_agent::Outcome::Interrupted => Outcome::Interrupted,
@@ -377,7 +397,7 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Even
             if inner.shutting_down.load(Ordering::SeqCst) {
                 return; // leave the turn running, for the next start to continue
             }
-            let turn_id = st.turn_id.take().or_else(|| inner.active_turn(thread_id));
+            let turn_id = st.turn_id.take().or(run_turn);
             if let Some(turn_id) = turn_id {
                 record(
                     inner,
@@ -400,7 +420,7 @@ fn handle(inner: &Inner, thread_id: &str, st: &mut TurnState, ev: nc_agent::Even
 
 /// The agent is working with no turn of ours running: it started one by itself (a background
 /// command finished). Give that work a turn, so it is shown and the thread counts as running.
-fn own_turn(inner: &Inner, thread_id: &str, st: &mut TurnState) {
+fn own_turn(inner: &Inner, thread_id: &str, session: &Weak<dyn AgentSession>, st: &mut TurnState) {
     let turn_id = new_id();
     let origin = st
         .notice
@@ -414,9 +434,30 @@ fn own_turn(inner: &Inner, thread_id: &str, st: &mut TurnState) {
         origin: Some(origin),
         sender: None,
     }]) {
-        Ok(_) => st.turn_id = Some(turn_id),
-        // A turn of the user's started at the same moment; the work lands there.
-        Err(_) => st.turn_id = inner.active_turn(thread_id),
+        Ok(_) => {
+            if let Some(me) = session.upgrade() {
+                let mut runs = inner.runs.lock().unwrap();
+                if let Some(r) = runs.get_mut(thread_id)
+                    && Arc::ptr_eq(&r.session, &me)
+                {
+                    r.turn_id = Some(turn_id.clone());
+                }
+            }
+            st.turn_id = Some(turn_id);
+        }
+        // A turn of the user's started on THIS session at the same moment; bind only if it
+        // belongs to this session.
+        Err(_) => {
+            st.turn_id = session.upgrade().and_then(|me| {
+                inner
+                    .runs
+                    .lock()
+                    .unwrap()
+                    .get(thread_id)
+                    .filter(|r| Arc::ptr_eq(&r.session, &me))
+                    .and_then(|r| r.turn_id.clone())
+            });
+        }
     }
 }
 

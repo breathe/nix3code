@@ -2210,5 +2210,8 @@ async fn shutdown_during_provider_startup_preserves_turn_for_recovery_and_archiv
         Some("server_shutdown")
     );
     assert_eq!(detail_after.turns[1].status, TurnStatus::Completed);
+    // Because shutdown prevented the original prompt from ever reaching the provider, recovery
+    // must replay the original prompt rather than sending a bare CONTINUE_PROMPT.
+    assert_eq!(fake.prompts(), vec!["work"]);
     e2.shutdown().await;
 }

@@ -174,7 +174,13 @@ impl Engine {
             return Err(Error::Busy(thread_id.to_owned()));
         }
         if archived {
-            let session = self.inner.runs.lock().unwrap().remove(thread_id);
+            let session = self
+                .inner
+                .runs
+                .lock()
+                .unwrap()
+                .remove(thread_id)
+                .map(|r| r.session);
             self.inner
                 .session_devshell_fp
                 .lock()
@@ -212,7 +218,13 @@ impl Engine {
             .ok()
             .map(|p| PathBuf::from(p.path));
         let worktree = detail.thread.worktree.clone();
-        let session = self.inner.runs.lock().unwrap().remove(thread_id);
+        let session = self
+            .inner
+            .runs
+            .lock()
+            .unwrap()
+            .remove(thread_id)
+            .map(|r| r.session);
         self.inner
             .session_devshell_fp
             .lock()
@@ -346,13 +358,21 @@ impl Engine {
     /// starts with the new mode.
     pub async fn set_thread_mode(&self, thread_id: &str, permission_mode: &str) -> Result<()> {
         validate_permission_mode(permission_mode)?;
+        let op_lock = self.inner.thread_op_lock(thread_id);
+        let _op_guard = op_lock.lock().await;
         let detail = self
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
         if detail.thread.active_turn_id.is_some() {
             return Err(Error::Busy(thread_id.to_owned()));
         }
-        let session = self.inner.runs.lock().unwrap().remove(thread_id);
+        let session = self
+            .inner
+            .runs
+            .lock()
+            .unwrap()
+            .remove(thread_id)
+            .map(|r| r.session);
         self.inner
             .session_devshell_fp
             .lock()

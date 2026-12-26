@@ -389,6 +389,14 @@ struct Ended {
     parent: Option<(String, u8)>,
 }
 
+/// A live provider session and the specific turn id currently submitted to it (if any).
+/// Binding `turn_id` to the exact session prevents a retired pump from ever learning or ending a
+/// replacement session's turn.
+pub(super) struct LiveRun {
+    pub(super) session: Arc<dyn AgentSession>,
+    pub(super) turn_id: Option<String>,
+}
+
 pub(super) struct Inner {
     pub(super) cfg: Config,
     pub(super) providers: Vec<Arc<dyn Provider>>,
@@ -399,7 +407,7 @@ pub(super) struct Inner {
     /// Events and deltas on one channel, so every subscriber sees them in the order they happened.
     pub(super) pushes: broadcast::Sender<Push>,
     /// Live provider sessions, by thread.
-    pub(super) runs: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
+    pub(super) runs: Mutex<HashMap<String, LiveRun>>,
     /// Optional factory that mints per-session attenuated MCP bridge configs.
     pub(super) mcp_factory: Mutex<Option<Arc<dyn McpBridgeFactory>>>,
     /// Live interactive PTY terminals, by terminal id.
@@ -666,9 +674,35 @@ impl Engine {
                 cost_usd: None,
             }])?;
             if resume {
+                // If the cut-short turn produced provider output, ask the resumed session to
+                // continue. If it never produced any provider output (e.g. graceful shutdown hit
+                // during provider startup before `session.send`), replay the original prompt and
+                // sender provenance so the work is not lost.
+                let has_provider_output = detail
+                    .items
+                    .iter()
+                    .any(|i| i.turn_id == turn_id && i.kind != nc_protocol::ItemKind::UserText);
+                let (resume_prompt, resume_sender) = if has_provider_output {
+                    (CONTINUE_PROMPT.to_owned(), None)
+                } else if let Some(user_item) = detail
+                    .items
+                    .iter()
+                    .find(|i| i.turn_id == turn_id && i.kind == nc_protocol::ItemKind::UserText)
+                {
+                    (user_item.text.clone(), user_item.sender.clone())
+                } else {
+                    (CONTINUE_PROMPT.to_owned(), None)
+                };
                 tracing::info!(thread = %thread.id, turn = %turn_id, "continuing a turn cut short by the restart");
                 if let Err(e) = self
-                    .start_turn(&thread.id, CONTINUE_PROMPT, Some(turn_id))
+                    .start_turn_from(
+                        &thread.id,
+                        &resume_prompt,
+                        Some(turn_id),
+                        resume_sender,
+                        None,
+                        None,
+                    )
                     .await
                 {
                     tracing::warn!(thread = %thread.id, error = %e, "could not continue");
@@ -704,8 +738,8 @@ impl Engine {
             .collect();
         self.inner.session_devshell_fp.lock().unwrap().clear();
         self.inner.session_mcp_renew.lock().unwrap().clear();
-        for s in runs {
-            s.close().await;
+        for r in runs {
+            r.session.close().await;
         }
         self.inner.secret_waiters.lock().unwrap().clear();
         self.inner.approval_waiters.lock().unwrap().clear();

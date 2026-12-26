@@ -316,7 +316,13 @@ impl Engine {
             }
             turn_id
         };
-        let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
+        let session = self
+            .inner
+            .runs
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .map(|r| r.session.clone());
         match session {
             // The turn ends when the provider says so, and the pump records it. If it doesn't
             // within the grace period, the watchdog kills the session and ends the turn.
@@ -438,7 +444,13 @@ impl Engine {
             return Ok(());
         }
 
-        let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
+        let session = self
+            .inner
+            .runs
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .map(|r| r.session.clone());
         let decision = if allow {
             Decision::Allow { updated_input }
         } else {
@@ -475,16 +487,6 @@ impl Engine {
             resolution,
         }]);
         result
-    }
-
-    pub(in crate::engine) async fn start_turn(
-        &self,
-        thread_id: &str,
-        text: &str,
-        continues: Option<String>,
-    ) -> Result<String> {
-        self.start_turn_from(thread_id, text, continues, None, None, None)
-            .await
     }
 
     pub(in crate::engine) async fn start_turn_from(
@@ -645,12 +647,29 @@ impl Engine {
         } else {
             wire_text
         };
+        {
+            let mut runs = self.inner.runs.lock().unwrap();
+            if let Some(run) = runs.get_mut(thread_id)
+                && Arc::ptr_eq(&run.session, &session)
+            {
+                run.turn_id = Some(turn_id.clone());
+            }
+        }
         if let Err(e) = session
             .send(&wire_text)
             .await
             .map_err(|e| Error::Provider(e.to_string()))
         {
             if !self.inner.shutting_down.load(Ordering::SeqCst) {
+                {
+                    let mut runs = self.inner.runs.lock().unwrap();
+                    if let Some(run) = runs.get_mut(thread_id)
+                        && Arc::ptr_eq(&run.session, &session)
+                        && run.turn_id.as_deref() == Some(turn_id.as_str())
+                    {
+                        run.turn_id = None;
+                    }
+                }
                 self.inner.append(vec![Event::TurnEnded {
                     thread_id: thread_id.to_owned(),
                     turn_id,
@@ -688,7 +707,9 @@ async fn interrupt_watchdog(
     let dead = {
         let mut runs = inner.runs.lock().unwrap();
         match (runs.get(&thread_id), session.upgrade()) {
-            (Some(s), Some(me)) if Arc::ptr_eq(s, &me) => runs.remove(&thread_id),
+            (Some(r), Some(me)) if Arc::ptr_eq(&r.session, &me) => {
+                runs.remove(&thread_id).map(|r| r.session)
+            }
             _ => None,
         }
     };

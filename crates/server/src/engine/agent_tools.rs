@@ -347,6 +347,7 @@ impl Inner {
             [
                 Event::TurnStarted {
                     thread_id,
+                    continues: None,
                     sender:
                         Some(Sender::Agent {
                             thread_id: caller, ..

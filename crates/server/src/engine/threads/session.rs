@@ -9,7 +9,7 @@ use nc_protocol::ThreadDetail;
 
 use super::super::checkpoints::workdir;
 use super::super::pump::pump;
-use super::super::{ConfinementMode, Engine, Error, Result};
+use super::super::{ConfinementMode, Engine, Error, LiveRun, Result};
 
 impl Engine {
     pub(crate) async fn command_shell(
@@ -61,7 +61,13 @@ impl Engine {
         )?;
         let cwd = workdir(&shell, thread)?;
         let devshell = self.inner.devshell.resolve(&cwd, &self.inner.cfg.env).await;
-        let existing = self.inner.runs.lock().unwrap().get(&thread.id).cloned();
+        let existing = self
+            .inner
+            .runs
+            .lock()
+            .unwrap()
+            .get(&thread.id)
+            .map(|r| r.session.clone());
         if let Some(s) = existing {
             let active_fp = self
                 .inner
@@ -107,7 +113,13 @@ impl Engine {
             if mcp_fresh {
                 return Ok((s, devshell.error.is_some()));
             }
-            let old = self.inner.runs.lock().unwrap().remove(&thread.id);
+            let old = self
+                .inner
+                .runs
+                .lock()
+                .unwrap()
+                .remove(&thread.id)
+                .map(|r| r.session);
             self.inner
                 .session_devshell_fp
                 .lock()
@@ -308,7 +320,13 @@ impl Engine {
             {
                 false
             } else {
-                runs.insert(thread.id.clone(), session.clone());
+                runs.insert(
+                    thread.id.clone(),
+                    LiveRun {
+                        session: session.clone(),
+                        turn_id: None,
+                    },
+                );
                 true
             }
         };
