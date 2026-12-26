@@ -543,3 +543,189 @@ fn materialize(inner: &Inner, thread_id: &str, st: &mut TurnState, item_id: &str
         }],
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nc_agent::{AgentSession, BoxFuture, Decision};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    struct DummySession;
+    impl AgentSession for DummySession {
+        fn send<'a>(&'a self, _text: &'a str) -> BoxFuture<'a, nc_agent::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt(&self) -> BoxFuture<'_, nc_agent::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn respond<'a>(
+            &'a self,
+            _request_id: &'a str,
+            _decision: Decision,
+        ) -> BoxFuture<'a, nc_agent::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn kill(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct DummyProvider;
+    impl nc_agent::Provider for DummyProvider {
+        fn kind(&self) -> &'static str {
+            "claude"
+        }
+        fn name(&self) -> &'static str {
+            "Dummy"
+        }
+        fn default_model(&self) -> &'static str {
+            "haiku"
+        }
+        fn models(&self) -> Vec<nc_agent::ModelInfo> {
+            vec![]
+        }
+        fn start(
+            &self,
+            _req: nc_agent::StartRequest,
+        ) -> BoxFuture<'_, nc_agent::Result<nc_agent::StartedSession>> {
+            Box::pin(async { Err(nc_agent::Error::Refused("unused".into())) })
+        }
+        fn check_auth<'a>(
+            &'a self,
+            _config_dir: &'a std::path::Path,
+            _env: &'a [(String, String)],
+        ) -> BoxFuture<'a, nc_agent::Result<Option<nc_agent::AuthStatus>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn start_login<'a>(
+            &'a self,
+            _config_dir: &'a std::path::Path,
+            _env: &'a [(String, String)],
+        ) -> BoxFuture<'a, nc_agent::Result<nc_agent::LoginHandle>> {
+            Box::pin(async { Err(nc_agent::Error::Refused("unused".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn own_turn_skips_commit_when_session_retires_before_lifecycle_lock() {
+        let base = std::env::temp_dir().join(format!(
+            "nc-pump-own-turn-race-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let e = crate::Engine::open_with_providers(
+            crate::Config {
+                home: base.join("home"),
+                claude: PathBuf::from("/fake/claude"),
+                git: PathBuf::from("/usr/bin/git"),
+                env: vec![],
+                permission_mode: "default".into(),
+                interrupt_grace: Duration::from_secs(1),
+            },
+            vec![Arc::new(DummyProvider)],
+        )
+        .unwrap();
+        let p = e.add_project(&proj, "proj").unwrap();
+        let a = e.add_account("personal").unwrap();
+        let t = e.create_thread(&p, &a, "Race", "haiku").unwrap();
+
+        let session: Arc<dyn AgentSession> = Arc::new(DummySession);
+        let weak = Arc::downgrade(&session);
+        e.inner.runs.lock().unwrap().insert(
+            t.clone(),
+            super::super::LiveRun {
+                session: session.clone(),
+                turn_id: None,
+            },
+        );
+
+        // Hold the thread lifecycle lock to simulate archive/mode/session retirement occurring
+        // after the outer pump ownership check but before `own_turn` acquires the lock.
+        let op_lock = e.inner.thread_op_lock(&t);
+        let guard = op_lock.lock().await;
+
+        let inner_for_task = e.inner.clone();
+        let t_for_task = t.clone();
+        let task = tokio::spawn(async move {
+            let mut st = TurnState::default();
+            own_turn(&inner_for_task, &t_for_task, &weak, &mut st).await;
+            st.turn_id
+        });
+        tokio::task::yield_now().await;
+
+        // Retire the session while `own_turn` is blocked on `thread_op_lock`.
+        e.inner.runs.lock().unwrap().remove(&t);
+        drop(guard);
+
+        let bound = task.await.unwrap();
+        assert!(bound.is_none(), "retired pump must not bind a turn");
+        assert!(
+            e.inner.active_turn(&t).is_none(),
+            "retired pump must not commit an orphaned TurnStarted"
+        );
+        e.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ensure_session_refuses_to_retire_active_run_on_refresh() {
+        let base = std::env::temp_dir().join(format!(
+            "nc-session-active-refuse-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let e = crate::Engine::open_with_providers(
+            crate::Config {
+                home: base.join("home"),
+                claude: PathBuf::from("/fake/claude"),
+                git: PathBuf::from("/usr/bin/git"),
+                env: vec![],
+                permission_mode: "default".into(),
+                interrupt_grace: Duration::from_secs(1),
+            },
+            vec![Arc::new(DummyProvider)],
+        )
+        .unwrap();
+        let p = e.add_project(&proj, "proj").unwrap();
+        let a = e.add_account("personal").unwrap();
+        let t = e.create_thread(&p, &a, "Active", "haiku").unwrap();
+
+        let session: Arc<dyn AgentSession> = Arc::new(DummySession);
+        e.inner.runs.lock().unwrap().insert(
+            t.clone(),
+            super::super::LiveRun {
+                session: session.clone(),
+                turn_id: Some("active-turn".into()),
+            },
+        );
+        // Force `!mcp_fresh` via a failing MCP renew handle while `turn_id` is active.
+        e.inner
+            .session_mcp_renew
+            .lock()
+            .unwrap()
+            .insert(t.clone(), Arc::new(|| Err("expired".into())));
+        let detail = e.thread(&t).unwrap().unwrap();
+        let res = e.ensure_session(&detail).await;
+        assert!(matches!(res, Err(crate::engine::Error::Busy(_))));
+        assert!(
+            e.inner
+                .runs
+                .lock()
+                .unwrap()
+                .get(&t)
+                .is_some_and(|r| Arc::ptr_eq(&r.session, &session)
+                    && r.turn_id.as_deref() == Some("active-turn")),
+            "active run must remain intact when refresh is refused"
+        );
+        e.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

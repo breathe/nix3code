@@ -34,7 +34,7 @@ impl Engine {
     }
 
     /// The thread's live session, starting (or resuming) one if needed.
-    pub(super) async fn ensure_session(
+    pub(in crate::engine) async fn ensure_session(
         &self,
         detail: &ThreadDetail,
     ) -> Result<(Arc<dyn AgentSession>, bool)> {
@@ -113,13 +113,14 @@ impl Engine {
             if mcp_fresh {
                 return Ok((s, devshell.error.is_some()));
             }
-            let old = self
-                .inner
-                .runs
-                .lock()
-                .unwrap()
-                .remove(&thread.id)
-                .map(|r| r.session);
+            // Never retire or replace a live session while it still owns an active turn.
+            let old = {
+                let mut runs = self.inner.runs.lock().unwrap();
+                if runs.get(&thread.id).is_some_and(|r| r.turn_id.is_some()) {
+                    return Err(Error::Busy(thread.id.clone()));
+                }
+                runs.remove(&thread.id).map(|r| r.session)
+            };
             self.inner
                 .session_devshell_fp
                 .lock()

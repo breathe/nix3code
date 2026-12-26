@@ -142,6 +142,8 @@ impl Engine {
     /// Explicitly override a Codex guardian denial (`thread/approveGuardianDeniedAction`) for
     /// `item_id` on `thread_id`. Only called via owner-authenticated device commands.
     pub async fn override_guardian_denial(&self, thread_id: &str, item_id: &str) -> Result<()> {
+        let op_lock = self.inner.thread_op_lock(thread_id);
+        let _op_guard = op_lock.lock().await;
         let detail = self
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
