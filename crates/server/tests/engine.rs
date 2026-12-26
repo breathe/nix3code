@@ -2125,6 +2125,27 @@ async fn stale_pump_events_do_not_end_replacement_session_turn() {
         e.thread(&t).unwrap().unwrap().turns[1].status,
         TurnStatus::Completed
     );
+
+    // Retiring session 2 via archive and then emitting a late BlockStarted from its pump must
+    // never create an orphaned background turn on the archived thread.
+    let retired_tx = prov.event_tx.lock().unwrap().clone().unwrap();
+    e.archive_thread(&t, true).await.unwrap();
+    retired_tx
+        .send(nc_agent::Event::BlockStarted {
+            key: nc_agent::BlockKey {
+                message_id: "m-late".into(),
+                index: 0,
+            },
+            parent_tool_use_id: None,
+            block: nc_agent::Block::Text {
+                text: "late background".into(),
+            },
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let archived_detail = e.thread(&t).unwrap().unwrap();
+    assert_eq!(archived_detail.turns.len(), 2);
+    assert!(archived_detail.thread.active_turn_id.is_none());
     e.shutdown().await;
 }
 

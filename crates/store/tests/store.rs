@@ -930,7 +930,7 @@ fn wakeup_state_commits_atomically_survives_rebuild_and_cleans_up_on_delete() {
     assert!(s.is_turn_wakeup_suppressed("u1").unwrap());
 
     // Ending u1 with clear_suppressed removes the suppression row atomically; pruning drops old
-    // wakeup timestamps while keeping the new one.
+    // wakeup timestamps while keeping the new one. Agent wakeups advance monotonically (4 stays 4).
     let end_commit = nc_store::WakeupCommit {
         wakeups: vec![(T.into(), 3)],
         clear_suppressed: vec!["u1".into()],
@@ -952,12 +952,12 @@ fn wakeup_state_commits_atomically_survives_rebuild_and_cleans_up_on_delete() {
     )
     .unwrap();
     assert!(!s.is_turn_wakeup_suppressed("u1").unwrap());
-    assert_eq!(s.wakeup_hop(T).unwrap(), 3);
+    assert_eq!(s.wakeup_hop(T).unwrap(), 4);
     assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 1);
 
-    // set_hops updates thread_wakeup_state without inflating wakeup_events.
+    // reset_hops resets hop to 0 without inflating wakeup_events; raise_hops raises monotonically.
     let reset = nc_store::WakeupCommit {
-        set_hops: vec![(T.into(), 0)],
+        reset_hops: vec![T.into()],
         ..Default::default()
     };
     s.append_with_receipt_and_wakeup(
@@ -974,6 +974,27 @@ fn wakeup_state_commits_atomically_survives_rebuild_and_cleans_up_on_delete() {
     )
     .unwrap();
     assert_eq!(s.wakeup_hop(T).unwrap(), 0);
+    assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 1);
+
+    let raise = nc_store::WakeupCommit {
+        raise_hops: vec![(T.into(), 3), (T.into(), 1)],
+        ..Default::default()
+    };
+    s.append_with_receipt_and_wakeup(
+        3100,
+        &[Event::TurnEnded {
+            thread_id: T.into(),
+            turn_id: "u2".into(),
+            outcome: Outcome::Completed,
+            cause: None,
+            error: None,
+            cost_usd: None,
+        }],
+        None,
+        &raise,
+    )
+    .unwrap();
+    assert_eq!(s.wakeup_hop(T).unwrap(), 3);
     assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 1);
 
     // Deleting the thread cleans up all operational wakeup rows.

@@ -120,9 +120,11 @@ pub struct WakeupCommit {
     /// the queued message until promotion and records a rolling-window wakeup event at intake
     /// without overwriting the target thread's currently running turn hop.
     pub queued_wakeups: Vec<(String, String, u8)>,
-    /// `(thread_id, hop)` updates to `thread_wakeup_state` without charging a new wakeup event
-    /// (human turn starts/promotions set `0`; promoted agent messages apply their queued hop).
-    pub set_hops: Vec<(String, u8)>,
+    /// Threads whose hop counter resets to `0` on a genuine human turn start/promotion.
+    pub reset_hops: Vec<String>,
+    /// `(thread_id, hop)` monotonic hop raises (`MAX(hop, excluded.hop)`) without charging a
+    /// new wakeup event (used when promoting a queued agent message with its intake hop).
+    pub raise_hops: Vec<(String, u8)>,
     /// `(thread_id, turn_id)` turns to mark cancelled/suppressed atomically in the same
     /// transaction (requires `turn_id` to currently be `active_turn_id` on `thread_id`).
     pub suppress_turns: Vec<(String, String)>,
@@ -343,10 +345,17 @@ impl Store {
                 params![caller,target,request_id,id,delivery,at,review.then_some(id)],
             )?;
         }
-        for (thread_id, hop) in &wakeup.set_hops {
+        for thread_id in &wakeup.reset_hops {
+            tx.execute(
+                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, 0)
+                 ON CONFLICT(thread_id) DO UPDATE SET hop = 0",
+                [thread_id],
+            )?;
+        }
+        for (thread_id, hop) in &wakeup.raise_hops {
             tx.execute(
                 "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
-                 ON CONFLICT(thread_id) DO UPDATE SET hop = excluded.hop",
+                 ON CONFLICT(thread_id) DO UPDATE SET hop = MAX(thread_wakeup_state.hop, excluded.hop)",
                 params![thread_id, i64::from(*hop)],
             )?;
         }
@@ -358,7 +367,7 @@ impl Store {
         for (thread_id, hop) in &wakeup.wakeups {
             tx.execute(
                 "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
-                 ON CONFLICT(thread_id) DO UPDATE SET hop = excluded.hop",
+                 ON CONFLICT(thread_id) DO UPDATE SET hop = MAX(thread_wakeup_state.hop, excluded.hop)",
                 params![thread_id, i64::from(*hop)],
             )?;
             tx.execute(

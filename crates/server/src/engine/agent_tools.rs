@@ -274,16 +274,19 @@ impl Inner {
         at_ms: i64,
         pending: Option<&nc_store::WakeupCommit>,
     ) -> Result<u8> {
-        let caller_hop = match pending.and_then(|p| {
-            p.wakeups
-                .iter()
-                .rev()
-                .chain(p.set_hops.iter().rev())
-                .find(|(t, _)| t == caller_thread_id)
+        let caller_hop = {
+            let base =
+                if pending.is_some_and(|p| p.reset_hops.iter().any(|t| t == caller_thread_id)) {
+                    0
+                } else {
+                    store.wakeup_hop(caller_thread_id)?
+                };
+            pending
+                .into_iter()
+                .flat_map(|p| p.wakeups.iter().chain(p.raise_hops.iter()))
+                .filter(|(t, _)| t == caller_thread_id)
                 .map(|(_, h)| *h)
-        }) {
-            Some(h) => h,
-            None => store.wakeup_hop(caller_thread_id)?,
+                .fold(base, u8::max)
         };
         let next_hop = caller_hop.saturating_add(1);
         if next_hop > MAX_WAKEUP_HOPS {

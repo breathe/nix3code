@@ -914,11 +914,12 @@ impl Inner {
                 },
                 ..,
             ] => {
-                wakeup.set_hops.push((thread_id.clone(), 0));
+                wakeup.reset_hops.push(thread_id.clone());
             }
-            // Promoting a queued agent message applies its intake-recorded hop depth (if any)
-            // without charging a second wakeup event. System admission reports have no queued hop
-            // row, so promoting them leaves the thread's current hop unchanged.
+            // Promoting a queued agent message applies its intake-recorded hop depth monotonically
+            // without charging a second wakeup event (and without downgrading a newer higher-depth
+            // queued intake). System admission reports have no queued hop row, so promoting them
+            // leaves the thread's current hop unchanged.
             [
                 Event::TurnStarted {
                     thread_id,
@@ -933,7 +934,7 @@ impl Inner {
                 },
             ] => {
                 if let Some(hop) = store.queued_wakeup_hop(message_id)? {
-                    wakeup.set_hops.push((thread_id.clone(), hop));
+                    wakeup.raise_hops.push((thread_id.clone(), hop));
                 }
             }
             _ => {}

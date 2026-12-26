@@ -82,7 +82,7 @@ pub(super) async fn pump(
                     }
                     continue;
                 }
-                handle(&inner, &thread_id, &session, run_turn, &mut st, ev);
+                handle(&inner, &thread_id, &session, run_turn, &mut st, ev).await;
                 if exited {
                     break;
                 }
@@ -139,7 +139,7 @@ fn flush(inner: &Inner, thread_id: &str, st: &mut TurnState) {
     record(inner, events);
 }
 
-fn handle(
+async fn handle(
     inner: &Inner,
     thread_id: &str,
     session: &Weak<dyn AgentSession>,
@@ -163,7 +163,7 @@ fn handle(
             A::BlockStarted { .. } | A::BlockDone { .. } | A::PermissionRequest(_)
         )
     {
-        own_turn(inner, thread_id, session, st);
+        own_turn(inner, thread_id, session, st).await;
     }
     match ev {
         A::Init { session_id, .. } => {
@@ -419,45 +419,67 @@ fn handle(
 }
 
 /// The agent is working with no turn of ours running: it started one by itself (a background
-/// command finished). Give that work a turn, so it is shown and the thread counts as running.
-fn own_turn(inner: &Inner, thread_id: &str, session: &Weak<dyn AgentSession>, st: &mut TurnState) {
+/// command finished). Serializes on `thread_op_lock` and revalidates session ownership and
+/// thread liveness before committing `TurnStarted` so a retired pump can never orphan a turn.
+async fn own_turn(
+    inner: &Inner,
+    thread_id: &str,
+    session: &Weak<dyn AgentSession>,
+    st: &mut TurnState,
+) {
+    let op_lock = inner.thread_op_lock(thread_id);
+    let _op_guard = op_lock.lock().await;
+    if inner.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(me) = session.upgrade() else {
+        return;
+    };
+    let existing = {
+        let runs = inner.runs.lock().unwrap();
+        match runs.get(thread_id) {
+            Some(r) if Arc::ptr_eq(&r.session, &me) => r.turn_id.clone(),
+            _ => return, // Session was retired while awaiting lifecycle lock.
+        }
+    };
+    if let Some(turn_id) = existing {
+        st.turn_id = Some(turn_id);
+        return;
+    }
+    let alive = inner
+        .store
+        .lock()
+        .unwrap()
+        .thread(thread_id)
+        .ok()
+        .flatten()
+        .is_some_and(|d| !d.thread.archived && d.thread.active_turn_id.is_none());
+    if !alive {
+        return;
+    }
     let turn_id = new_id();
     let origin = st
         .notice
         .take()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Agent continued on its own".to_owned());
-    match inner.append(vec![Event::TurnStarted {
-        thread_id: thread_id.to_owned(),
-        turn_id: turn_id.clone(),
-        continues: None,
-        origin: Some(origin),
-        sender: None,
-    }]) {
-        Ok(_) => {
-            if let Some(me) = session.upgrade() {
-                let mut runs = inner.runs.lock().unwrap();
-                if let Some(r) = runs.get_mut(thread_id)
-                    && Arc::ptr_eq(&r.session, &me)
-                {
-                    r.turn_id = Some(turn_id.clone());
-                }
-            }
-            st.turn_id = Some(turn_id);
+    if inner
+        .append(vec![Event::TurnStarted {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.clone(),
+            continues: None,
+            origin: Some(origin),
+            sender: None,
+        }])
+        .is_ok()
+    {
+        let mut runs = inner.runs.lock().unwrap();
+        if let Some(r) = runs.get_mut(thread_id)
+            && Arc::ptr_eq(&r.session, &me)
+        {
+            r.turn_id = Some(turn_id.clone());
         }
-        // A turn of the user's started on THIS session at the same moment; bind only if it
-        // belongs to this session.
-        Err(_) => {
-            st.turn_id = session.upgrade().and_then(|me| {
-                inner
-                    .runs
-                    .lock()
-                    .unwrap()
-                    .get(thread_id)
-                    .filter(|r| Arc::ptr_eq(&r.session, &me))
-                    .and_then(|r| r.turn_id.clone())
-            });
-        }
+        st.turn_id = Some(turn_id);
     }
 }
 
