@@ -7,6 +7,18 @@ use nc_store::ThreadSearchHit;
 use super::super::{Engine, Error, Result, new_id};
 use super::{SendReceipt, ThreadListEntry, review_pair, send_pair, thread_domain_id};
 
+fn usage_window_since_ms(window_hours: Option<u32>) -> Result<Option<i64>> {
+    match window_hours {
+        None => Ok(None),
+        Some(h) if (1..=8760).contains(&h) => Ok(Some(
+            super::super::now_ms().saturating_sub(i64::from(h) * 3_600_000),
+        )),
+        Some(_) => Err(Error::Invalid(
+            "window_hours must be between 1 and 8760".into(),
+        )),
+    }
+}
+
 type SendKey = (String, String, String);
 type SendWatchRx = tokio::sync::watch::Receiver<Option<std::result::Result<SendReceipt, String>>>;
 type SendWatchTx = tokio::sync::watch::Sender<Option<std::result::Result<SendReceipt, String>>>;
@@ -209,9 +221,9 @@ impl Engine {
     }
 
     /// Cancel a pending peer-review return notice (while queued or after its turn started)
-    /// without interrupting the reviewer's turn. When `caller_id` is `Some`, only the original
-    /// requesting thread may cancel its own return notice. Returns `true` if a pending review
-    /// notice was cancelled, or `false` if none was active.
+    /// without interrupting the reviewer's turn. When `caller_id` is `Some`, validates domain
+    /// membership before probing pending reviews (preventing cross-domain existence oracles)
+    /// and requires `caller_id` to be the original requester.
     pub fn cancel_review(
         &self,
         caller_id: Option<&str>,
@@ -225,15 +237,7 @@ impl Engine {
             ));
         }
         let mut store = self.inner.store.lock().unwrap();
-        let Some(pending) = store.pending_review_for(reviewer_id, receipt_or_binding)? else {
-            return Ok(false);
-        };
         if let Some(caller) = caller_id {
-            if pending.caller != caller {
-                return Err(Error::Invalid(format!(
-                    "thread {caller} did not request review {receipt_or_binding}"
-                )));
-            }
             let shell = self.inner.restrict_subscriptions(store.shell()?);
             let caller_thread = shell
                 .threads
@@ -253,6 +257,16 @@ impl Engine {
                 )));
             }
         }
+        let Some(pending) = store.pending_review_for(reviewer_id, receipt_or_binding)? else {
+            return Ok(false);
+        };
+        if let Some(caller) = caller_id
+            && pending.caller != caller
+        {
+            return Err(Error::Invalid(format!(
+                "thread {caller} did not request review {receipt_or_binding}"
+            )));
+        }
         self.inner.append_locked(
             &mut store,
             vec![Event::ReviewCancelled {
@@ -265,16 +279,13 @@ impl Engine {
     }
 
     /// Aggregate recorded turn counts and reported USD costs across the server store,
-    /// optionally bounded by `project_id` and a rolling lookback `window_hours`.
+    /// optionally bounded by `project_id` and a rolling lookback `window_hours` (`1..=8760`).
     pub fn usage_summary(
         &self,
         project_id: Option<&str>,
         window_hours: Option<u32>,
     ) -> Result<nc_protocol::wire::ops::UsageSummary> {
-        let since_ms = window_hours.map(|h| {
-            let clamped = i64::from(h.clamp(1, 24 * 365));
-            super::super::now_ms().saturating_sub(clamped * 3_600_000)
-        });
+        let since_ms = usage_window_since_ms(window_hours)?;
         Ok(self
             .inner
             .store
@@ -283,15 +294,18 @@ impl Engine {
             .usage_summary(since_ms, None, project_id)?)
     }
 
-    /// Domain-scoped usage summary for an MCP agent: only includes threads within the calling
-    /// thread's authorization domain so spend and project names never leak across domains.
+    /// Domain-scoped usage summary for an MCP agent: resolves current domain membership and
+    /// aggregates turn history under one store lock (matching `thread_list`/`thread_read`
+    /// domain semantics so out-of-domain projects and spend are excluded atomically).
     pub fn usage_summary_for_agent(
         &self,
         caller_thread_id: &str,
         project_id: Option<&str>,
         window_hours: Option<u32>,
     ) -> Result<nc_protocol::wire::ops::UsageSummary> {
-        let shell = self.execution_shell()?;
+        let since_ms = usage_window_since_ms(window_hours)?;
+        let store = self.inner.store.lock().unwrap();
+        let shell = self.inner.restrict_subscriptions(store.shell()?);
         let caller = shell
             .threads
             .iter()
@@ -304,16 +318,7 @@ impl Engine {
             .filter(|t| thread_domain_id(&shell, t).is_ok_and(|d| d == caller_domain))
             .map(|t| t.id.clone())
             .collect();
-        let since_ms = window_hours.map(|h| {
-            let clamped = i64::from(h.clamp(1, 24 * 365));
-            super::super::now_ms().saturating_sub(clamped * 3_600_000)
-        });
-        Ok(self
-            .inner
-            .store
-            .lock()
-            .unwrap()
-            .usage_summary(since_ms, Some(&allowed), project_id)?)
+        Ok(store.usage_summary(since_ms, Some(&allowed), project_id)?)
     }
 
     /// Send a server-stamped agent message from `caller_thread_id` to `target_thread_id`.

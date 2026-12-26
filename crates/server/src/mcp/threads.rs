@@ -203,8 +203,8 @@ fn dispatch_usage_summary(e: &Engine, caller_thread: &str, args: Value) -> Resul
         Some(v) => Some(
             v.as_u64()
                 .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| "window_hours must be a positive integer".to_owned())?,
+                .filter(|&n| (1..=8760).contains(&n))
+                .ok_or_else(|| "window_hours must be an integer between 1 and 8760".to_owned())?,
         ),
     };
     let summary = e

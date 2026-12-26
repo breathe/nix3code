@@ -57,6 +57,7 @@ fn me() -> Peer {
 struct World {
     addr: SocketAddr,
     engine: Engine,
+    server: Arc<Server>,
     peer: Arc<StaticPeer>,
     dir: std::path::PathBuf,
 }
@@ -93,10 +94,15 @@ async fn world(name: &str, fake: &Fake) -> World {
     ));
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
-    tokio::spawn(listener::serve(socket, server, std::future::pending()));
+    tokio::spawn(listener::serve(
+        socket,
+        server.clone(),
+        std::future::pending(),
+    ));
     World {
         addr,
         engine,
+        server,
         peer,
         dir,
     }
@@ -660,4 +666,86 @@ async fn external_is_thread_bound_revocable_and_never_user_input() {
             .is_null()
     );
     e.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_scoped_device_token_cannot_call_server_wide_usage_summary() {
+    let fake = Fake::default();
+    let w = world("usage-scope", &fake).await;
+    let (key, owner_token) = enroll(&w).await;
+    let key_bytes = key.to_bytes();
+
+    let project = w
+        .engine
+        .add_project(&w.dir.join("project"), "project")
+        .unwrap();
+    let account = w.engine.add_account("Personal").unwrap();
+    let thread_id = w
+        .engine
+        .create_thread(&project, &account, "Scoped thread", "haiku")
+        .unwrap();
+
+    // Attenuate the enrolled device token to `thread_id` only.
+    let scoped_token = nc_trust::attenuate(
+        &owner_token,
+        w.server.authority.public(),
+        &[nc_trust::Restriction::Thread(thread_id.clone())],
+    )
+    .unwrap();
+
+    let mut scoped = connect(
+        w.addr,
+        FileKey::from_bytes(&key_bytes).unwrap(),
+        Some(scoped_token),
+    )
+    .await
+    .unwrap();
+
+    // Even when spoofing its permitted `thread_id` in the body, `usage.summary` must be denied.
+    assert_eq!(
+        scoped
+            .call("usage.summary", json!({ "thread_id": thread_id }))
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        scoped.call("usage.summary", json!({})).await.unwrap_err().0,
+        ErrorCode::Unauthorized
+    );
+
+    // Owner token succeeds for valid windows, rejects unknown fields, and rejects out-of-range windows.
+    let mut owner = connect(w.addr, key, Some(owner_token)).await.unwrap();
+    assert!(
+        owner
+            .call("usage.summary", json!({ "window_hours": 24 }))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        owner
+            .call("usage.summary", json!({ "thread_id": thread_id }))
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        owner
+            .call("usage.summary", json!({ "window_hours": 0 }))
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        owner
+            .call("usage.summary", json!({ "window_hours": 10000 }))
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::BadRequest
+    );
+    w.engine.shutdown().await;
 }

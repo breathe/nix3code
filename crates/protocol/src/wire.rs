@@ -472,6 +472,7 @@ pub mod ops {
     /// Cancel a pending peer-review return notice (while queued or after its turn has started)
     /// without interrupting the reviewer's turn.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct ThreadReviewCancel {
         pub thread_id: String,
         /// The receipt's delivery id (`PendingReview.message`).
@@ -480,10 +481,11 @@ pub mod ops {
 
     /// → [`UsageSummary`]
     #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct UsageSummaryGet {
         #[serde(default)]
         pub project_id: Option<String>,
-        /// Optional rolling lookback window in hours (omit for all recorded history).
+        /// Optional rolling lookback window in hours (`1..=8760`; omit for all recorded history).
         #[serde(default)]
         pub window_hours: Option<u32>,
     }

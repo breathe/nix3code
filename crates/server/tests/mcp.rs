@@ -3415,10 +3415,58 @@ async fn mcp_usage_summary_is_domain_scoped_and_aggregates_turn_costs() {
     assert_eq!(scoped_projects.len(), 1);
     assert_eq!(scoped_projects[0]["project_name"], "oss-repo");
 
-    // Owner-level summary sees both domains.
+    // Owner-level summary sees both domains, and out-of-range windows are rejected consistently.
     let owner = e.usage_summary(None, Some(24)).unwrap();
     assert_eq!(owner.total_turns, 2);
     assert_eq!(owner.by_project.len(), 2);
+    assert!(e.usage_summary(None, Some(0)).is_err());
+    assert!(e.usage_summary(None, Some(10000)).is_err());
+
+    for bad_hours in [0, 10000] {
+        let (_, bad) = post_mcp(
+            w.addr,
+            &oss_grant.key,
+            &oss_grant.token,
+            &t_oss,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "usage_summary",
+                    "arguments": { "window_hours": bad_hours }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad["result"]["isError"], true);
+    }
+
+    // Cross-domain review_cancel must fail with the same domain error whether or not a pending
+    // review exists (no cross-domain existence oracle).
+    let (_, xdom) = post_mcp(
+        w.addr,
+        &oss_grant.key,
+        &oss_grant.token,
+        &t_oss,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "review_cancel",
+                "arguments": { "thread_id": t_work, "receipt_id": "nonexistent-receipt" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(xdom["result"]["isError"], true);
+    assert!(
+        xdom["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("another authorization domain")
+    );
 
     e.shutdown().await;
 }

@@ -521,17 +521,14 @@ fn usage_report(args: &[&str]) -> Result<(), Error> {
             let n: u32 = raw
                 .parse()
                 .map_err(|_| format!("invalid --hours value {raw:?}"))?;
-            if n == 0 {
-                return Err("--hours must be >= 1".into());
+            if !(1..=8760).contains(&n) {
+                return Err("--hours must be between 1 and 8760".into());
             }
             Some(n)
         }
         _ => return Err("usage: nix3code usage [--hours N]".into()),
     };
-    let since_ms = window_hours.map(|h| {
-        let clamped = i64::from(h.clamp(1, 24 * 365));
-        now_ms().saturating_sub(clamped * 3_600_000)
-    });
+    let since_ms = window_hours.map(|h| now_ms().saturating_sub(i64::from(h) * 3_600_000));
     let u = store()?.usage_summary(since_ms, None, None)?;
     match window_hours {
         Some(h) => println!("Usage (last {h}h):"),

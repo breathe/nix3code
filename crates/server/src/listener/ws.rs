@@ -223,15 +223,20 @@ async fn run(
     let now = unix_now();
     match &caller.token {
         Some(token) => {
-            // The thread a command is about, for thread-narrowed tokens. Terminal commands that
-            // reference a `terminal_id` inherit that terminal's owning thread.
-            let thread = serde_json::from_str::<Value>(&cmd.body).ok().and_then(|v| {
-                v["thread_id"].as_str().map(str::to_owned).or_else(|| {
-                    v["terminal_id"]
-                        .as_str()
-                        .and_then(|tid| server.engine.terminal_thread(tid))
+            // The thread a command is about, for thread-narrowed tokens. Global ops (like
+            // `usage.summary`) always authorize with `thread: None` so a thread-restricted token
+            // cannot spoof its scope by injecting an extra `thread_id` field.
+            let thread = if cmd.op == "usage.summary" {
+                None
+            } else {
+                serde_json::from_str::<Value>(&cmd.body).ok().and_then(|v| {
+                    v["thread_id"].as_str().map(str::to_owned).or_else(|| {
+                        v["terminal_id"]
+                            .as_str()
+                            .and_then(|tid| server.engine.terminal_thread(tid))
+                    })
                 })
-            });
+            };
             let op = Operation {
                 name: cmd.op.clone(),
                 thread,

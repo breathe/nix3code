@@ -33,9 +33,9 @@ pub struct AgentRunGrant {
 /// Metadata bound to a live ephemeral agent-run token minted by this server process.
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveAgentRun {
-    pub(super) thread_id: String,
+    thread_id: String,
     /// Original authorization domain pinned when the session/grant was minted.
-    pub(super) domain_id: Option<String>,
+    domain_id: Option<String>,
 }
 
 /// What every connection shares.
@@ -49,9 +49,9 @@ pub struct Server {
     /// Live (non-revoked) ephemeral agent-run root token ids minted by THIS server process,
     /// pinned to their thread and original authorization domain. Starts empty on restart so
     /// prior-process tokens (including copied superseded tokens) are immediately rejected.
-    pub(super) active_runs: Mutex<HashMap<Vec<u8>, ActiveAgentRun>>,
+    active_runs: Mutex<HashMap<Vec<u8>, ActiveAgentRun>>,
     /// Set when the server stops: every connection closes, so a graceful shutdown finishes.
-    pub(super) stop: tokio::sync::watch::Sender<bool>,
+    stop: tokio::sync::watch::Sender<bool>,
 }
 
 /// Default lifetime of a per-session MCP bridge Biscuit token before automatic rotation.
@@ -79,7 +79,7 @@ impl Server {
     /// Issue an ephemeral P-256 key and thread-attenuated Biscuit token WITHOUT activating it
     /// in `active_runs` yet. Callers activate it either immediately (`mint_agent_run`) or
     /// atomically against still-active predecessors (`activate_replacement_run`).
-    pub(super) fn issue_unregistered_agent_run(
+    fn issue_unregistered_agent_run(
         &self,
         thread_id: &str,
         ttl: Duration,
@@ -197,7 +197,7 @@ impl Server {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn authorize(
+    fn authorize(
         &self,
         token: &str,
         proof: &Proof,
@@ -286,7 +286,7 @@ impl Server {
     }
 
     /// Only the owner, from a user-owned node, may enroll a device.
-    pub(super) fn may_enroll(&self, peer: &Peer) -> Result<(), Refusal> {
+    fn may_enroll(&self, peer: &Peer) -> Result<(), Refusal> {
         match &peer.user {
             Some(u) if *u == self.owner => Ok(()),
             _ => Err(Refusal::Denied(format!(
@@ -351,15 +351,15 @@ pub async fn serve(
 }
 
 /// Who is on a connection, once the upgrade checked out.
-pub(super) struct Caller {
-    pub(super) peer: Peer,
-    pub(super) key: Vec<u8>,
+struct Caller {
+    peer: Peer,
+    key: Vec<u8>,
     /// `None`: an unenrolled device, which may only enroll.
-    pub(super) token: Option<String>,
+    token: Option<String>,
 }
 
 /// A command's failure, as sent back.
-pub(super) struct Fail(pub(super) ErrorCode, pub(super) String);
+struct Fail(ErrorCode, String);
 
 impl From<EngineError> for Fail {
     fn from(e: EngineError) -> Self {
@@ -375,21 +375,21 @@ impl From<EngineError> for Fail {
     }
 }
 
-pub(super) fn args<T: DeserializeOwned>(body: &str) -> Result<T, Fail> {
+fn args<T: DeserializeOwned>(body: &str) -> Result<T, Fail> {
     serde_json::from_str(body).map_err(|e| Fail(ErrorCode::BadRequest, format!("bad body: {e}")))
 }
 
-pub(super) fn ok<T: serde::Serialize>(v: T) -> Result<Value, Fail> {
+fn ok<T: serde::Serialize>(v: T) -> Result<Value, Fail> {
     Ok(serde_json::to_value(v).expect("replies serialize"))
 }
 
-pub(super) fn now_ms() -> i64 {
+fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
 }
 
-pub(super) fn store_fail(e: nc_store::Error) -> Fail {
+fn store_fail(e: nc_store::Error) -> Fail {
     Fail(ErrorCode::Internal, e.to_string())
 }
