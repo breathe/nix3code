@@ -1,0 +1,383 @@
+//! Thread discovery, peer messaging, child delegation, and interactive secret MCP tools.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::engine::Engine;
+
+/// Default user wait timeout for `request_secret`.
+const SECRET_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(super) fn operation_for(name: &str) -> Option<&'static str> {
+    match name {
+        "thread_list" => Some("mcp.thread.list"),
+        "thread_search" => Some("mcp.thread.search"),
+        "thread_read" => Some("mcp.thread.read"),
+        "thread_send" => Some("mcp.thread.send"),
+        "thread_set_title" => Some("mcp.thread.title"),
+        "delegate_task" => Some("mcp.delegate"),
+        "task_status" => Some("mcp.task.status"),
+        "task_cancel" => Some("mcp.task.cancel"),
+        "request_secret" => Some("mcp.secret.request"),
+        _ => None,
+    }
+}
+
+pub(super) async fn dispatch(
+    e: &Engine,
+    caller_thread: &str,
+    name: &str,
+    args: Value,
+) -> Option<Result<Value, String>> {
+    match name {
+        "thread_list" => Some(dispatch_thread_list(e, caller_thread, args)),
+        "thread_search" => Some(dispatch_thread_search(e, caller_thread, args)),
+        "thread_read" => Some(dispatch_thread_read(e, caller_thread, args)),
+        "thread_send" => Some(dispatch_thread_send(e, caller_thread, args).await),
+        "thread_set_title" => Some(dispatch_thread_set_title(e, caller_thread, args)),
+        "delegate_task" => Some(dispatch_delegate_task(e, caller_thread, args).await),
+        "task_status" => Some(dispatch_task_status(e, caller_thread, args)),
+        "task_cancel" => Some(dispatch_task_cancel(e, caller_thread, args).await),
+        "request_secret" => Some(dispatch_request_secret(e, caller_thread, args).await),
+        _ => None,
+    }
+}
+
+fn dispatch_thread_list(e: &Engine, caller_thread: &str, args: Value) -> Result<Value, String> {
+    let project_id = args["project_id"].as_str();
+    let parent_thread_id = args["parent_thread_id"].as_str();
+    let include_archived = args["include_archived"].as_bool().unwrap_or(false);
+    let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+    let threads = e
+        .list_threads_in_domain(
+            caller_thread,
+            project_id,
+            parent_thread_id,
+            include_archived,
+            limit,
+        )
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "threads": threads }))
+}
+
+fn dispatch_thread_search(e: &Engine, caller_thread: &str, args: Value) -> Result<Value, String> {
+    let query = args["query"].as_str().unwrap_or("");
+    let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+    let hits = e
+        .search_threads_in_domain(caller_thread, query, limit)
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "threads": hits }))
+}
+
+fn dispatch_thread_read(e: &Engine, caller_thread: &str, args: Value) -> Result<Value, String> {
+    let target = args["thread_id"].as_str().unwrap_or(caller_thread);
+    let limit = args["limit"].as_u64().map(|n| n as usize);
+    let view = args["view"].as_str().unwrap_or("raw");
+    let mut detail = e
+        .read_thread_for_agent(caller_thread, target)
+        .map_err(|err| err.to_string())?;
+    match view {
+        "raw" => {
+            if let Some(lim) = limit
+                && detail.items.len() > lim
+            {
+                let start = detail.items.len() - lim;
+                detail.items.drain(..start);
+            }
+            serde_json::to_value(detail).map_err(|err| err.to_string())
+        }
+        "messages" | "activity" => {
+            let include_tools = view == "activity";
+            let mut entries: Vec<Value> = detail
+                .items
+                .iter()
+                .filter(|i| match i.kind {
+                    nc_protocol::ItemKind::UserText | nc_protocol::ItemKind::AssistantText => true,
+                    nc_protocol::ItemKind::ToolCall => include_tools,
+                    nc_protocol::ItemKind::Thinking => false,
+                })
+                .map(|i| match i.kind {
+                    nc_protocol::ItemKind::UserText => json!({
+                        "id": i.id,
+                        "turn_id": i.turn_id,
+                        "kind": "user",
+                        "sender": i.sender,
+                        "text": i.text,
+                    }),
+                    nc_protocol::ItemKind::AssistantText => json!({
+                        "id": i.id,
+                        "turn_id": i.turn_id,
+                        "kind": "assistant",
+                        "text": i.text,
+                    }),
+                    nc_protocol::ItemKind::ToolCall => json!({
+                        "id": i.id,
+                        "turn_id": i.turn_id,
+                        "kind": "tool",
+                        "tool": i.tool.as_ref().map(|t| &t.name),
+                        "is_error": i.is_error,
+                    }),
+                    nc_protocol::ItemKind::Thinking => Value::Null,
+                })
+                .collect();
+            if let Some(lim) = limit
+                && entries.len() > lim
+            {
+                let start = entries.len() - lim;
+                entries.drain(..start);
+            }
+            Ok(json!({
+                "thread": {
+                    "id": detail.thread.id,
+                    "title": detail.thread.title,
+                    "status": detail.thread.status,
+                    "permission_mode": detail.thread.permission_mode,
+                    "parent_thread_id": detail.thread.parent_thread_id,
+                    "pending_requests": detail.thread.pending_requests,
+                },
+                "view": view,
+                "items": entries,
+            }))
+        }
+        other => Err(format!(
+            "unsupported thread_read view {other:?} (expected messages, activity, or raw)"
+        )),
+    }
+}
+
+async fn dispatch_thread_send(
+    e: &Engine,
+    caller_thread: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let target = args["thread_id"]
+        .as_str()
+        .ok_or_else(|| "missing thread_id".to_owned())?;
+    let message = args["message"]
+        .as_str()
+        .ok_or_else(|| "missing message".to_owned())?;
+    let mode = args["mode"].as_str().unwrap_or("auto");
+    let client_request_id = args["client_request_id"].as_str();
+    let receipt = match args.get("notify_on_completion") {
+        Some(Value::Bool(true)) if mode == "queue" => e.queue_review(
+            caller_thread,
+            target,
+            message,
+            client_request_id.unwrap_or_default(),
+        ),
+        Some(Value::Bool(true)) => {
+            return Err("notify_on_completion requires queue mode".into());
+        }
+        None | Some(Value::Bool(false)) => {
+            e.send_to_thread(caller_thread, target, message, mode, client_request_id)
+                .await
+        }
+        _ => return Err("notify_on_completion must be boolean".into()),
+    }
+    .map_err(|err| err.to_string())?;
+    serde_json::to_value(receipt).map_err(|err| err.to_string())
+}
+
+fn dispatch_thread_set_title(
+    e: &Engine,
+    caller_thread: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let title = args["title"]
+        .as_str()
+        .ok_or_else(|| "missing title".to_owned())?;
+    e.rename_thread(caller_thread, title)
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "thread_id": caller_thread, "title": title.trim() }))
+}
+
+async fn dispatch_delegate_task(
+    e: &Engine,
+    caller_thread: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let task = args["task"]
+        .as_str()
+        .ok_or_else(|| "missing task".to_owned())?;
+    let req = crate::engine::agent_tools::DelegateRequest {
+        task,
+        title: args["title"].as_str(),
+        worktree: args["worktree"].as_bool().unwrap_or(false),
+        permission_mode: args["permission_mode"].as_str(),
+        provider: args["provider"].as_str(),
+        account_id: args["account_id"].as_str(),
+        model: args["model"].as_str(),
+    };
+    let (thread_id, turn_id) = e
+        .delegate_child_thread_with(caller_thread, req)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "thread_id": thread_id, "turn_id": turn_id }))
+}
+
+fn dispatch_task_status(e: &Engine, caller_thread: &str, args: Value) -> Result<Value, String> {
+    let target = args["thread_id"]
+        .as_str()
+        .ok_or_else(|| "missing thread_id".to_owned())?;
+    let status = e
+        .task_status(caller_thread, target)
+        .map_err(|err| err.to_string())?;
+    serde_json::to_value(status).map_err(|err| err.to_string())
+}
+
+async fn dispatch_task_cancel(
+    e: &Engine,
+    caller_thread: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let target = args["thread_id"]
+        .as_str()
+        .ok_or_else(|| "missing thread_id".to_owned())?;
+    let cancelled = e
+        .cancel_child_task(caller_thread, target)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "thread_id": target, "cancelled": cancelled }))
+}
+
+async fn dispatch_request_secret(
+    e: &Engine,
+    caller_thread: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let secret_name = args["name"]
+        .as_str()
+        .ok_or_else(|| "missing name".to_owned())?;
+    let prompt = args["prompt"]
+        .as_str()
+        .ok_or_else(|| "missing prompt".to_owned())?;
+    let timeout = args["timeout_secs"]
+        .as_u64()
+        .map(|s| Duration::from_secs(s.clamp(1, 600)))
+        .unwrap_or(SECRET_TIMEOUT);
+    let secret = e
+        .request_secret(caller_thread, secret_name, prompt, timeout)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "name": secret_name, "secret": secret }))
+}
+
+pub(super) fn definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "thread_list",
+            "description": "List threads within the current authorization domain (optionally filtered by project_id or parent_thread_id).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "parent_thread_id": { "type": "string" },
+                    "include_archived": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            }
+        }),
+        json!({
+            "name": "thread_search",
+            "description": "Search threads within the current authorization domain by title or message text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                }
+            }
+        }),
+        json!({
+            "name": "thread_read",
+            "description": "Read a thread's turns and recent items (restricted to the current authorization domain). Use view='messages' or 'activity' for compact summaries, or 'raw' for full ThreadDetail.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" },
+                    "view": { "type": "string", "enum": ["messages", "activity", "raw"] },
+                    "limit": { "type": "integer", "minimum": 1 }
+                }
+            }
+        }),
+        json!({
+            "name": "thread_send",
+            "description": "Send a server-stamped peer message to another thread within the same domain, directory reach, and permission bounds. Reuse client_request_id for retries. The receipt confirms durable intake, not provider execution. Check thread_read for the outcome.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" },
+                    "message": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["auto", "queue", "steer"] },
+                    "client_request_id": { "type": "string" },
+                    "notify_on_completion": {"type":"boolean","description":"For an existing peer, use queue mode and a fresh client_request_id to receive one server-stamped result for this turn. Requires read and send. Linked children already notify their parent."}
+                },
+                "required": ["thread_id", "message"]
+            }
+        }),
+        json!({
+            "name": "thread_set_title",
+            "description": "Set the current thread's title.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" }
+                },
+                "required": ["title"]
+            }
+        }),
+        json!({
+            "name": "delegate_task",
+            "description": "Start a linked child thread in the same project and authorization domain (optionally on another provider/account/model) with a permission mode that does not exceed the current thread's. Completion wakes the parent automatically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string" },
+                    "title": { "type": "string" },
+                    "worktree": { "type": "boolean" },
+                    "permission_mode": { "type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypassPermissions"] },
+                    "provider": { "type": "string" },
+                    "account_id": { "type": "string" },
+                    "model": { "type": "string" }
+                },
+                "required": ["task"]
+            }
+        }),
+        json!({
+            "name": "task_status",
+            "description": "Check compact status, turn count, pending approvals, and latest summary of a thread in the current authorization domain.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" }
+                },
+                "required": ["thread_id"]
+            }
+        }),
+        json!({
+            "name": "task_cancel",
+            "description": "Cancel a delegated child thread owned by the current thread (unqueues pending messages and interrupts any active turn).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" }
+                },
+                "required": ["thread_id"]
+            }
+        }),
+        json!({
+            "name": "request_secret",
+            "description": "Prompt the user interactively for a secret; delivered in memory without persisting to the event log.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
+                },
+                "required": ["name", "prompt"]
+            }
+        }),
+    ]
+}

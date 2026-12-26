@@ -54,6 +54,9 @@ pub struct Server {
     stop: tokio::sync::watch::Sender<bool>,
 }
 
+/// Default lifetime of a per-session MCP bridge Biscuit token before automatic rotation.
+pub const DEFAULT_AGENT_RUN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl Server {
     pub fn new(
         engine: Engine,
@@ -106,16 +109,26 @@ impl Server {
 
     /// Wire automatic per-session MCP bridge provisioning into [`Engine`]: every spawned agent
     /// session receives a short-lived thread-attenuated Biscuit token written to a `0600` file
-    /// under `<home>/mcp-runs/`, pointed at `mcp_addr`, and revoked + deleted when the session exits.
+    /// under `<home>/mcp-runs/<run-id>/creds.json`, pointed at `mcp_addr`, renewed automatically
+    /// while the session and its authorization remain active, and revoked + deleted on exit.
     pub fn attach_mcp_bridge(self: &Arc<Self>, mcp_addr: SocketAddr, bridge_exe: PathBuf) {
-        // Sweep any stale credential files left behind by an unclean previous shutdown.
+        self.attach_mcp_bridge_with_ttl(mcp_addr, bridge_exe, DEFAULT_AGENT_RUN_TTL);
+    }
+
+    /// Like [`Server::attach_mcp_bridge`], with a custom per-token TTL (used by tests to verify
+    /// live credential rotation and revocation without waiting 24 hours).
+    pub fn attach_mcp_bridge_with_ttl(
+        self: &Arc<Self>,
+        mcp_addr: SocketAddr,
+        bridge_exe: PathBuf,
+        ttl: Duration,
+    ) {
+        // Sweep any stale credential files or run directories left behind by an unclean shutdown.
         let dir = self.engine.home().join("mcp-runs");
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|ext| ext == "shell")
-                    && entry.file_type().is_ok_and(|t| t.is_dir())
-                {
-                    crate::devshell::remove_startup(&entry.path());
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = std::fs::remove_dir_all(entry.path());
                 } else {
                     let _ = std::fs::remove_file(entry.path());
                 }
@@ -125,6 +138,7 @@ impl Server {
             server: Arc::downgrade(self),
             mcp_addr,
             bridge_exe,
+            ttl: ttl.max(Duration::from_millis(200)),
         });
         self.engine.set_mcp_factory(factory);
     }
@@ -134,6 +148,146 @@ struct ServerMcpFactory {
     server: Weak<Server>,
     mcp_addr: SocketAddr,
     bridge_exe: PathBuf,
+    ttl: Duration,
+}
+
+struct McpRunState {
+    closed: bool,
+    expires_at: SystemTime,
+    /// Non-revoked tokens minted for this session: `(revocation_id, revoke_after)`.
+    /// `None` marks the currently active token; `Some(at)` marks a superseded token in its
+    /// brief overlap grace window.
+    active_tokens: Vec<(Vec<u8>, Option<SystemTime>)>,
+}
+
+struct McpRunRotator {
+    server: Weak<Server>,
+    mcp_addr: SocketAddr,
+    thread_id: String,
+    initial_domain: Option<String>,
+    run_dir: PathBuf,
+    creds_path: PathBuf,
+    tmp_path: PathBuf,
+    ttl: Duration,
+    renew_margin: Duration,
+    overlap_grace: Duration,
+    wake: Arc<tokio::sync::Notify>,
+    state: Mutex<McpRunState>,
+}
+
+impl McpRunRotator {
+    fn write_creds(&self, grant: &AgentRunGrant) -> Result<(), String> {
+        let creds = crate::mcp::BridgeCreds {
+            addr: self.mcp_addr.to_string(),
+            thread_id: self.thread_id.clone(),
+            token: grant.token.clone(),
+            key_hex: hex::encode(grant.key.to_bytes()),
+        };
+        let bytes = serde_json::to_vec(&creds).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&self.tmp_path);
+        write_private_file(&self.tmp_path, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&self.tmp_path, &self.creds_path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn revoke_due_locked(&self, st: &mut McpRunState, now: SystemTime) {
+        let server = self.server.upgrade();
+        st.active_tokens.retain(|(rev_id, revoke_after)| {
+            if revoke_after.is_some_and(|at| at <= now) {
+                if let Some(ref s) = server {
+                    s.revoke_agent_run(rev_id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn revoke_all_locked(&self, st: &mut McpRunState) {
+        st.closed = true;
+        if let Some(s) = self.server.upgrade() {
+            for (rev_id, _) in st.active_tokens.drain(..) {
+                s.revoke_agent_run(&rev_id);
+            }
+        } else {
+            st.active_tokens.clear();
+        }
+    }
+
+    /// Rotate credentials when within `renew_margin` of expiry (or already past expiry, e.g.
+    /// after host sleep), after re-verifying that the thread is still active in its original
+    /// authorization domain. Never extends revoked or changed authority.
+    fn refresh_if_needed(&self) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        if st.closed {
+            return Err("MCP session credentials already closed".into());
+        }
+        let now = SystemTime::now();
+        self.revoke_due_locked(&mut st, now);
+        if now + self.renew_margin < st.expires_at {
+            return Ok(());
+        }
+        let Some(server) = self.server.upgrade() else {
+            st.closed = true;
+            return Err("server shut down".into());
+        };
+        match server.engine.verify_active_thread_domain(&self.thread_id) {
+            Ok(current_domain) if current_domain == self.initial_domain => {}
+            Ok(_) => {
+                self.revoke_all_locked(&mut st);
+                return Err("thread authorization domain changed".into());
+            }
+            Err(e) => {
+                self.revoke_all_locked(&mut st);
+                return Err(format!("thread authority no longer valid: {e}"));
+            }
+        }
+        let grant = server
+            .mint_agent_run(&self.thread_id, self.ttl)
+            .map_err(|e| e.to_string())?;
+        self.write_creds(&grant)?;
+        let revoke_old_at = now + self.overlap_grace;
+        for (_, revoke_after) in &mut st.active_tokens {
+            if revoke_after.is_none() {
+                *revoke_after = Some(revoke_old_at);
+            }
+        }
+        st.active_tokens.push((grant.revocation_id, None));
+        st.expires_at = now + self.ttl;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// How long the background rotator should sleep before the next rotation or grace revocation.
+    /// Returns `None` once closed.
+    fn next_wake(&self) -> Option<Duration> {
+        let st = self.state.lock().unwrap();
+        if st.closed {
+            return None;
+        }
+        let now = SystemTime::now();
+        let mut earliest = st.expires_at.checked_sub(self.renew_margin).unwrap_or(now);
+        for (_, revoke_after) in &st.active_tokens {
+            if let Some(at) = *revoke_after
+                && at < earliest
+            {
+                earliest = at;
+            }
+        }
+        let wait = earliest.duration_since(now).unwrap_or(Duration::ZERO);
+        Some(wait.max(Duration::from_millis(10)))
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap();
+        self.revoke_all_locked(&mut st);
+        drop(st);
+        let _ = std::fs::remove_file(&self.tmp_path);
+        crate::devshell::remove_startup(&self.creds_path.with_extension("shell"));
+        let _ = std::fs::remove_file(&self.creds_path);
+        let _ = std::fs::remove_dir(&self.run_dir);
+    }
 }
 
 impl McpBridgeFactory for ServerMcpFactory {
@@ -142,27 +296,83 @@ impl McpBridgeFactory for ServerMcpFactory {
             .server
             .upgrade()
             .ok_or_else(|| "server shut down".to_owned())?;
-        let grant = server
-            .mint_agent_run(thread_id, Duration::from_secs(24 * 60 * 60))
+        let initial_domain = server
+            .engine
+            .verify_active_thread_domain(thread_id)
             .map_err(|e| e.to_string())?;
-        let dir = server.engine.home().join("mcp-runs");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let now = SystemTime::now();
+        let grant = server
+            .mint_agent_run(thread_id, self.ttl)
+            .map_err(|e| e.to_string())?;
+        let root_dir = server.engine.home().join("mcp-runs");
+        std::fs::create_dir_all(&root_dir).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o700));
         }
-        let creds_path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
-        let creds = crate::mcp::BridgeCreds {
-            addr: self.mcp_addr.to_string(),
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let run_dir = root_dir.join(&run_id);
+        std::fs::create_dir(&run_dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let creds_path = run_dir.join("creds.json");
+        let tmp_path = root_dir.join(format!("{run_id}.tmp"));
+        let renew_margin = self.ttl / 2;
+        let overlap_grace = (self.ttl / 4).min(Duration::from_secs(60));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let rotator = Arc::new(McpRunRotator {
+            server: self.server.clone(),
+            mcp_addr: self.mcp_addr,
             thread_id: thread_id.to_owned(),
-            token: grant.token,
-            key_hex: hex::encode(grant.key.to_bytes()),
-        };
-        let bytes = serde_json::to_vec(&creds).map_err(|e| e.to_string())?;
-        let tmp = creds_path.with_extension("json.tmp");
-        write_private_file(&tmp, &bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &creds_path).map_err(|e| e.to_string())?;
+            initial_domain,
+            run_dir,
+            creds_path: creds_path.clone(),
+            tmp_path,
+            ttl: self.ttl,
+            renew_margin,
+            overlap_grace,
+            wake: wake.clone(),
+            state: Mutex::new(McpRunState {
+                closed: false,
+                expires_at: now + self.ttl,
+                active_tokens: vec![(grant.revocation_id.clone(), None)],
+            }),
+        });
+        if let Err(e) = rotator.write_creds(&grant) {
+            rotator.close();
+            return Err(e);
+        }
+
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let bg = Arc::downgrade(&rotator);
+            handle.spawn(async move {
+                loop {
+                    let Some(r) = bg.upgrade() else { break };
+                    let Some(wait) = r.next_wake() else { break };
+                    drop(r);
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = wake.notified() => {}
+                        _ = tokio::time::sleep(wait) => {
+                            let Some(r) = bg.upgrade() else { break };
+                            if let Err(e) = r.refresh_if_needed() {
+                                tracing::debug!(thread = %r.thread_id, error = %e, "MCP credential background renewal stopped");
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         let server_cfg = nc_agent::McpServerConfig {
             name: "nix3code".into(),
@@ -173,15 +383,17 @@ impl McpBridgeFactory for ServerMcpFactory {
                 creds_path.to_string_lossy().into_owned(),
             )],
         };
-        let weak = self.server.clone();
-        let rev_id = grant.revocation_id;
-        Ok(McpSessionGuard::new(server_cfg, move || {
-            if let Some(s) = weak.upgrade() {
-                s.revoke_agent_run(&rev_id);
-            }
-            crate::devshell::remove_startup(&creds_path.with_extension("shell"));
-            let _ = std::fs::remove_file(&creds_path);
-        }))
+        let renew_rotator = rotator.clone();
+        let renew_fn: crate::engine::McpRenewFn =
+            Arc::new(move || renew_rotator.refresh_if_needed());
+        Ok(McpSessionGuard::with_renew(
+            server_cfg,
+            renew_fn,
+            move || {
+                let _ = stop_tx.send(true);
+                rotator.close();
+            },
+        ))
     }
 }
 

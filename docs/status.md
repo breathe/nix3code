@@ -67,7 +67,10 @@ shrink to nothing.
   (`auto` / `queue` / `steer`, `client_request_id` idempotency, domain/reach subset +
   fail-closed cross-provider mode bounds, hop/budget caps), linked cross-provider
   `delegate_task` with durable completion wakeup, `task_status`, `task_cancel`,
-  `thread_set_title`, and in-memory `request_secret`. Still missing: HTML/browser previews,
+  `thread_set_title`, and in-memory `request_secret`. Per-session MCP bridge credentials
+  rotate automatically before expiry (and synchronously on reused turns after host sleep)
+  within a per-run read-only directory, revoking superseded tokens and failing closed when
+  thread authority is archived or changes domain. Still missing: HTML/browser previews,
   scheduled tasks, and usage meters.
   The server commits send receipts with intake, removes a queued message when its turn
   commits, and queues an eligible parent notice when the child finishes. Provider

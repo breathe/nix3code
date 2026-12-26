@@ -2248,3 +2248,291 @@ async fn requested_plan_review_returns_once_without_granting_reverse_send() {
     assert!(e.queue_review(&peer, &primary, "reverse", "r2").is_err());
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_bridge_renews_expiring_credentials_revokes_old_tokens_and_refuses_revoked_authority() {
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("nc-mcp-renew-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let proj = dir.join("repo");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let fake = Fake::default();
+    let captured_mcp: Arc<Mutex<Vec<nc_agent::McpServerConfig>>> = Arc::default();
+    struct CapturingLauncher {
+        fake: Fake,
+        captured: Arc<Mutex<Vec<nc_agent::McpServerConfig>>>,
+    }
+    impl Launcher for CapturingLauncher {
+        fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
+            *self.captured.lock().unwrap() = cfg.mcp_servers.clone();
+            Ok(self.fake.launch(&cfg.start))
+        }
+    }
+
+    let engine = Engine::open(
+        Config {
+            home: dir.join("home"),
+            claude: "/nix/store/fake/bin/claude".into(),
+            git: nc_server::testkit::git(),
+            env: vec![],
+            permission_mode: "default".into(),
+            interrupt_grace: Duration::from_millis(200),
+        },
+        Arc::new(CapturingLauncher {
+            fake: fake.clone(),
+            captured: captured_mcp.clone(),
+        }),
+    )
+    .unwrap();
+    engine.recover().await.unwrap();
+
+    let authority = Authority::generate();
+    let verifier = Verifier::new(authority.public(), unix_now() - 5);
+    let identify: Arc<dyn Identify> = Arc::new(StaticPeer(Mutex::new(Peer {
+        node: "linux.example.ts.net.".into(),
+        user: None,
+        tags: vec!["tag:server".into()],
+    })));
+    let server = Arc::new(Server::new(
+        engine,
+        authority,
+        verifier,
+        OWNER.into(),
+        identify,
+    ));
+
+    let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr = mcp_listener.local_addr().unwrap();
+    let srv_bg = server.clone();
+    tokio::spawn(async move {
+        let _ = listener::serve_mcp(mcp_listener, srv_bg).await;
+    });
+
+    // Short 2-second TTL so rotation, grace revocation, and authority refusal run quickly.
+    server.attach_mcp_bridge_with_ttl(mcp_addr, nix3code_bin(), Duration::from_secs(2));
+
+    let dom_id = server
+        .engine
+        .set_domain(None, "oss", &[proj.to_string_lossy().into_owned()], &[])
+        .unwrap();
+    let other_dir = dir.join("other-domain");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_dom_id = server
+        .engine
+        .set_domain(
+            None,
+            "work",
+            &[other_dir.to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+
+    let pid = server.engine.add_project(&proj, "repo").unwrap();
+    let acc = server
+        .engine
+        .add_account_for("claude", "personal", None)
+        .unwrap();
+    server.engine.assign_account(&acc, Some(&dom_id)).unwrap();
+    let tid = server
+        .engine
+        .create_thread(&pid, &acc, "Long-lived thread", "haiku")
+        .unwrap();
+
+    fake.script(vec![Step::Text("turn 1 ok".into())]);
+    server.engine.send(&tid, "turn 1").await.unwrap();
+
+    let srv = captured_mcp.lock().unwrap()[0].clone();
+    let creds_path = PathBuf::from(
+        srv.env
+            .iter()
+            .find(|(k, _)| k == nc_server::mcp::BRIDGE_CREDS_ENV)
+            .map(|(_, v)| v.clone())
+            .expect("NIX3CODE_MCP_CREDS set"),
+    );
+    let run_dir = creds_path.parent().unwrap().to_path_buf();
+    assert_eq!(
+        run_dir.parent().and_then(|p| p.file_name()),
+        Some(std::ffi::OsStr::new("mcp-runs")),
+        "credentials must live inside a per-run directory under mcp-runs"
+    );
+
+    let initial_creds: nc_server::mcp::BridgeCreds =
+        serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
+
+    // Start ONE long-lived stdio bridge process that stays open across multiple token rotations.
+    let mut cmd = tokio::process::Command::new(&srv.command);
+    cmd.args(&srv.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    for (k, v) in &srv.env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    // 1. Call succeeds with the initial credentials.
+    let call1 = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "thread_set_title",
+            "arguments": { "title": "Title before rotation" }
+        }
+    });
+    stdin
+        .write_all(format!("{call1}\n").as_bytes())
+        .await
+        .unwrap();
+    let r1: Value = serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(r1["result"]["isError"], false);
+
+    // 2. Wait past the initial 2s TTL so background renewal rotates creds.json AND revokes token 1.
+    let rot_deadline = Instant::now() + Duration::from_secs(5);
+    let mut rotated_creds = initial_creds.clone();
+    while rotated_creds.token == initial_creds.token {
+        assert!(
+            Instant::now() < rot_deadline,
+            "credentials did not rotate before deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(bytes) = std::fs::read(&creds_path)
+            && let Ok(parsed) = serde_json::from_slice::<nc_server::mcp::BridgeCreds>(&bytes)
+        {
+            rotated_creds = parsed;
+        }
+    }
+    assert_ne!(rotated_creds.token, initial_creds.token);
+    assert_ne!(rotated_creds.key_hex, initial_creds.key_hex);
+
+    // Wait past the initial token's overlap grace / TTL and confirm the old token is rejected.
+    let old_key = FileKey::from_bytes(&hex::decode(&initial_creds.key_hex).unwrap()).unwrap();
+    let revoke_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (st, _) = post_mcp(
+            mcp_addr,
+            &old_key,
+            &initial_creds.token,
+            &tid,
+            json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        if st == StatusCode::UNAUTHORIZED {
+            break;
+        }
+        assert!(
+            Instant::now() < revoke_deadline,
+            "superseded token was not revoked/expired in time"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 3. The SAME already-running stdio bridge process picks up the rotated credentials cleanly.
+    let call2 = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "thread_set_title",
+            "arguments": { "title": "Title after rotation" }
+        }
+    });
+    stdin
+        .write_all(format!("{call2}\n").as_bytes())
+        .await
+        .unwrap();
+    let r2: Value = serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(r2["result"]["isError"], false);
+    assert_eq!(
+        server.engine.thread(&tid).unwrap().unwrap().thread.title,
+        "Title after rotation"
+    );
+
+    // 4. Reusing the idle session on a later turn also succeeds cleanly without losing the bridge.
+    let turn_deadline = Instant::now() + Duration::from_secs(5);
+    while server
+        .engine
+        .thread(&tid)
+        .unwrap()
+        .unwrap()
+        .thread
+        .active_turn_id
+        .is_some()
+    {
+        assert!(Instant::now() < turn_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fake.script(vec![Step::Text("turn 2 ok".into())]);
+    server.engine.send(&tid, "next day turn").await.unwrap();
+    let turn2_deadline = Instant::now() + Duration::from_secs(5);
+    while server
+        .engine
+        .thread(&tid)
+        .unwrap()
+        .unwrap()
+        .thread
+        .active_turn_id
+        .is_some()
+    {
+        assert!(Instant::now() < turn2_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 5. Revoke authority by moving the account to another domain: renewal must NOT extend
+    // authority, and existing tokens for the session must become unauthorized.
+    server
+        .engine
+        .assign_account(&acc, Some(&other_dom_id))
+        .unwrap();
+    let deny_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let probe = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": {}
+        });
+        stdin
+            .write_all(format!("{probe}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply: Value =
+            serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+        if reply.get("error").is_some() {
+            let msg = reply["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("401"),
+                "expected 401 unauthorized after authority revocation, got: {msg}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deny_deadline,
+            "bridge kept working after account domain authority was revoked"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+
+    // 6. Archiving the thread cleans up the entire per-run directory.
+    server.engine.archive_thread(&tid, true).await.unwrap();
+    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+    while run_dir.exists() {
+        assert!(
+            Instant::now() < cleanup_deadline,
+            "per-run MCP credentials directory was not removed on session exit"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    server.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

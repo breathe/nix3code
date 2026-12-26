@@ -315,11 +315,16 @@ pub enum Push {
     },
 }
 
+/// On-demand synchronous renewal callback for a live session's MCP bridge credentials.
+pub type McpRenewFn = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
+
 /// RAII guard for one agent session's auto-wired local MCP bridge credentials (`0600` file
-/// and short-lived thread-attenuated Biscuit token). Dropping it revokes the token and removes
-/// the temporary credentials file.
+/// and short-lived thread-attenuated Biscuit token). Supports on-demand renewal (for example
+/// after host sleep) and background rotation; dropping it cancels renewal, revokes all tokens
+/// minted for the session, and removes the temporary credentials directory.
 pub struct McpSessionGuard {
     pub server: McpServerConfig,
+    renew: Option<McpRenewFn>,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -327,8 +332,25 @@ impl McpSessionGuard {
     pub fn new(server: McpServerConfig, on_drop: impl FnOnce() + Send + 'static) -> Self {
         Self {
             server,
+            renew: None,
             on_drop: Some(Box::new(on_drop)),
         }
+    }
+
+    pub fn with_renew(
+        server: McpServerConfig,
+        renew: McpRenewFn,
+        on_drop: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            server,
+            renew: Some(renew),
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+
+    pub fn renew_handle(&self) -> Option<McpRenewFn> {
+        self.renew.clone()
     }
 }
 
@@ -407,6 +429,8 @@ pub(super) struct Inner {
     pub(super) devshell: crate::devshell::DevShellResolver,
     /// DevShell declaration fingerprint active on each thread's live provider session.
     pub(super) session_devshell_fp: Mutex<HashMap<String, Option<String>>>,
+    /// On-demand MCP credential renewal handle for each thread's live provider session.
+    pub(super) session_mcp_renew: Mutex<HashMap<String, McpRenewFn>>,
     /// Optional test override for the host Provable `status.json` path.
     pub(crate) status_path_override: Mutex<Option<PathBuf>>,
     /// Optional server-pinned `bwrap` binary path on Linux for OS confinement.
@@ -479,6 +503,7 @@ impl Engine {
                 suppressed_wakeups: Mutex::default(),
                 devshell: crate::devshell::DevShellResolver::default(),
                 session_devshell_fp: Mutex::default(),
+                session_mcp_renew: Mutex::default(),
                 status_path_override: Mutex::default(),
                 bwrap: Mutex::default(),
                 confinement_mode: Mutex::new(ConfinementMode::Required),
@@ -522,6 +547,22 @@ impl Engine {
             }
         });
         Ok(engine)
+    }
+
+    /// Verify that `thread_id` still exists, is active (not archived), and still satisfies
+    /// its authorization domain constraints, returning its current domain id. Used before
+    /// renewing a live session's MCP bridge grant so revoked authority is never extended.
+    pub(crate) fn verify_active_thread_domain(&self, thread_id: &str) -> Result<Option<String>> {
+        let shell = self.execution_shell()?;
+        let thread = shell
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
+        if thread.archived {
+            return Err(Error::Invalid(format!("thread {thread_id} is archived")));
+        }
+        Ok(agent_tools::thread_domain_id(&shell, thread)?.map(str::to_owned))
     }
 
     /// Directory holding this server's state (`state.sqlite`, `mcp-runs/`, `worktrees/`, ...).
@@ -643,6 +684,7 @@ impl Engine {
             .map(|(_, s)| s)
             .collect();
         self.inner.session_devshell_fp.lock().unwrap().clear();
+        self.inner.session_mcp_renew.lock().unwrap().clear();
         for s in runs {
             s.close().await;
         }

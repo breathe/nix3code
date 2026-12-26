@@ -60,6 +60,11 @@ pub(super) async fn pump(
                             .lock()
                             .unwrap()
                             .remove(&thread_id);
+                        inner
+                            .session_mcp_renew
+                            .lock()
+                            .unwrap()
+                            .remove(&thread_id);
                         true
                     } else {
                         false
