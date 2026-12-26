@@ -154,13 +154,14 @@ impl Engine {
                 cargo_target_dir.to_string_lossy().into_owned(),
             ));
         }
+        let expected_domain = domain.map(|d| d.id.as_str());
         let mcp_guard =
             {
                 let factory = self.inner.mcp_factory.lock().unwrap().clone();
                 match factory {
-                    Some(f) => Some(f.mint_for_thread(&thread.id).map_err(|e| {
-                        Error::Provider(format!("mint MCP bridge credentials: {e}"))
-                    })?),
+                    Some(f) => Some(f.mint_for_thread(&thread.id, expected_domain).map_err(
+                        |e| Error::Provider(format!("mint MCP bridge credentials: {e}")),
+                    )?),
                     None => None,
                 }
             };

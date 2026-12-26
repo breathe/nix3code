@@ -115,6 +115,35 @@ impl Server {
     }
 
     /// Mint an ephemeral P-256 key and a short-lived Biscuit token attenuated to
+    /// `AGENT_OPERATIONS` and `thread_id`, verifying the thread still belongs to
+    /// `expected_domain` and pinning the grant to that exact domain.
+    pub(crate) fn mint_agent_run_in_domain(
+        &self,
+        thread_id: &str,
+        expected_domain: Option<&str>,
+        ttl: Duration,
+    ) -> Result<AgentRunGrant, Refusal> {
+        let current_domain = self
+            .engine
+            .verify_active_thread_domain(thread_id)
+            .map_err(|e| Refusal::Denied(e.to_string()))?;
+        if current_domain.as_deref() != expected_domain {
+            return Err(Refusal::Denied(
+                "thread authorization domain changed during session startup".into(),
+            ));
+        }
+        let grant = self.issue_unregistered_agent_run(thread_id, ttl)?;
+        self.active_runs.lock().unwrap().insert(
+            grant.revocation_id.clone(),
+            ActiveAgentRun {
+                thread_id: thread_id.to_owned(),
+                domain_id: current_domain,
+            },
+        );
+        Ok(grant)
+    }
+
+    /// Mint an ephemeral P-256 key and a short-lived Biscuit token attenuated to
     /// `AGENT_OPERATIONS` and `thread_id`, pinned to the thread's current authorization domain.
     pub fn mint_agent_run(&self, thread_id: &str, ttl: Duration) -> Result<AgentRunGrant, Refusal> {
         let domain_id = self
@@ -430,19 +459,20 @@ impl McpRunRotator {
 }
 
 impl McpBridgeFactory for ServerMcpFactory {
-    fn mint_for_thread(&self, thread_id: &str) -> Result<McpSessionGuard, String> {
+    fn mint_for_thread(
+        &self,
+        thread_id: &str,
+        expected_domain: Option<&str>,
+    ) -> Result<McpSessionGuard, String> {
         let server = self
             .server
             .upgrade()
             .ok_or_else(|| "server shut down".to_owned())?;
-        let initial_domain = server
-            .engine
-            .verify_active_thread_domain(thread_id)
-            .map_err(|e| e.to_string())?;
         let now = SystemTime::now();
         let grant = server
-            .mint_agent_run(thread_id, self.ttl)
+            .mint_agent_run_in_domain(thread_id, expected_domain, self.ttl)
             .map_err(|e| e.to_string())?;
+        let initial_domain = expected_domain.map(str::to_owned);
         let root_dir = server.engine.home().join("mcp-runs");
         std::fs::create_dir_all(&root_dir).map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -1527,6 +1557,16 @@ mod tests {
             "replacement must not activate once predecessor was revoked"
         );
         assert!(!server.is_agent_run_active(&candidate.revocation_id));
+
+        // 4. Minting with a stale/mismatched expected_domain is refused without activating a grant.
+        let active_before = server.active_runs.lock().unwrap().len();
+        let mismatch =
+            server.mint_agent_run_in_domain(&tid, Some("wrong-domain"), Duration::from_secs(60));
+        assert!(
+            mismatch.is_err(),
+            "stale session domain must be refused at mint time"
+        );
+        assert_eq!(server.active_runs.lock().unwrap().len(), active_before);
 
         rotator.close();
         assert!(server.active_runs.lock().unwrap().is_empty());

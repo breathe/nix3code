@@ -362,9 +362,14 @@ impl Drop for McpSessionGuard {
     }
 }
 
-/// Mints per-session local MCP bridge credentials for spawned agent processes.
+/// Mints per-session local MCP bridge credentials for spawned agent processes, verifying that
+/// the thread still belongs to `expected_domain` (captured when the session environment was built).
 pub trait McpBridgeFactory: Send + Sync + 'static {
-    fn mint_for_thread(&self, thread_id: &str) -> std::result::Result<McpSessionGuard, String>;
+    fn mint_for_thread(
+        &self,
+        thread_id: &str,
+        expected_domain: Option<&str>,
+    ) -> std::result::Result<McpSessionGuard, String>;
 }
 
 #[derive(Clone)]

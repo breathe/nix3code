@@ -66,7 +66,11 @@ fn rpc_error_frame(id: Value, message: String) -> Vec<u8> {
 /// frame to emit (if any). Preserves request `id`s on empty or non-200 HTTP errors and never
 /// emits unsolicited replies for JSON-RPC notifications.
 fn response_frame(body: &[u8], result: Result<(StatusCode, Bytes), String>) -> Option<Vec<u8>> {
-    let reply_id = classify_rpc_id(body);
+    let RpcReplyId::Reply(id) = classify_rpc_id(body) else {
+        // JSON-RPC 2.0 notifications (absent "id") never receive a reply, even if the server
+        // returned a non-empty HTTP 200 JSON-RPC error or non-200 HTTP status.
+        return None;
+    };
     match result {
         Ok((StatusCode::ACCEPTED, _)) => None,
         Ok((StatusCode::OK, resp_bytes)) => {
@@ -76,25 +80,19 @@ fn response_frame(body: &[u8], result: Result<(StatusCode, Bytes), String>) -> O
                 Some(resp_bytes.to_vec())
             }
         }
-        Ok((status, resp_bytes)) => match reply_id {
-            RpcReplyId::Notification => None,
-            RpcReplyId::Reply(id) => {
-                let msg = String::from_utf8_lossy(&resp_bytes);
-                let detail = if msg.trim().is_empty() {
-                    format!("HTTP {status}")
-                } else {
-                    format!("HTTP {status}: {msg}")
-                };
-                Some(rpc_error_frame(id, detail))
-            }
-        },
-        Err(err) => match reply_id {
-            RpcReplyId::Notification => None,
-            RpcReplyId::Reply(id) => Some(rpc_error_frame(
-                id,
-                format!("bridge transport error: {err}"),
-            )),
-        },
+        Ok((status, resp_bytes)) => {
+            let msg = String::from_utf8_lossy(&resp_bytes);
+            let detail = if msg.trim().is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {msg}")
+            };
+            Some(rpc_error_frame(id, detail))
+        }
+        Err(err) => Some(rpc_error_frame(
+            id,
+            format!("bridge transport error: {err}"),
+        )),
     }
 }
 
@@ -322,7 +320,21 @@ mod tests {
             );
         }
 
-        // Notifications (absent "id") must never receive unsolicited replies on errors.
+        // Notifications (absent "id") must never receive unsolicited replies, even on non-empty
+        // HTTP 200 JSON-RPC errors (e.g. unsupported `notifications/cancelled`), HTTP 401/500, or
+        // transport errors.
+        assert!(
+            response_frame(
+                notif,
+                Ok((
+                    StatusCode::OK,
+                    Bytes::from_static(
+                        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"unknown method"}}"#
+                    )
+                ))
+            )
+            .is_none()
+        );
         assert!(
             response_frame(
                 notif,
