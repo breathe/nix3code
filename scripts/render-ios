@@ -12,6 +12,7 @@ cd "$(dirname "$0")/.."
 
 out=apple/build/renders
 work=$(mktemp -d)
+export NIX3CODE_FIXTURE_LABEL=$(uuidgen)
 port=7397
 bundle=dev.nix3code.app
 sim=nix3code-render
@@ -57,7 +58,7 @@ shot() {
   local name=$1 screen=$2 dark=${3:-}
   xcrun simctl ui "$udid" appearance "${dark:-light}" >/dev/null
   xcrun simctl terminate "$udid" $bundle 2>/dev/null || true
-  SIMCTL_CHILD_NIX3CODE_AUTO_ENROLL="127.0.0.1:$port,127.0.0.1:$((port - 1))" \
+  SIMCTL_CHILD_NIX3CODE_FIXTURE_LABEL="$NIX3CODE_FIXTURE_LABEL" SIMCTL_CHILD_NIX3CODE_AUTO_ENROLL="127.0.0.1:$port,127.0.0.1:$((port - 1))" \
     SIMCTL_CHILD_NIX3CODE_OPEN="$([ "$screen" = list ] || echo "$screen")" \
     xcrun simctl launch "$udid" $bundle >/dev/null
   sleep 5

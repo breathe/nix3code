@@ -59,7 +59,7 @@ final class AppModel {
             // Test runs enroll with fixture servers that approve by themselves.
             let known = Set(hosts.map(\.address))
             for server in (env["NIX3CODE_AUTO_ENROLL"] ?? "").split(separator: ",").map(String.init) where !known.contains(server) {
-                enroll(server: server, label: "test")
+                if let label = env["NIX3CODE_FIXTURE_LABEL"] { enroll(server: server, label: label) }
             }
         } catch {
             core = nil

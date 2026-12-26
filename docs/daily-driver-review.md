@@ -179,3 +179,22 @@ approved only the expected probe commands.
 Direct exec, shells that skip startup files,
 and harnesses that strip startup variables or restore a snapshot can miss this
 boundary. A wrapper that prepends text can also hide the repair marker.
+
+### Checking a provider upgrade
+
+Run `provable shell -- scripts/test-shell-refresh local` to exercise the
+authenticated bridge with Bash, the pinned Nix inputs and real Provable in
+a disposable checkout. Only the agent is simulated. Two deliberately broken
+declarations should produce diagnostics and exit 125. The test checks the
+order of successful commands and failed evaluations independently of model
+output, including a first repair that leaves the declaration broken.
+
+Replace `local` with `claude`, `codex` or `antigravity` in an interactive
+terminal to test a pinned CLI under required confinement. Each run needs a
+fresh sign-in and uses one model turn. The script removes its temporary home
+on exit. It does not revoke the provider session. A model that skips a step
+or requests an unexpected approval can fail the trial.
+
+Set `NIX3CODE_TEST_REFRESH=1` when running a provider's `nix/agents/*/update`
+to run its live trial after the manifest changes. A failure leaves the updated
+manifest available for inspection. The default update path stays noninteractive.

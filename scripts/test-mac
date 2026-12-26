@@ -13,6 +13,7 @@ cd "$(dirname "$0")/.."
 
 shots="$PWD/apple/build/renders/mac-walk"
 work=$(mktemp -d)
+export NIX3CODE_FIXTURE_LABEL=$(uuidgen)
 port=7393
 rm -rf "$shots" && mkdir -p "$shots"
 
@@ -37,7 +38,7 @@ for log in server.log server2.log; do
 done
 
 cd apple
-TEST_RUNNER_NIX3CODE_SERVERS="127.0.0.1:$port,127.0.0.1:$((port - 1))" TEST_RUNNER_NIX3CODE_SHOTS="$shots" \
+TEST_RUNNER_NIX3CODE_FIXTURE_LABEL="$NIX3CODE_FIXTURE_LABEL" TEST_RUNNER_NIX3CODE_SERVERS="127.0.0.1:$port,127.0.0.1:$((port - 1))" TEST_RUNNER_NIX3CODE_SHOTS="$shots" \
   TEST_RUNNER_NIX3CODE_APP_DATA="$work/app" \
   xcodebuild test -project Nix3Code.xcodeproj -scheme Nix3Code -configuration Debug \
   -destination 'platform=macOS,arch=arm64' -derivedDataPath DerivedData -only-testing:Nix3CodeUITests 2>&1 \

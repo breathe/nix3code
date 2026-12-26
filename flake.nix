@@ -293,6 +293,54 @@
             outputs = "OUT";
             timeout = 1800;
           };
+          # Optional UI checks have no admission consumers. Run fresh because the
+          # host's Xcode and simulator runtime are outside the source key.
+          login-build = provable.lib.check {
+            inputs = source;
+            host = true;
+            always = true;
+            on.named = true;
+            cache = [ "CARGO_TARGET_DIR" ];
+            outputs = "OUT";
+            timeout = 1800;
+            command = [ (pkgs.writeShellScript "login-build" ''
+              set -euo pipefail
+              export PATH="${toolchainFor pkgs}/bin:$PATH"
+              ${everyCargo}
+              cargo build -p nc-server --example fixture ${offline}
+              cargo build -p nc-ffi --lib --target aarch64-apple-ios-sim ${offline}
+              lib="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/debug/libnc_ffi.a"
+              cargo run -p nc-ffi --features bindgen --bin uniffi-bindgen ${offline} -- \
+                generate --library "$lib" --language swift --out-dir "$TMPDIR/gen" >/dev/null
+              mkdir -p "$OUT/headers/nc_ffiFFI"
+              cp "$lib" "$CARGO_TARGET_DIR/debug/examples/fixture" "$TMPDIR/gen/nc_ffi.swift" "$OUT/"
+              cp "$TMPDIR/gen/nc_ffiFFI.h" "$OUT/headers/nc_ffiFFI/"
+              cp "$TMPDIR/gen/nc_ffiFFI.modulemap" "$OUT/headers/nc_ffiFFI/module.modulemap"
+            '') ];
+          };
+          ios-logins = provable.lib.check {
+            inputs = nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./apple/Nix3Code
+                ./apple/Nix3CodeUITests
+                ./apple/Nix3Code.xcodeproj/project.xcproj
+                ./scripts/test-ios
+                ./scripts/login-lock.sh
+              ];
+            };
+            consumes.LOGIN_BUILD = "login-build";
+            host = true;
+            always = true;
+            on.named = true;
+            exclusive = [ "xcodebuild" ];
+            timeout = 900;
+            notNow = 75;
+            command = [ (pkgs.writeShellScript "ios-logins" ''
+              export PATH="${pkgs.flock}/bin:${pkgs.jq}/bin:$PATH" NIX3CODE_GIT="${pkgs.gitMinimal}/bin/git"
+              exec ${pkgs.bash}/bin/bash scripts/test-ios logins
+            '') ];
+          };
           core-ios = provable.lib.check {
             command = [ coreIos ];
             inputs = source;
@@ -617,6 +665,7 @@
                 pkgs.sqlite
                 pkgs.nixfmt
               ]
+              ++ pkgs.lib.optionals isDarwin [ pkgs.flock pkgs.jq ]
               ++ builtins.attrValues (agents pkgs)
               ++ [ provable.packages.${pkgs.stdenv.hostPlatform.system}.provable ]
               ++ pkgs.lib.optionals isLinux (linuxLinker pkgs ++ [ pkgs.pkg-config ]);
@@ -630,6 +679,8 @@
               # shell is declared, so provable's shell hook can load it.
               PROVABLE_BINARY_CACHE = "s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache";
               NIX3CODE_DEV_SHELL = "1";
+              NIX3CODE_TEST_NIXPKGS = "${nixpkgs}";
+              NIX3CODE_TEST_SYSTEM = pkgs.stdenv.hostPlatform.system;
               # The pinned agents the dev server runs, by store path (never a PATH lookup).
               NIX3CODE_CLAUDE = "${(agents pkgs).claude}/bin/claude";
               NIX3CODE_AGY = "${(agents pkgs).antigravity}/bin/agy";

@@ -48,8 +48,22 @@ replacing an import. Never put provider tokens in Nix or server configuration.
 
 ## Testing the guide
 
-Run `provable shell -- scripts/test-ios logins` on a Mac with Xcode and an iOS
-simulator runtime. The script creates a temporary simulator and two local
-fixture servers. Each server has a separate profile and accepts a fake Claude
-code. XCTest checks that the next device changes and the reminder clears.
-The test does not contact a provider or exercise a real device approval.
+Run `provable shell -- provable prove ios-logins` on a Mac with Xcode and
+an available iOS runtime. This opt-in host check holds the `xcodebuild`
+lock. Both its build and test run fresh because the installed Xcode and
+runtime are outside the source key. It is excluded from main admission.
+For local iteration use `provable shell -- scripts/test-ios logins`.
+Both entry points also take a per-user file lock in the test process.
+If another guide test is active, the second exits with status 75. Wait for
+the first to finish and retry. Do not delete the lock file.
+
+The test uses a temporary simulator, two loopback fixtures on dynamic ports
+and a synthetic Claude code. Each fixture approves one enrollment matching
+the run's random label. This limits accidental enrollment. A process with
+access to the same user's environment could still read that label.
+
+XCTest must pass exactly once, visit both named hosts and clear the reminder.
+Each fixture must also have one sign-in marker. Only the test identifier,
+duration and outcome go to the test event channel. The test does not exercise
+a live provider or real device approval. See the [recovery trial](login-recovery.md)
+for limitations when the coordinator is killed.

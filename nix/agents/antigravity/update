@@ -30,3 +30,8 @@ jq -n \
   }' > manifest.json.new
 mv manifest.json.new manifest.json
 echo "agy $old -> $version"
+
+if [[ ${NIX3CODE_TEST_REFRESH:-0} == 1 ]]; then
+  cd ../../..
+  provable shell -- scripts/test-shell-refresh antigravity
+fi

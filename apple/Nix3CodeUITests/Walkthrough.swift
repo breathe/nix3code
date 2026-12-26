@@ -11,6 +11,7 @@ final class Walkthrough: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
         app.launchEnvironment["NIX3CODE_AUTO_ENROLL"] = env["NIX3CODE_SERVERS"] ?? ""
+        app.launchEnvironment["NIX3CODE_FIXTURE_LABEL"] = env["NIX3CODE_FIXTURE_LABEL"]
         // On the Mac, a scratch data directory: never the user's own enrollments.
         if let data = env["NIX3CODE_APP_DATA"] { app.launchEnvironment["NIX3CODE_APP_DATA"] = data }
         app.launch()
@@ -19,23 +20,26 @@ final class Walkthrough: XCTestCase {
     #if os(iOS)
     @MainActor
     func testGuidedLogins() throws {
-        try XCTSkipUnless(env["NIX3CODE_GUIDE_TEST"] == "1")
+        XCTAssertEqual(env["NIX3CODE_GUIDE_TEST"], "1")
         wait(button(containing: "Upgrade the kernel module build"), 40)
         let guide = app.buttons["login.guide"]
         wait(guide)
         guide.tap()
         let next = app.buttons["login.next"]
         wait(next)
-        let first = next.label
+        var remaining: Set<String> = ["macbook", "max-framework"]
         let field = app.secureTextFields["signin.code"]
         for _ in 0..<2 {
+            wait(next)
+            let target = try XCTUnwrap(remaining.first { next.label.hasSuffix(" on " + $0) })
+            remaining.remove(target)
             next.tap()
             wait(field)
             field.tap()
             field.typeText("good-code")
             app.buttons["signin.finish"].tap()
             gone(field)
-            if next.waitForExistence(timeout: 1) { XCTAssertNotEqual(first, next.label) }
+            wait(app.staticTexts["Signed in to Claude (guided) on \(target)."])
         }
         wait(app.staticTexts["No more sign-ins are waiting on connected devices."])
         app.buttons["Done"].tap()

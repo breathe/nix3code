@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Run via provable shell. "local" exercises the bridge without a paid model.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case ${1:-} in
+  local) ;;
+  claude|codex|antigravity) [[ -t 0 ]] || { echo "Interactive login required" >&2; exit 1; } ;;
+  *) echo "Usage: $0 local|claude|codex|antigravity" >&2; exit 2 ;;
+esac
+: "${NIX3CODE_PROVABLE:?run inside provable shell}"
+cargo build -q -p nc-server --bin nix3code --example shell_refresh
+trial=$(mktemp -d)
+trap 'rm -rf "$trial"' EXIT
+repo=$trial/repo
+mkdir "$repo"
+cat > "$repo/flake.nix" <<NIX
+{
+  inputs.nixpkgs.url = "path:$NIX3CODE_TEST_NIXPKGS";
+  outputs = { self, nixpkgs }: {
+    devShells.$NIX3CODE_TEST_SYSTEM.default =
+      nixpkgs.legacyPackages.$NIX3CODE_TEST_SYSTEM.mkShellNoCC (import ./vars.nix);
+  };
+}
+NIX
+echo '{ NC_STAGE = "one"; }' > "$repo/vars.nix"
+cat > "$repo/probe" <<'PROBE'
+#!/bin/sh
+set -eu
+echo "$1 $NC_STAGE" >> observed
+case "$1" in
+  update) echo '{ NC_STAGE = "two"; }' > vars.nix ;;
+  break) echo '{ broken' > vars.nix ;;
+  partial) echo '{ stillbroken' > vars.nix ;;
+  repair) echo '{ NC_STAGE = "three"; }' > vars.nix ;;
+esac
+PROBE
+chmod 700 "$repo/probe"
+git -C "$repo" init -q
+git -C "$repo" add flake.nix vars.nix probe
+(cd "$repo" && nix flake lock)
+git -C "$repo" add flake.lock
+# Record failed evaluations independently of the model's report. A skipped
+# command must not count as a blocked one.
+cat > "$trial/evaluate" <<EVAL
+#!/bin/sh
+"$NIX3CODE_PROVABLE" "\$@" && exit 0
+cat vars.nix >> observed
+exit 1
+EVAL
+chmod 700 "$trial/evaluate"
+"${CARGO_TARGET_DIR:-target}/debug/examples/shell_refresh" "$1" "$trial"
+diff -u - "$repo/observed" <<'EXPECTED'
+update one
+break two
+{ broken
+partial two
+{ stillbroken
+repair two
+verify three
+EXPECTED
+echo "$1 passed both refresh and repair cycles"

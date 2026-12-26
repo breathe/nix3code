@@ -8,3 +8,8 @@ old=$(sed -n 's/^ *"version": "\(.*\)",$/\1/p' manifest.json | head -1)
 curl -fsSL "$base/$version/manifest.zst.json" -o manifest.json.new
 mv manifest.json.new manifest.json
 echo "claude $old -> $version"
+
+if [[ ${NIX3CODE_TEST_REFRESH:-0} == 1 ]]; then
+  cd ../../..
+  provable shell -- scripts/test-shell-refresh claude
+fi

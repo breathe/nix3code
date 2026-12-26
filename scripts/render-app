@@ -13,6 +13,7 @@ cd "$(dirname "$0")/.."
 
 out=apple/build/renders
 work=$(mktemp -d)
+export NIX3CODE_FIXTURE_LABEL=$(uuidgen)
 port=7399
 app=apple/DerivedData/Build/Products/Debug/Nix3Code.app/Contents/MacOS/Nix3Code
 mkdir -p "$out" target

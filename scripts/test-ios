@@ -3,16 +3,21 @@
 # Claude, canned threads). A UI test does the tapping and saves a screenshot at each step.
 #
 #   scripts/test-ios
-#   scripts/test-ios logins   # Two isolated hosts, fake provider approvals.
+#   scripts/test-ios logins   # Two local fixtures, fake provider approvals.
 #
 # Screenshots land in apple/build/renders/ios-walk/NN-<step>.png. Works with the screen locked.
 set -euo pipefail
-[ -n "${NIX3CODE_DEV_SHELL:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
+[ -n "${NIX3CODE_DEV_SHELL:-}${LOGIN_BUILD:-}" ] || { echo "run inside nix develop" >&2; exit 1; }
 cd "$(dirname "$0")/.."
+
+if [[ "${1:-}" == logins ]]; then
+  # Enter through the same lock for local runs and the named host check.
+  source scripts/login-lock.sh
+fi
 
 shots="$PWD/apple/build/renders/ios-walk"
 work=$(mktemp -d)
-port=7395
+export NIX3CODE_FIXTURE_LABEL=$(uuidgen)
 bundle=dev.nix3code.app
 sim=nix3code-render
 test_case=Nix3CodeUITests/Walkthrough/testWalkthrough
@@ -20,7 +25,7 @@ if [[ "${1:-}" == logins ]]; then
   export NIX3CODE_FIXTURE_SIGN_IN=1
   export TEST_RUNNER_NIX3CODE_GUIDE_TEST=1
   test_case=Nix3CodeUITests/Walkthrough/testGuidedLogins
-  sim=nix3code-logins-$$
+  sim=nix3code-logins-$(uuidgen)
   shots="$work/shots"
 else
   rm -rf "$shots"
@@ -31,20 +36,38 @@ server_pid= server2_pid= temporary_sim=
 cleanup() {
   [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
   [ -n "$server2_pid" ] && kill "$server2_pid" 2>/dev/null || true
-  [ -n "$temporary_sim" ] && xcrun simctl delete "$temporary_sim" || true
+  local cleanup_failed=0
+  if [[ -n "$temporary_sim" ]]; then
+    xcrun simctl delete "$temporary_sim" || cleanup_failed=1
+    xcrun simctl list devices -j | jq -e --arg id "$temporary_sim" '[.devices[][] | select(.udid == $id)] | length == 0' >/dev/null || cleanup_failed=1
+  fi
   rm -rf "$work"
+  if (( cleanup_failed )); then
+    echo "Could not verify removal of simulator $temporary_sim" >&2
+    exit 1
+  fi
 }
 trap cleanup EXIT
 
-scripts/build-apple debug ios >/dev/null
-cargo build -q -p nc-server --example fixture
+fixture=target/debug/examples/fixture
+if [[ -n "${LOGIN_BUILD:-}" ]]; then
+  fixture="$LOGIN_BUILD/fixture"
+  mkdir -p apple/build apple/Nix3Code/Generated
+  cp "$LOGIN_BUILD/nc_ffi.swift" apple/Nix3Code/Generated/
+  xcodebuild -create-xcframework -library "$LOGIN_BUILD/libnc_ffi.a" -headers "$LOGIN_BUILD/headers" \
+    -output apple/build/Nix3CodeCore.xcframework >/dev/null
+else
+  scripts/build-apple debug ios >/dev/null
+  cargo build -q -p nc-server --example fixture
+fi
 
 udid=
 if [[ "${1:-}" != logins ]]; then
   udid=$(xcrun simctl list devices | grep "$sim" | grep -oE "[0-9A-F-]{36}" | head -1 || true)
 fi
 if [ -z "$udid" ]; then
-  runtime=$(xcrun simctl list runtimes | grep -oE "com.apple.CoreSimulator.SimRuntime.iOS-[0-9-]+" | tail -1)
+  runtime=$(xcrun simctl list runtimes -j | jq -r '[.runtimes[] | select(.isAvailable and (.identifier | contains(".iOS-"))) | .identifier] | last // empty')
+  [[ -n "$runtime" ]] || { echo "No available iOS runtime" >&2; exit 75; }
   udid=$(xcrun simctl create "$sim" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
   if [[ "${1:-}" == logins ]]; then temporary_sim=$udid; fi
 fi
@@ -52,21 +75,46 @@ xcrun simctl boot "$udid" 2>/dev/null || true
 xcrun simctl bootstatus "$udid" >/dev/null
 xcrun simctl ui "$udid" appearance light >/dev/null
 
-target/debug/examples/fixture "$work/home" $port macbook >"$work/server.log" 2>&1 &
+"$fixture" "$work/home" 0 macbook >"$work/server.log" 2>&1 &
 server_pid=$!
-target/debug/examples/fixture "$work/home2" $((port - 1)) max-framework small >"$work/server2.log" 2>&1 &
+"$fixture" "$work/home2" 0 max-framework small >"$work/server2.log" 2>&1 &
 server2_pid=$!
 for log in server.log server2.log; do
-  for _ in $(seq 1 120); do grep -q ready "$work/$log" && break; sleep 0.25; done
-  grep -q ready "$work/$log" || { cat "$work/$log" >&2; exit 1; }
+  for _ in $(seq 1 120); do grep -q "^ready " "$work/$log" && break; sleep 0.25; done
+  grep -q "^ready " "$work/$log" || { echo "fixture failed to become ready" >&2; exit 1; }
 done
 
 # A fresh install: the fixture servers are new, so old enrollments mean nothing.
 xcrun simctl uninstall "$udid" $bundle 2>/dev/null || true
 
+servers="$(awk '/^ready /{print $2}' "$work/server.log"),$(awk '/^ready /{print $2}' "$work/server2.log")"
 cd apple
-TEST_RUNNER_NIX3CODE_SERVERS="127.0.0.1:$port,127.0.0.1:$((port - 1))" TEST_RUNNER_NIX3CODE_SHOTS="$shots" \
+# Keep raw XCTest output (including UI trees on failure) out of check evidence.
+status=0
+TEST_RUNNER_NIX3CODE_FIXTURE_LABEL="$NIX3CODE_FIXTURE_LABEL" TEST_RUNNER_NIX3CODE_SERVERS="$servers" TEST_RUNNER_NIX3CODE_SHOTS="$shots" \
   xcodebuild test -project Nix3Code.xcodeproj -scheme Nix3Code -configuration Debug \
-  -destination "id=$udid" -derivedDataPath DerivedData -only-testing:"$test_case" 2>&1 \
-  | grep -E "error:|Test Case|never appeared|still there|\*\* TEST|Executed"
-ls "$shots"
+  -destination "id=$udid" -resultBundlePath "$work/test.xcresult" -derivedDataPath DerivedData -only-testing:"$test_case" >"$work/xcode.log" 2>&1 || status=$?
+if [[ "${1:-}" != logins ]]; then
+  grep -E "error:|Test Case|never appeared|still there|\*\* TEST|Executed" "$work/xcode.log" || true
+  ls "$shots"
+  exit "$status"
+fi
+
+# The selected test must actually execute. An empty or skipped plan can exit 0.
+xcrun xcresulttool get test-results tests --path "$work/test.xcresult" |
+  jq -ce '[.. | objects | select(.nodeType == "Test Case")]
+    | if length != 1 or .[0].nodeIdentifier != "Walkthrough/testGuidedLogins()"
+      then error("expected exactly one guided login test") else .[0] end
+    | {kind:"test", name:.nodeIdentifier, seconds:.durationInSeconds,
+       outcome:(if .result == "Passed" then "passed" elif .result == "Skipped" then "ignored" else "failed" end)}' > "$work/result"
+cat "$work/result"
+if [[ -n "${PROVABLE_EVENTS:-}" ]]; then
+  jq -c '{at_ms:(now * 1000 | floor), event:.}' "$work/result" >> "$PROVABLE_EVENTS"
+fi
+jq -e '.outcome == "passed"' "$work/result" >/dev/null
+(( status == 0 )) || exit "$status"
+for home in "$work/home" "$work/home2"; do
+  markers=("$home"/state/accounts/*/signed-in)
+  [[ ${#markers[@]} == 1 && -f "${markers[0]}" ]] || { echo "Missing unique fixture sign-in" >&2; exit 1; }
+done
+echo "Both fixtures recorded sign-in"

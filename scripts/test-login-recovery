@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Reproduce coordinator loss without booting Xcode or borrowing a real service.
+# Run with provable shell -- scripts/test-login-recovery on macOS.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${NIX3CODE_PROVABLE:?run in the project shell}"
+trial=$(mktemp -d /private/tmp/nix3code-lock.XXXXXXXX)
+export HOME="$trial"
+cleanup() {
+  touch "$trial/release"
+  # A stranded command has its own bounded wait even if this driver dies.
+  if [[ -f "$trial/ready" ]]; then
+    for _ in {1..100}; do
+      [[ -f "$trial/ended" ]] && break
+      sleep 0.05
+    done
+    if [[ ! -f "$trial/ended" ]]; then
+      echo "Trial still active in $trial" >&2
+      exit 1
+    fi
+  fi
+  rm -rf "$trial"
+}
+trap cleanup EXIT
+mkdir -p "$trial/project/inputs"
+cp scripts/login-lock.sh "$trial/project/inputs/"
+cat > "$trial/project/inputs/hold" <<'HOLD'
+set -euo pipefail
+source ./login-lock.sh
+trap 'touch "$HOME/ended"' EXIT
+touch "$HOME/ready"
+for _ in {1..600}; do
+  if [[ -f "$HOME/release" ]]; then exit 0; fi
+  sleep 0.05
+done
+exit 1
+HOLD
+cat > "$trial/project/flake.nix" <<NIX
+{
+  outputs = { self }: {
+    provable.checks.aarch64-darwin.hold = {
+      inputs = ./inputs;
+      command = [ "/usr/bin/env" "PATH=$(dirname "$(command -v flock)"):/usr/bin:/bin" "$BASH" "hold" ];
+      host = true;
+      always = true;
+      exclusive = [ "trial" ];
+      timeout = 60;
+    };
+  };
+}
+NIX
+git -C "$trial/project" init -q
+git -C "$trial/project" add inputs flake.nix
+git -C "$trial/project" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
+"$NIX3CODE_PROVABLE" prove hold --flake "$trial/project" --cache "$trial/cache" --state "$trial/records" >"$trial/log" 2>&1 &
+coordinator=$!
+for _ in {1..400}; do
+  [[ -f "$trial/ready" ]] && break
+  kill -0 "$coordinator" 2>/dev/null || break
+  sleep 0.05
+done
+[[ -f "$trial/ready" ]] || { cat "$trial/log" >&2; exit 1; }
+# Only the process started by this script. Wait for its death before contending.
+kill -KILL "$coordinator"
+status=0
+wait "$coordinator" 2>/dev/null || status=$?
+[[ $status == 137 ]]
+status=0
+"$BASH" -ec 'source scripts/login-lock.sh; touch "$HOME/overlap"' || status=$?
+if [[ -e "$trial/overlap" || $status != 75 ]]; then
+  echo "Replacement was not refused while the old command held the lock" >&2
+  exit 1
+fi
+touch "$trial/release"
+for _ in {1..100}; do
+  [[ -f "$trial/ended" ]] && break
+  sleep 0.05
+done
+[[ -f "$trial/ended" ]]
+# The EXIT trap writes ended just before Bash closes its descriptors.
+for _ in {1..100}; do
+  status=0
+  "$BASH" -ec 'source scripts/login-lock.sh' || status=$?
+  [[ $status == 75 ]] || break
+  sleep 0.05
+done
+[[ $status == 0 ]]
+echo "Replacement refused after coordinator loss, then admitted after release."

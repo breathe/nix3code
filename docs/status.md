@@ -45,7 +45,11 @@ shrink to nothing.
 
 - **Mid-turn shell refresh.** New Bash and Zsh commands that read the session
   startup file [refresh through the signed bridge](daily-driver-review.md#external-review-and-shell-recovery).
-  Live provider coverage, including shell snapshots and direct execution, remains to be verified.
+  Live macOS trials with Claude, Codex and Antigravity verified refresh, repeated
+  repair with `# nc-last` and recovery on the next ordinary command. Recheck
+  these paths after CLI upgrades. We recognize Claude's snapshot wrapper and
+  disable Codex snapshots for managed shells. Direct execution and shells that
+  skip startup files can bypass refresh.
 
 - **Credential isolation still needed.** Separate provider login storage from tool
   subprocesses, limit same-user reads of host credentials, and prefer scoped

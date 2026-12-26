@@ -4,8 +4,8 @@
 //!
 //! `name` is what the server calls itself; `small` makes just two threads (a second host).
 //!
-//! Serves on 127.0.0.1:<port> with the scriptable fake `claude`, approves every enrollment by
-//! itself, and fills the log with threads in each state: finished, failed, interrupted,
+//! Serves on 127.0.0.1:<port> with the scriptable fake `claude`, approves one enrollment
+//! with the run-specific label in NIX3CODE_FIXTURE_LABEL, and fills the log with threads in each state: finished, failed, interrupted,
 //! running, and waiting on an approval. Prints `ready` once the threads exist.
 
 use std::net::SocketAddr;
@@ -481,6 +481,9 @@ async fn populate(w: &World, src: &Path) {
 
 #[tokio::main]
 async fn main() {
+    let label =
+        std::env::var("NIX3CODE_FIXTURE_LABEL").expect("fixture requires a fresh enrollment label");
+    assert!(uuid::Uuid::parse_str(&label).is_ok());
     let a: Vec<String> = std::env::args().skip(1).collect();
     let (home, port): (std::path::PathBuf, u16) = (a[0].clone().into(), a[1].parse().unwrap());
     let _ = std::fs::remove_dir_all(&home);
@@ -517,15 +520,23 @@ async fn main() {
         .await
         .unwrap();
 
+    let address = socket.local_addr().unwrap();
     let approver = engine.clone();
     tokio::spawn(async move {
         loop {
             let now = (unix_now() * 1000) as i64;
-            approver.with_store(|s| {
+            let approved = approver.with_store(|s| {
                 for e in s.pending_enrollments(now).unwrap() {
-                    s.approve_enrollment(&e.code, now).unwrap();
+                    if e.label == label {
+                        s.approve_enrollment(&e.code, now).unwrap();
+                        return true;
+                    }
                 }
+                false
             });
+            if approved {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
@@ -541,6 +552,6 @@ async fn main() {
         let id = w.engine.add_account("guided").unwrap();
         w.engine.check_account(&id).await.unwrap();
     }
-    println!("ready");
+    println!("ready {address}");
     serving.await.unwrap().unwrap();
 }
