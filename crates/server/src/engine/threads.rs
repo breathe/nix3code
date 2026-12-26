@@ -165,6 +165,8 @@ impl Engine {
     }
 
     pub async fn archive_thread(&self, thread_id: &str, archived: bool) -> Result<()> {
+        let op_lock = self.inner.thread_op_lock(thread_id);
+        let _op_guard = op_lock.lock().await;
         let detail = self
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;
@@ -197,6 +199,8 @@ impl Engine {
     /// Delete a thread, stop any idle provider process for it, and clean up its worktree and
     /// hidden checkpoint refs. Refuses while a turn is running.
     pub async fn delete_thread(&self, thread_id: &str) -> Result<()> {
+        let op_lock = self.inner.thread_op_lock(thread_id);
+        let _op_guard = op_lock.lock().await;
         let detail = self
             .thread(thread_id)?
             .ok_or_else(|| Error::NotFound(format!("thread {thread_id}")))?;

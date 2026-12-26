@@ -50,11 +50,18 @@ pub(super) async fn pump(
                 let Some(inner) = inner.upgrade() else { break };
                 let exited = matches!(ev, nc_agent::Event::Exited { .. });
                 let is_current = if exited {
-                    let mut runs = inner.runs.lock().unwrap();
-                    if let Some(me) = session.upgrade()
-                        && runs.get(&thread_id).is_some_and(|s| Arc::ptr_eq(s, &me))
-                    {
-                        runs.remove(&thread_id);
+                    let removed = {
+                        let mut runs = inner.runs.lock().unwrap();
+                        if let Some(me) = session.upgrade()
+                            && runs.get(&thread_id).is_some_and(|s| Arc::ptr_eq(s, &me))
+                        {
+                            runs.remove(&thread_id);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if removed {
                         inner
                             .session_devshell_fp
                             .lock()
@@ -65,10 +72,8 @@ pub(super) async fn pump(
                             .lock()
                             .unwrap()
                             .remove(&thread_id);
-                        true
-                    } else {
-                        false
                     }
+                    removed
                 } else {
                     true
                 };
@@ -126,8 +131,15 @@ fn handle(
 ) {
     use nc_agent::Event as A;
     let tid = || thread_id.to_owned();
-    if st.turn_id.is_none() && !matches!(ev, A::Exited { .. }) {
-        st.turn_id = inner.active_turn(thread_id);
+    // Never bind `st.turn_id` on session-level `Init` or `Exited`, and clear any stale turn id
+    // if the turn already ended externally (e.g. startup cancellation or watchdog) before a
+    // subsequent turn starts on this reused session.
+    if !matches!(ev, A::Init { .. } | A::Exited { .. }) {
+        let active = inner.active_turn(thread_id);
+        if st.turn_id.as_deref() != active.as_deref() {
+            *st = TurnState::default();
+            st.turn_id = active;
+        }
     }
     if st.turn_id.is_none()
         && matches!(

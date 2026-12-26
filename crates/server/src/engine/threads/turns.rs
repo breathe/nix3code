@@ -299,7 +299,7 @@ impl Engine {
     ) -> Result<()> {
         let op_lock = self.inner.thread_op_lock(thread_id);
         let _op_guard = op_lock.lock().await;
-        let (turn_id, session) = {
+        let turn_id = {
             let store = self.inner.store.lock().unwrap();
             let detail = store
                 .thread(thread_id)?
@@ -314,9 +314,9 @@ impl Engine {
                     "turn {expected} is no longer active on thread {thread_id}"
                 )));
             }
-            let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
-            (turn_id, session)
+            turn_id
         };
+        let session = self.inner.runs.lock().unwrap().get(thread_id).cloned();
         match session {
             // The turn ends when the provider says so, and the pump records it. If it doesn't
             // within the grace period, the watchdog kills the session and ends the turn.
@@ -651,6 +651,10 @@ async fn interrupt_watchdog(
 ) {
     tokio::time::sleep(grace).await;
     let Some(inner) = inner.upgrade() else { return };
+    // Serialize with start_turn_from/interrupt_turn so a replacement turn cannot reuse `session`
+    // between checking active_turn and removing/killing the session.
+    let op_lock = inner.thread_op_lock(&thread_id);
+    let _op_guard = op_lock.lock().await;
     if inner.active_turn(&thread_id).as_deref() != Some(turn_id.as_str()) {
         return;
     }
@@ -663,6 +667,8 @@ async fn interrupt_watchdog(
         }
     };
     if let Some(s) = dead {
+        inner.session_devshell_fp.lock().unwrap().remove(&thread_id);
+        inner.session_mcp_renew.lock().unwrap().remove(&thread_id);
         s.kill().await;
     }
     record(

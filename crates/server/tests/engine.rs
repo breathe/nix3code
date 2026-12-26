@@ -1666,6 +1666,7 @@ struct GatedSession {
     release_interrupt: Arc<tokio::sync::Notify>,
     gate_interrupt: Arc<std::sync::atomic::AtomicBool>,
     interrupt_count: Arc<std::sync::atomic::AtomicUsize>,
+    kill_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl nc_agent::AgentSession for GatedSession {
@@ -1716,6 +1717,8 @@ impl nc_agent::AgentSession for GatedSession {
     }
 
     fn kill(&self) -> nc_agent::BoxFuture<'_, ()> {
+        self.kill_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {})
     }
 }
@@ -1729,6 +1732,7 @@ struct GatedProvider {
     gate_interrupt: Arc<std::sync::atomic::AtomicBool>,
     sent_prompts: Arc<std::sync::Mutex<Vec<String>>>,
     interrupt_count: Arc<std::sync::atomic::AtomicUsize>,
+    kill_count: Arc<std::sync::atomic::AtomicUsize>,
     event_tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<nc_agent::Event>>>>,
 }
 
@@ -1743,6 +1747,7 @@ impl GatedProvider {
             gate_interrupt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sent_prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
             interrupt_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             event_tx: Arc::new(std::sync::Mutex::new(None)),
         })
     }
@@ -1793,6 +1798,7 @@ impl nc_agent::Provider for GatedProvider {
         let release_interrupt = self.release_interrupt.clone();
         let gate_interrupt = self.gate_interrupt.clone();
         let interrupt_count = self.interrupt_count.clone();
+        let kill_count = self.kill_count.clone();
         let event_tx = self.event_tx.clone();
         Box::pin(async move {
             if gate {
@@ -1800,6 +1806,14 @@ impl nc_agent::Provider for GatedProvider {
                 release_start.notified().await;
             }
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            // Emit Init immediately on startup to exercise pump Init handling during cancellation.
+            let _ = tx.send(nc_agent::Event::Init {
+                session_id: req.session_id.clone(),
+                model: Some(req.model),
+                cwd: None,
+                version: None,
+                capabilities: vec![],
+            });
             *event_tx.lock().unwrap() = Some(tx.clone());
             let session: Arc<dyn nc_agent::AgentSession> = Arc::new(GatedSession {
                 session_id: req.session_id,
@@ -1809,6 +1823,7 @@ impl nc_agent::Provider for GatedProvider {
                 release_interrupt,
                 gate_interrupt,
                 interrupt_count,
+                kill_count,
             });
             Ok((session, rx))
         })
@@ -1922,6 +1937,29 @@ async fn cancellation_during_provider_startup_never_submits_cancelled_prompt() {
     assert!(child_detail.thread.active_turn_id.is_none());
     assert!(e.thread(&parent).unwrap().unwrap().turns.is_empty());
     assert!(e.thread(&parent).unwrap().unwrap().queued.is_empty());
+
+    // Reusing the same session for a subsequent turn must complete cleanly (pump must not retain
+    // a stale `turn_id` from the startup `Init` event of the cancelled turn).
+    let sid = e
+        .thread(&child)
+        .unwrap()
+        .unwrap()
+        .thread
+        .provider_session_id;
+    let mut rx = e.subscribe();
+    let turn_2 = e.send(&child, "fresh turn after cancel").await.unwrap();
+    assert_ne!(turn_2, turn_id);
+    prov.emit_turn_end(&sid, nc_agent::Outcome::Completed);
+    until(
+        &mut rx,
+        "second turn ended",
+        |ev| matches!(ev, Event::TurnEnded { thread_id, turn_id: t, .. } if thread_id == &child && t == &turn_2),
+    )
+    .await;
+    let child_detail = e.thread(&child).unwrap().unwrap();
+    assert_eq!(child_detail.turns.len(), 2);
+    assert_eq!(child_detail.turns[1].status, TurnStatus::Completed);
+    assert!(child_detail.thread.active_turn_id.is_none());
     e.shutdown().await;
 }
 
@@ -1936,7 +1974,7 @@ async fn in_flight_interrupt_serializes_before_replacement_turn_on_reused_sessio
             git: nc_server::testkit::git(),
             env: vec![],
             permission_mode: "default".into(),
-            interrupt_grace: Duration::from_secs(2),
+            interrupt_grace: Duration::from_millis(120),
         },
         vec![prov.clone()],
     )
@@ -1991,6 +2029,15 @@ async fn in_flight_interrupt_serializes_before_replacement_turn_on_reused_sessio
         prov.interrupt_count
             .load(std::sync::atomic::Ordering::SeqCst),
         1
+    );
+
+    // Wait past `interrupt_grace` (120ms) while turn 2 is active so turn 1's watchdog fires;
+    // it must observe turn 2 != turn 1 under the lifecycle lock and leave turn 2 untouched.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        prov.kill_count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "stale watchdog for turn 1 must never kill reused session running turn 2"
     );
 
     prov.emit_turn_end(&sid, nc_agent::Outcome::Completed);

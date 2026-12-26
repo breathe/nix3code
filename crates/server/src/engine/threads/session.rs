@@ -72,14 +72,16 @@ impl Engine {
                 .cloned()
                 .flatten();
             let mcp_fresh = if active_fp == devshell.fingerprint {
-                match self
+                // Clone out of the map before invoking `renew()` so the `session_mcp_renew`
+                // lock is never held while renewal queries `store`.
+                let renew = self
                     .inner
                     .session_mcp_renew
                     .lock()
                     .unwrap()
                     .get(&thread.id)
-                    .cloned()
-                {
+                    .cloned();
+                match renew {
                     Some(renew) => match renew() {
                         Ok(()) => true,
                         Err(e) => {
@@ -297,11 +299,23 @@ impl Engine {
             r => r,
         };
         let (session, events) = started.map_err(|e| Error::Provider(e.to_string()))?;
-        self.inner
-            .runs
-            .lock()
-            .unwrap()
-            .insert(thread.id.clone(), session.clone());
+        let inserted = {
+            let mut runs = self.inner.runs.lock().unwrap();
+            if self
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                false
+            } else {
+                runs.insert(thread.id.clone(), session.clone());
+                true
+            }
+        };
+        if !inserted {
+            session.close().await;
+            return Err(Error::NotRunning("server is shutting down".into()));
+        }
         self.inner
             .session_devshell_fp
             .lock()
