@@ -227,6 +227,7 @@ impl Engine {
         self.inner.append(vec![Event::ThreadDeleted {
             thread_id: thread_id.to_owned(),
         }])?;
+        self.inner.thread_ops.lock().unwrap().remove(thread_id);
         let _ = std::fs::remove_dir_all(self.inner.cfg.home.join("attachments").join(thread_id));
         if let Some(repo) = project_path {
             let inner = self.inner.clone();

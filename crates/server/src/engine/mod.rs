@@ -424,6 +424,10 @@ pub(super) struct Inner {
     ended: mpsc::UnboundedSender<Ended>,
     /// In-flight `thread_send` deduplication keyed by `(caller_thread_id, target_thread_id, client_request_id)`.
     pub(super) in_flight_sends: Arc<Mutex<InFlightSendMap>>,
+    /// Per-thread turn lifecycle lock serializing provider startup/submission (`start_turn_from`)
+    /// with turn-pinned interruption (`interrupt_turn`) so cancellation can neither race provider
+    /// startup nor interrupt a replacement turn on a reused session.
+    pub(super) thread_ops: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Host-side Nix devShell resolver and cache (`provable shell-env`).
     pub(super) devshell: crate::devshell::DevShellResolver,
     /// DevShell declaration fingerprint active on each thread's live provider session.
@@ -497,6 +501,7 @@ impl Engine {
                 before: Mutex::default(),
                 ended,
                 in_flight_sends: Arc::new(Mutex::default()),
+                thread_ops: Mutex::default(),
                 devshell: crate::devshell::DevShellResolver::default(),
                 session_devshell_fp: Mutex::default(),
                 session_mcp_renew: Mutex::default(),
@@ -819,6 +824,15 @@ impl Inner {
             .find(|p| p.kind() == kind)
             .cloned()
             .ok_or_else(|| Error::Invalid(format!("unknown provider {kind}")))
+    }
+
+    pub(super) fn thread_op_lock(&self, thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.thread_ops
+            .lock()
+            .unwrap()
+            .entry(thread_id.to_owned())
+            .or_default()
+            .clone()
     }
 
     /// Append and publish, in log order.

@@ -1657,3 +1657,347 @@ async fn agent_wakeup_hop_limit_persists_across_restart_until_human_turn() {
     assert_eq!(e.with_store(|s| s.wakeup_hop(&after_reset)).unwrap(), 1);
     e.shutdown().await;
 }
+
+struct GatedSession {
+    session_id: String,
+    events: tokio::sync::mpsc::UnboundedSender<nc_agent::Event>,
+    sent_prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    interrupt_entered: Arc<tokio::sync::Notify>,
+    release_interrupt: Arc<tokio::sync::Notify>,
+    gate_interrupt: Arc<std::sync::atomic::AtomicBool>,
+    interrupt_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl nc_agent::AgentSession for GatedSession {
+    fn send<'a>(&'a self, text: &'a str) -> nc_agent::BoxFuture<'a, nc_agent::Result<()>> {
+        self.sent_prompts.lock().unwrap().push(text.to_owned());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt(&self) -> nc_agent::BoxFuture<'_, nc_agent::Result<()>> {
+        self.interrupt_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gate = self
+            .gate_interrupt
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let entered = self.interrupt_entered.clone();
+        let release = self.release_interrupt.clone();
+        Box::pin(async move {
+            if gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn respond<'a>(
+        &'a self,
+        _request_id: &'a str,
+        _decision: nc_agent::Decision,
+    ) -> nc_agent::BoxFuture<'a, nc_agent::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self) -> nc_agent::BoxFuture<'_, ()> {
+        let _ = self
+            .events
+            .send(nc_agent::Event::TurnEnded(nc_agent::TurnEnd {
+                session_id: self.session_id.clone(),
+                outcome: nc_agent::Outcome::Interrupted,
+                result: None,
+                errors: vec![],
+                cost_usd: None,
+                duration_ms: None,
+                num_turns: None,
+                denials: vec![],
+            }));
+        Box::pin(async {})
+    }
+
+    fn kill(&self) -> nc_agent::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+struct GatedProvider {
+    start_entered: Arc<tokio::sync::Notify>,
+    release_start: Arc<tokio::sync::Notify>,
+    gate_start: Arc<std::sync::atomic::AtomicBool>,
+    interrupt_entered: Arc<tokio::sync::Notify>,
+    release_interrupt: Arc<tokio::sync::Notify>,
+    gate_interrupt: Arc<std::sync::atomic::AtomicBool>,
+    sent_prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    interrupt_count: Arc<std::sync::atomic::AtomicUsize>,
+    event_tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<nc_agent::Event>>>>,
+}
+
+impl GatedProvider {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            start_entered: Arc::new(tokio::sync::Notify::new()),
+            release_start: Arc::new(tokio::sync::Notify::new()),
+            gate_start: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            interrupt_entered: Arc::new(tokio::sync::Notify::new()),
+            release_interrupt: Arc::new(tokio::sync::Notify::new()),
+            gate_interrupt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sent_prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            interrupt_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            event_tx: Arc::new(std::sync::Mutex::new(None)),
+        })
+    }
+
+    fn emit_turn_end(&self, session_id: &str, outcome: nc_agent::Outcome) {
+        let tx = self.event_tx.lock().unwrap().clone().unwrap();
+        tx.send(nc_agent::Event::TurnEnded(nc_agent::TurnEnd {
+            session_id: session_id.to_owned(),
+            outcome,
+            result: None,
+            errors: vec![],
+            cost_usd: None,
+            duration_ms: None,
+            num_turns: None,
+            denials: vec![],
+        }))
+        .unwrap();
+    }
+}
+
+impl nc_agent::Provider for GatedProvider {
+    fn kind(&self) -> &'static str {
+        "claude"
+    }
+    fn name(&self) -> &'static str {
+        "Gated Claude"
+    }
+    fn default_model(&self) -> &'static str {
+        "haiku"
+    }
+    fn models(&self) -> Vec<nc_agent::ModelInfo> {
+        vec![nc_agent::ModelInfo {
+            id: "haiku".into(),
+            name: "Haiku".into(),
+            description: "Test".into(),
+            supports_auto_mode: Some(false),
+        }]
+    }
+    fn start(
+        &self,
+        req: nc_agent::StartRequest,
+    ) -> nc_agent::BoxFuture<'_, nc_agent::Result<nc_agent::StartedSession>> {
+        let gate = self.gate_start.load(std::sync::atomic::Ordering::SeqCst);
+        let start_entered = self.start_entered.clone();
+        let release_start = self.release_start.clone();
+        let sent_prompts = self.sent_prompts.clone();
+        let interrupt_entered = self.interrupt_entered.clone();
+        let release_interrupt = self.release_interrupt.clone();
+        let gate_interrupt = self.gate_interrupt.clone();
+        let interrupt_count = self.interrupt_count.clone();
+        let event_tx = self.event_tx.clone();
+        Box::pin(async move {
+            if gate {
+                start_entered.notify_one();
+                release_start.notified().await;
+            }
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            *event_tx.lock().unwrap() = Some(tx.clone());
+            let session: Arc<dyn nc_agent::AgentSession> = Arc::new(GatedSession {
+                session_id: req.session_id,
+                events: tx,
+                sent_prompts,
+                interrupt_entered,
+                release_interrupt,
+                gate_interrupt,
+                interrupt_count,
+            });
+            Ok((session, rx))
+        })
+    }
+    fn check_auth<'a>(
+        &'a self,
+        _config_dir: &'a std::path::Path,
+        _env: &'a [(String, String)],
+    ) -> nc_agent::BoxFuture<'a, nc_agent::Result<Option<nc_agent::AuthStatus>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn start_login<'a>(
+        &'a self,
+        _config_dir: &'a std::path::Path,
+        _env: &'a [(String, String)],
+    ) -> nc_agent::BoxFuture<'a, nc_agent::Result<nc_agent::LoginHandle>> {
+        Box::pin(async { Err(nc_agent::Error::Refused("unused".into())) })
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_provider_startup_never_submits_cancelled_prompt() {
+    let w = World::new("cancel-during-startup");
+    let prov = GatedProvider::new();
+    prov.gate_start
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = Engine::open_with_providers(
+        Config {
+            home: w.home.clone(),
+            claude: "/nix/store/fake-claude/bin/claude".into(),
+            git: nc_server::testkit::git(),
+            env: vec![],
+            permission_mode: "default".into(),
+            interrupt_grace: Duration::from_secs(2),
+        },
+        vec![prov.clone()],
+    )
+    .unwrap();
+    e.set_confinement_mode(nc_server::engine::ConfinementMode::Disabled);
+    let p = e.add_project(&w.project, "proj").unwrap();
+    let a = e.add_account("personal").unwrap();
+    let parent = e.create_thread(&p, &a, "Parent", "haiku").unwrap();
+
+    // Delegate a child turn in the background; it commits TurnStarted then blocks in Provider::start.
+    let e_start = e.clone();
+    let parent_for_start = parent.clone();
+    let start_task = tokio::spawn(async move {
+        e_start
+            .delegate_child_thread(&parent_for_start, "do expensive work", None, false, None)
+            .await
+    });
+    prov.start_entered.notified().await;
+    let child_thread = e
+        .shell()
+        .unwrap()
+        .threads
+        .into_iter()
+        .find(|t| t.parent_thread_id.as_deref() == Some(parent.as_str()))
+        .expect("delegated child created before Provider::start");
+    let child = child_thread.id;
+    let turn_id = child_thread
+        .active_turn_id
+        .expect("TurnStarted committed before ensure_session");
+
+    // Parent cancels the child while Provider::start is still in flight.
+    let e_cancel = e.clone();
+    let parent_for_cancel = parent.clone();
+    let child_for_cancel = child.clone();
+    let cancel_task = tokio::spawn(async move {
+        e_cancel
+            .cancel_child_task(&parent_for_cancel, Some(None), &child_for_cancel)
+            .await
+    });
+
+    // Wait until cancel_child_task has persisted suppression (and is queued on thread_op_lock).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !e
+        .with_store(|s| s.is_turn_wakeup_suppressed(&turn_id))
+        .unwrap()
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Turn must STILL be active (interrupt_turn did not prematurely write no_provider).
+    assert_eq!(
+        e.thread(&child)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .as_deref(),
+        Some(turn_id.as_str())
+    );
+
+    // Release Provider::start: start_turn_from must detect suppression and NEVER call session.send.
+    prov.release_start.notify_one();
+    assert_eq!(
+        start_task.await.unwrap().unwrap(),
+        (child.clone(), turn_id.clone())
+    );
+    assert!(cancel_task.await.unwrap().unwrap());
+
+    assert!(
+        prov.sent_prompts.lock().unwrap().is_empty(),
+        "cancelled prompt must never be submitted to provider after startup"
+    );
+    let child_detail = e.thread(&child).unwrap().unwrap();
+    assert_eq!(child_detail.turns.len(), 1);
+    assert_eq!(child_detail.turns[0].status, TurnStatus::Interrupted);
+    assert_eq!(child_detail.turns[0].cause.as_deref(), Some("cancelled"));
+    assert!(child_detail.thread.active_turn_id.is_none());
+    assert!(e.thread(&parent).unwrap().unwrap().turns.is_empty());
+    assert!(e.thread(&parent).unwrap().unwrap().queued.is_empty());
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_flight_interrupt_serializes_before_replacement_turn_on_reused_session() {
+    let w = World::new("interrupt-replacement-race");
+    let prov = GatedProvider::new();
+    let e = Engine::open_with_providers(
+        Config {
+            home: w.home.clone(),
+            claude: "/nix/store/fake-claude/bin/claude".into(),
+            git: nc_server::testkit::git(),
+            env: vec![],
+            permission_mode: "default".into(),
+            interrupt_grace: Duration::from_secs(2),
+        },
+        vec![prov.clone()],
+    )
+    .unwrap();
+    e.set_confinement_mode(nc_server::engine::ConfinementMode::Disabled);
+    let p = e.add_project(&w.project, "proj").unwrap();
+    let a = e.add_account("personal").unwrap();
+    let t = e.create_thread(&p, &a, "Reused", "haiku").unwrap();
+    let sid = e.thread(&t).unwrap().unwrap().thread.provider_session_id;
+
+    // Start turn 1 on the session.
+    let turn_1 = e.send(&t, "first").await.unwrap();
+    assert_eq!(*prov.sent_prompts.lock().unwrap(), vec!["first"]);
+
+    // Gate interrupt so turn 1 ends while interrupt_turn is in flight.
+    prov.gate_interrupt
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let e_int = e.clone();
+    let t_int = t.clone();
+    let turn_1_int = turn_1.clone();
+    let int_task =
+        tokio::spawn(async move { e_int.interrupt_turn(&t_int, Some(&turn_1_int)).await });
+    prov.interrupt_entered.notified().await;
+
+    // Turn 1 ends naturally on the provider while interrupt_turn holds thread_op_lock.
+    let mut rx = e.subscribe();
+    prov.emit_turn_end(&sid, nc_agent::Outcome::Completed);
+    until(&mut rx, "turn 1 ended", turn_ended).await;
+
+    // Concurrently submit replacement turn 2 on the same reused session: it must wait until
+    // interrupt_turn returns so s.interrupt() can never race into turn 2.
+    let e_send = e.clone();
+    let t_send = t.clone();
+    let send_task = tokio::spawn(async move { e_send.send(&t_send, "replacement").await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        *prov.sent_prompts.lock().unwrap(),
+        vec!["first"],
+        "replacement turn must not start on reused session while interrupt is in flight"
+    );
+
+    // Release interrupt: turn 1 interrupt finishes, then turn 2 starts and completes undisturbed.
+    prov.release_interrupt.notify_one();
+    int_task.await.unwrap().unwrap();
+    let turn_2 = send_task.await.unwrap().unwrap();
+    assert_ne!(turn_2, turn_1);
+    assert_eq!(
+        *prov.sent_prompts.lock().unwrap(),
+        vec!["first", "replacement"]
+    );
+    assert_eq!(
+        prov.interrupt_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    prov.emit_turn_end(&sid, nc_agent::Outcome::Completed);
+    until(&mut rx, "turn 2 ended", turn_ended).await;
+    let detail = e.thread(&t).unwrap().unwrap();
+    assert_eq!(detail.turns.len(), 2);
+    assert_eq!(detail.turns[1].id, turn_2);
+    assert_eq!(detail.turns[1].status, TurnStatus::Completed);
+    e.shutdown().await;
+}

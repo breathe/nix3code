@@ -290,11 +290,15 @@ impl Engine {
 
     /// Interrupt the active turn on `thread_id`, optionally pinned to `expected_turn_id` so a
     /// delayed cancellation can never interrupt a replacement turn that started afterwards.
+    /// Serialized with `start_turn_from` on `thread_op_lock(thread_id)` so no replacement turn
+    /// can start on a reused session between active-turn validation and `session.interrupt()`.
     pub async fn interrupt_turn(
         &self,
         thread_id: &str,
         expected_turn_id: Option<&str>,
     ) -> Result<()> {
+        let op_lock = self.inner.thread_op_lock(thread_id);
+        let _op_guard = op_lock.lock().await;
         let (turn_id, session) = {
             let store = self.inner.store.lock().unwrap();
             let detail = store
@@ -321,17 +325,10 @@ impl Engine {
                 tokio::spawn(interrupt_watchdog(
                     Arc::downgrade(&self.inner),
                     thread_id.to_owned(),
-                    turn_id.clone(),
+                    turn_id,
                     Arc::downgrade(&s),
                     grace,
                 ));
-                if let Some(expected) = expected_turn_id
-                    && self.inner.active_turn(thread_id).as_deref() != Some(expected)
-                {
-                    return Err(Error::NotRunning(format!(
-                        "turn {expected} is no longer active on thread {thread_id}"
-                    )));
-                }
                 match tokio::time::timeout(grace, s.interrupt()).await {
                     Ok(r) => r.map_err(|e| Error::Provider(e.to_string())),
                     Err(_) => Ok(()), // the watchdog takes it from here
@@ -567,6 +564,8 @@ impl Engine {
                 message_id: id.to_owned(),
             });
         }
+        let op_lock = self.inner.thread_op_lock(thread_id);
+        let _op_guard = op_lock.lock().await;
         if let Err(e) = self.inner.append_intake(batch, request_id) {
             self.inner.before.lock().unwrap().remove(&turn_id);
             if matches!(e, Error::Store(nc_store::Error::Invariant(_)))
@@ -577,20 +576,56 @@ impl Engine {
             return Err(e);
         }
         let wire_text = format_prompt_for_provider(text, sender.as_ref());
-        let sent = async {
-            let (session, shell_failed) = self.ensure_session(&detail).await?;
-            let wire_text = if shell_failed {
-                format!("[nix3code: The project shell failed to load at session start. Check PROVABLE_SHELL before relying on build tools. Use an editor to repair the declaration if needed.]\n\n{wire_text}")
-            } else {
-                wire_text
-            };
-            session
-                .send(&wire_text)
-                .await
-                .map_err(|e| Error::Provider(e.to_string()))
+        let (session, shell_failed) = match self.ensure_session(&detail).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.inner.append(vec![Event::TurnEnded {
+                    thread_id: thread_id.to_owned(),
+                    turn_id,
+                    outcome: Outcome::Failed,
+                    cause: Some("provider_start".into()),
+                    error: Some(e.to_string()),
+                    cost_usd: None,
+                }])?;
+                return Err(e);
+            }
+        };
+        // If this turn was cancelled while the provider session was starting up, close it
+        // cleanly without ever submitting the cancelled prompt to the provider.
+        let cancelled = {
+            let store = self.inner.store.lock().unwrap();
+            store.is_turn_wakeup_suppressed(&turn_id)?
+                || store
+                    .thread(thread_id)?
+                    .and_then(|d| d.thread.active_turn_id)
+                    .as_deref()
+                    != Some(turn_id.as_str())
+        };
+        if cancelled {
+            if self.inner.active_turn(thread_id).as_deref() == Some(turn_id.as_str()) {
+                self.inner.append(vec![Event::TurnEnded {
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.clone(),
+                    outcome: Outcome::Interrupted,
+                    cause: Some("cancelled".into()),
+                    error: None,
+                    cost_usd: None,
+                }])?;
+            }
+            return Ok(turn_id);
         }
-        .await;
-        if let Err(e) = sent {
+        let wire_text = if shell_failed {
+            format!(
+                "[nix3code: The project shell failed to load at session start. Check PROVABLE_SHELL before relying on build tools. Use an editor to repair the declaration if needed.]\n\n{wire_text}"
+            )
+        } else {
+            wire_text
+        };
+        if let Err(e) = session
+            .send(&wire_text)
+            .await
+            .map_err(|e| Error::Provider(e.to_string()))
+        {
             self.inner.append(vec![Event::TurnEnded {
                 thread_id: thread_id.to_owned(),
                 turn_id,
