@@ -4102,6 +4102,7 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
         "expected budget deferral by 30s, got {}",
         after_defer.next_fire_at
     );
+    assert!(e.cancel_schedule(&deferred_task.id).unwrap());
 
     // 10. Hop-cap refusal: a thread at hop 4 cannot create new schedules.
     let t_hop = e.create_thread(&p_oss, &a_oss, "Hop Cap", "haiku").unwrap();
@@ -4181,6 +4182,21 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
                 interval_secs: 600,
                 recurring: false,
                 max_runs: None,
+                client_request_id: Some("reassigned-req"),
+            },
+        )
+        .unwrap();
+    // Also create a second still-active dom_oss schedule to verify domain-scoped list/cancel
+    // after t_pin moves into dom_work.
+    let (active_oss_sched, _) = e
+        .create_schedule_for_agent(
+            &t_pin,
+            Some(&dom_oss),
+            nc_server::engine::schedules::CreateScheduleRequest {
+                prompt: "SECRET_OSS_ACTIVE_PROMPT",
+                interval_secs: 3600,
+                recurring: false,
+                max_runs: None,
                 client_request_id: None,
             },
         )
@@ -4246,6 +4262,107 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
         "queued human follow-up did not advance after dropping stale schedule: {user_texts:?}"
     );
 
+    // 11b. Domain-scoped agent schedule isolation after reassignment: t_pin (now in dom_work)
+    // must NOT see historical dom_oss prompts, cancel dom_oss schedules, or collide with dom_oss
+    // client_request_id values.
+    let g_pin_work = w
+        .server
+        .mint_agent_run(&t_pin, Duration::from_secs(60))
+        .unwrap();
+    let (_, work_list) = post_mcp(
+        w.addr,
+        &g_pin_work.key,
+        &g_pin_work.token,
+        &t_pin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": { "name": "schedule_list", "arguments": { "include_inactive": true } }
+        }),
+    )
+    .await;
+    assert_eq!(work_list["result"]["isError"], false);
+    assert!(
+        work_list["result"]["structuredContent"]["schedules"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "prior-domain schedules leaked into dom_work list: {work_list}"
+    );
+    let (_, work_cancel_oss) = post_mcp(
+        w.addr,
+        &g_pin_work.key,
+        &g_pin_work.token,
+        &t_pin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": { "name": "schedule_cancel", "arguments": { "schedule_id": active_oss_sched.id } }
+        }),
+    )
+    .await;
+    assert_eq!(work_cancel_oss["result"]["isError"], false);
+    assert_eq!(
+        work_cancel_oss["result"]["structuredContent"]["cancelled"],
+        false
+    );
+    // Reusing the same client_request_id in dom_work creates a brand-new schedule without colliding
+    // with or exposing the dom_oss schedule.
+    let (_, work_create_same_req) = post_mcp(
+        w.addr,
+        &g_pin_work.key,
+        &g_pin_work.token,
+        &t_pin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": "schedule_task",
+                "arguments": {
+                    "prompt": "WORK_SCHEDULE_PROMPT",
+                    "delay_secs": 3600,
+                    "client_request_id": "reassigned-req"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(work_create_same_req["result"]["isError"], false);
+    assert_eq!(
+        work_create_same_req["result"]["structuredContent"]["deduplicated"],
+        false
+    );
+
+    // 11c. Restart after promotion domain-move: a scheduled prompt that promoted into a running
+    // turn under dom_work must NOT be replayed/continued across a restart if BOTH project and
+    // account moved back to dom_oss before `recover()`.
+    let work_sched_id = work_create_same_req["result"]["structuredContent"]["schedule"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let work_sched_due =
+        work_create_same_req["result"]["structuredContent"]["schedule"]["next_fire_at"]
+            .as_i64()
+            .unwrap();
+    fake.script(vec![Step::Hang("running scheduled turn".into())]);
+    assert_eq!(e.fire_due_schedules(work_sched_due + 100).unwrap(), 1);
+    let _ = work_sched_id;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = e.thread(&t_pin).unwrap().unwrap();
+        if d.thread.active_turn_id.is_some() && d.queued.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scheduled turn did not promote before shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
     // 12. Startup ordering & restart survival: opening an engine with an already-overdue schedule
     // must NOT fire it before startup config and `recover()` run.
     let t3 = e
@@ -4287,8 +4404,39 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
     assert!(e2.thread(&t3).unwrap().unwrap().turns.is_empty());
     assert!(e2.thread(&t3).unwrap().unwrap().queued.is_empty());
 
-    // Once recover() completes, the scheduler starts and fires the overdue task automatically.
+    // Move BOTH move_dir and a_move back into dom_oss BEFORE recover() runs (simulating a
+    // declarative config change during restart). `t_pin`'s interrupted dom_work scheduled turn
+    // must be cancelled with cause="domain_changed" and NEVER continued under dom_oss!
+    e2.set_domain(
+        Some(&dom_work),
+        "work",
+        &[work_dir.to_string_lossy().into_owned()],
+        &[],
+    )
+    .unwrap();
+    e2.set_domain(
+        Some(&dom_oss),
+        "oss",
+        &[
+            oss_dir.to_string_lossy().into_owned(),
+            move_dir.to_string_lossy().into_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    e2.assign_account(&a_move, Some(&dom_oss)).unwrap();
+
+    // Once recover() completes, `t_pin`'s scheduled turn ends as domain_changed (not continued),
+    // and the scheduler starts and fires `t3`'s overdue task automatically.
     e2.recover().await.unwrap();
+    let pin_after_restart = e2.thread(&t_pin).unwrap().unwrap();
+    assert_eq!(pin_after_restart.turns.len(), 3);
+    assert_eq!(pin_after_restart.thread.active_turn_id, None);
+    assert_eq!(
+        pin_after_restart.turns.last().unwrap().cause.as_deref(),
+        Some("domain_changed")
+    );
+
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let d = e2.thread(&t3).unwrap().unwrap();

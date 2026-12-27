@@ -152,8 +152,9 @@ impl Engine {
         Ok(created)
     }
 
-    /// List scheduled tasks belonging strictly to `caller_thread_id`, validating its pinned
-    /// domain under the store lock.
+    /// List scheduled tasks belonging strictly to `caller_thread_id` and its current pinned
+    /// authorization domain, validating the grant's expected domain under the store lock so
+    /// domain reassignment never exposes historical prompts from a prior domain.
     pub fn list_schedules_for_agent(
         &self,
         caller_thread_id: &str,
@@ -167,15 +168,20 @@ impl Engine {
             .iter()
             .find(|t| t.id == caller_thread_id)
             .ok_or_else(|| Error::NotFound(format!("thread {caller_thread_id}")))?;
-        if thread_domain_id(&shell, caller)? != expected_domain {
+        let caller_domain = thread_domain_id(&shell, caller)?;
+        if caller_domain != expected_domain {
             return Err(Error::Invalid("thread authorization domain changed".into()));
         }
-        Ok(store.list_schedules(Some(caller_thread_id), include_inactive)?)
+        Ok(store.list_schedules(
+            Some(caller_thread_id),
+            Some(caller_domain),
+            include_inactive,
+        )?)
     }
 
-    /// Cancel an active scheduled task owned by `caller_thread_id`, validating its pinned domain
-    /// under the store lock. Returns `false` for absent, already inactive, or foreign schedules
-    /// (avoiding cross-thread existence oracles).
+    /// Cancel an active scheduled task owned by `caller_thread_id` in its current pinned domain,
+    /// validating the grant's expected domain under the store lock. Returns `false` for absent,
+    /// already inactive, foreign-thread, or prior-domain schedules (avoiding existence oracles).
     pub fn cancel_schedule_for_agent(
         &self,
         caller_thread_id: &str,
@@ -196,12 +202,14 @@ impl Engine {
                 .iter()
                 .find(|t| t.id == caller_thread_id)
                 .ok_or_else(|| Error::NotFound(format!("thread {caller_thread_id}")))?;
-            if thread_domain_id(&shell, caller)? != expected_domain {
+            let caller_domain = thread_domain_id(&shell, caller)?;
+            if caller_domain != expected_domain {
                 return Err(Error::Invalid("thread authorization domain changed".into()));
             }
             store.cancel_schedule(
                 schedule_id,
                 Some(caller_thread_id),
+                Some(caller_domain),
                 now_ms(),
                 "agent_cancelled",
             )?
@@ -223,7 +231,7 @@ impl Engine {
             .store
             .lock()
             .unwrap()
-            .list_schedules(thread_id, include_inactive)?)
+            .list_schedules(thread_id, None, include_inactive)?)
     }
 
     /// Owner/client cancellation of an active scheduled task by exact id.
@@ -236,6 +244,7 @@ impl Engine {
         }
         let cancelled = self.inner.store.lock().unwrap().cancel_schedule(
             schedule_id,
+            None,
             None,
             now_ms(),
             "user_cancelled",
@@ -355,11 +364,11 @@ impl Engine {
         let mut fired = 0;
         for task in due {
             let Some(thread) = shell.threads.iter().find(|t| t.id == task.thread_id) else {
-                store.cancel_schedule(&task.id, None, now, "thread_deleted")?;
+                store.cancel_schedule(&task.id, None, None, now, "thread_deleted")?;
                 continue;
             };
             if thread.archived {
-                store.cancel_schedule(&task.id, None, now, "thread_archived")?;
+                store.cancel_schedule(&task.id, None, None, now, "thread_archived")?;
                 continue;
             }
             let domain_ok = match thread_domain_id(&shell, thread) {
@@ -367,12 +376,12 @@ impl Engine {
                 Err(_) => false,
             };
             if !domain_ok {
-                store.cancel_schedule(&task.id, None, now, "domain_changed")?;
+                store.cancel_schedule(&task.id, None, None, now, "domain_changed")?;
                 continue;
             }
             let current_hop = store.wakeup_hop(&task.thread_id)?;
             if current_hop >= MAX_WAKEUP_HOPS {
-                store.cancel_schedule(&task.id, None, now, "wakeup_hop_limit")?;
+                store.cancel_schedule(&task.id, None, None, now, "wakeup_hop_limit")?;
                 continue;
             }
             if store.recent_wakeup_count(&task.thread_id, since_ms)? >= MAX_WAKEUPS_PER_WINDOW {

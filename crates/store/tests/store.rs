@@ -1176,24 +1176,141 @@ fn scheduled_tasks_persist_fire_atomically_and_clean_up_on_archive_delete() {
 
     // Operational schedules and queued schedule pins survive projection rebuilds.
     s.rebuild().unwrap();
-    assert_eq!(s.list_schedules(Some(T), false).unwrap().len(), 1);
-    assert_eq!(s.list_schedules(Some(T), true).unwrap().len(), 2);
+    assert_eq!(s.list_schedules(Some(T), None, false).unwrap().len(), 1);
+    assert_eq!(s.list_schedules(Some(T), None, true).unwrap().len(), 2);
+    assert_eq!(
+        s.list_schedules(Some(T), Some(Some("dom")), true)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        s.list_schedules(Some(T), Some(Some("other-dom")), true)
+            .unwrap()
+            .is_empty()
+    );
+    // Domain-scoped idempotency: same client_request_id under another domain creates a distinct row.
+    let mut other_dom_task = make_task("sch-other-dom", Some("req-1"), false, Some(1));
+    other_dom_task.pinned_domain = Some("other-dom".into());
+    other_dom_task.prompt = "other-domain-prompt".into();
+    let (created_other, dedup_other) = s.create_schedule(&other_dom_task, 4).unwrap();
+    assert!(!dedup_other);
+    assert_eq!(created_other.id, "sch-other-dom");
+    // Domain-scoped cancel cannot cancel a schedule pinned to a different domain.
+    assert!(
+        !s.cancel_schedule(
+            "sch-other-dom",
+            Some(T),
+            Some(Some("dom")),
+            far_future,
+            "test"
+        )
+        .unwrap()
+    );
+    assert!(
+        s.cancel_schedule(
+            "sch-other-dom",
+            Some(T),
+            Some(Some("other-dom")),
+            far_future,
+            "test"
+        )
+        .unwrap()
+    );
     assert_eq!(
         s.queued_schedule_pin("m-1").unwrap(),
         Some(Some("dom".into()))
     );
 
-    // Unqueueing clears the queued schedule pin for that message only.
+    // Promoting m-1 into a turn moves its pin from queued_schedule_pins -> turn_schedule_pins,
+    // restart interruption keeps it, continuation propagates it, and terminal completion clears it.
     s.append(
         far_future + 1,
-        &[Event::MessageUnqueued {
-            thread_id: T.into(),
-            message_id: "m-1".into(),
-            started_turn: None,
-        }],
+        &[
+            Event::TurnStarted {
+                thread_id: T.into(),
+                turn_id: "u-sched-1".into(),
+                continues: None,
+                origin: None,
+                sender: Some(nc_protocol::Sender::Agent {
+                    thread_id: T.into(),
+                    title: "Scheduled task".into(),
+                }),
+            },
+            Event::ItemStarted {
+                thread_id: T.into(),
+                turn_id: "u-sched-1".into(),
+                item_id: "u-sched-1/user".into(),
+                kind: ItemKind::UserText,
+                text: "prompt-sch-1".into(),
+                tool: None,
+                sender: None,
+            },
+            Event::ItemFinished {
+                thread_id: T.into(),
+                item_id: "u-sched-1/user".into(),
+                text: None,
+                tool_input: None,
+                aborted: false,
+            },
+            Event::MessageUnqueued {
+                thread_id: T.into(),
+                message_id: "m-1".into(),
+                started_turn: Some("u-sched-1".into()),
+            },
+        ],
     )
     .unwrap();
     assert_eq!(s.queued_schedule_pin("m-1").unwrap(), None);
+    assert_eq!(
+        s.turn_schedule_pin("u-sched-1").unwrap(),
+        Some(Some("dom".into()))
+    );
+    s.append(
+        far_future + 2,
+        &[Event::TurnEnded {
+            thread_id: T.into(),
+            turn_id: "u-sched-1".into(),
+            outcome: Outcome::Interrupted,
+            cause: Some("server_shutdown".into()),
+            error: None,
+            cost_usd: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        s.turn_schedule_pin("u-sched-1").unwrap(),
+        Some(Some("dom".into()))
+    );
+    s.append(
+        far_future + 3,
+        &[Event::TurnStarted {
+            thread_id: T.into(),
+            turn_id: "u-sched-2".into(),
+            continues: Some("u-sched-1".into()),
+            origin: None,
+            sender: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(s.turn_schedule_pin("u-sched-1").unwrap(), None);
+    assert_eq!(
+        s.turn_schedule_pin("u-sched-2").unwrap(),
+        Some(Some("dom".into()))
+    );
+    s.append(
+        far_future + 4,
+        &[Event::TurnEnded {
+            thread_id: T.into(),
+            turn_id: "u-sched-2".into(),
+            outcome: Outcome::Completed,
+            cause: None,
+            error: None,
+            cost_usd: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(s.turn_schedule_pin("u-sched-2").unwrap(), None);
     assert_eq!(
         s.queued_schedule_pin("m-2").unwrap(),
         Some(Some("dom".into()))
@@ -1201,7 +1318,7 @@ fn scheduled_tasks_persist_fire_atomically_and_clean_up_on_archive_delete() {
 
     // Archiving the thread auto-cancels remaining active schedules.
     s.append(
-        far_future + 2,
+        far_future + 5,
         &[Event::ThreadArchived {
             thread_id: T.into(),
             archived: true,
@@ -1210,16 +1327,97 @@ fn scheduled_tasks_persist_fire_atomically_and_clean_up_on_archive_delete() {
     .unwrap();
     let arch2 = s.get_schedule("sch-2").unwrap().unwrap();
     assert_eq!(arch2.cancel_reason.as_deref(), Some("thread_archived"));
-    assert!(s.list_schedules(Some(T), false).unwrap().is_empty());
+    assert!(s.list_schedules(Some(T), None, false).unwrap().is_empty());
 
     // Deleting the thread deletes all schedule rows and remaining queued schedule pins.
     s.append(
-        far_future + 3,
+        far_future + 6,
         &[Event::ThreadDeleted {
             thread_id: T.into(),
         }],
     )
     .unwrap();
-    assert!(s.list_schedules(Some(T), true).unwrap().is_empty());
+    assert!(s.list_schedules(Some(T), None, true).unwrap().is_empty());
     assert_eq!(s.queued_schedule_pin("m-2").unwrap(), None);
+}
+
+#[test]
+fn schema_19_database_upgrades_cleanly_to_schema_20() {
+    let dir = std::env::temp_dir().join(format!(
+        "nc-store-mig19-20-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("state.sqlite");
+
+    // Simulate a database initialized at schema 19 (commit b042514) with a live scheduled task.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let migrations_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/migrations");
+        let mut files: Vec<_> = std::fs::read_dir(&migrations_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+            .collect();
+        files.sort();
+        assert!(files.len() >= 20);
+        for (i, path) in files.iter().take(19).enumerate() {
+            let sql = std::fs::read_to_string(path).unwrap();
+            conn.execute_batch(&sql).unwrap();
+            conn.pragma_update(None, "user_version", i + 1).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO scheduled_tasks \
+             (id, thread_id, client_request_id, pinned_domain, fire_hop, prompt, interval_secs, \
+              recurring, max_runs, runs, next_fire_at, created_at) \
+             VALUES ('legacy-sch', 't', 'req-1', 'dom-a', 1, 'old prompt', 60, 0, 1, 0, 5000, 1000)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Reopening via Store::open must apply migration 20 cleanly and support domain-scoped
+    // idempotency plus queued/turn schedule pin tables.
+    let mut store = Store::open(&db_path).unwrap();
+    assert_eq!(store.queued_schedule_pin("missing").unwrap(), None);
+    assert_eq!(store.turn_schedule_pin("missing").unwrap(), None);
+    let new_domain_task = nc_store::ScheduledTask {
+        id: "new-sch".into(),
+        thread_id: "t".into(),
+        client_request_id: Some("req-1".into()),
+        pinned_domain: Some("dom-b".into()),
+        fire_hop: 1,
+        prompt: "new prompt".into(),
+        interval_secs: 60,
+        recurring: false,
+        max_runs: Some(1),
+        runs: 0,
+        next_fire_at: 6000,
+        last_fired_at: None,
+        created_at: 2000,
+        cancelled_at: None,
+        cancel_reason: None,
+    };
+    let (_, dedup) = store.create_schedule(&new_domain_task, 16).unwrap();
+    assert!(!dedup);
+    assert_eq!(
+        store
+            .list_schedules(Some("t"), Some(Some("dom-a")), true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_schedules(Some("t"), Some(Some("dom-b")), true)
+            .unwrap()
+            .len(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

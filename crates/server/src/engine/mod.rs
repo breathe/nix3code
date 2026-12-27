@@ -657,33 +657,65 @@ impl Engine {
             // its parent notice commit together when the crash cap is reached.
             // A child turn explicitly cancelled by its parent before the crash
             // stays cancelled (no resurrection and no spurious parent wakeup).
-            let suppressed = self
-                .inner
-                .store
-                .lock()
-                .unwrap()
-                .is_turn_wakeup_suppressed(&turn_id)?;
+            let (suppressed, turn_pin) = {
+                let store = self.inner.store.lock().unwrap();
+                (
+                    store.is_turn_wakeup_suppressed(&turn_id)?,
+                    store.turn_schedule_pin(&turn_id)?,
+                )
+            };
             let mut detail = self
                 .thread(&thread.id)?
                 .ok_or_else(|| Error::NotFound(thread.id.clone()))?;
             if let Some(last) = detail.turns.last_mut() {
                 last.cause = Some(cause.into());
             }
-            let resume = !suppressed && continuation_allowed(&detail, now_ms());
+            let is_scheduled_sender = detail.turns.last().is_some_and(|u| {
+                matches!(
+                    &u.sender,
+                    Some(nc_protocol::Sender::Agent { thread_id: s_tid, title })
+                        if s_tid == &thread.id && title == "Scheduled task"
+                )
+            });
+            let schedule_domain_mismatch = match turn_pin {
+                Some(expected_domain) => {
+                    let shell = self.execution_shell()?;
+                    !shell
+                        .threads
+                        .iter()
+                        .find(|t| t.id == thread.id)
+                        .filter(|t| !t.archived)
+                        .is_some_and(|t| {
+                            agent_tools::thread_domain_id(&shell, t)
+                                .is_ok_and(|cur| cur == expected_domain.as_deref())
+                        })
+                }
+                None => is_scheduled_sender,
+            };
+            let resume =
+                !suppressed && !schedule_domain_mismatch && continuation_allowed(&detail, now_ms());
             let end_cause = if suppressed {
                 "cancelled"
+            } else if schedule_domain_mismatch {
+                "domain_changed"
             } else if resume {
                 cause
             } else {
                 "restart_limit"
+            };
+            let end_error = if schedule_domain_mismatch {
+                Some("Scheduled turn cancelled: thread authorization domain changed".into())
+            } else if !suppressed && !resume {
+                Some("Too many server restarts to continue".into())
+            } else {
+                None
             };
             self.inner.append(vec![Event::TurnEnded {
                 thread_id: thread.id.clone(),
                 turn_id: turn_id.clone(),
                 outcome: Outcome::Interrupted,
                 cause: Some(end_cause.into()),
-                error: (!suppressed && !resume)
-                    .then(|| "Too many server restarts to continue".into()),
+                error: end_error,
                 cost_usd: None,
             }])?;
             if resume {
@@ -914,10 +946,13 @@ impl Inner {
         let at = now_ms();
         // If promoting a queued message that originated from a scheduled task, revalidate its
         // pinned authorization domain atomically under the store lock before committing the turn.
-        // If the thread moved to another domain (or became invalid/archived) while busy, drop the
-        // stale queued prompt so it never runs under new authority and does not block the queue.
+        // Legacy unpinned scheduled queue entries (from pre-migration-20 databases) also fail closed.
+        // On mismatch, drop the stale queued prompt so it never runs under new authority and does
+        // not block subsequent queued messages.
         if let [
-            Event::TurnStarted { thread_id, .. },
+            Event::TurnStarted {
+                thread_id, sender, ..
+            },
             ..,
             Event::MessageUnqueued {
                 message_id,
@@ -925,19 +960,40 @@ impl Inner {
                 ..
             },
         ] = events.as_slice()
-            && let Some(expected_domain) = store.queued_schedule_pin(message_id)?
         {
-            let shell = self.restrict_subscriptions(store.shell()?);
-            let domain_ok = shell
-                .threads
-                .iter()
-                .find(|t| t.id == *thread_id)
-                .filter(|t| !t.archived)
-                .is_some_and(|t| {
-                    agent_tools::thread_domain_id(&shell, t)
-                        .is_ok_and(|cur| cur == expected_domain.as_deref())
-                });
-            if !domain_ok {
+            let is_scheduled_sender = matches!(
+                sender,
+                Some(nc_protocol::Sender::Agent { thread_id: s_tid, title })
+                    if s_tid == thread_id && title == "Scheduled task"
+            );
+            let pin_check = match store.queued_schedule_pin(message_id)? {
+                Some(expected_domain) => {
+                    let shell = self.restrict_subscriptions(store.shell()?);
+                    let ok = shell
+                        .threads
+                        .iter()
+                        .find(|t| t.id == *thread_id)
+                        .filter(|t| !t.archived)
+                        .is_some_and(|t| {
+                            agent_tools::thread_domain_id(&shell, t)
+                                .is_ok_and(|cur| cur == expected_domain.as_deref())
+                        });
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err("scheduled prompt dropped: thread authorization domain changed")
+                    }
+                }
+                None if is_scheduled_sender
+                    && store
+                        .thread(thread_id)?
+                        .is_some_and(|d| d.queued.iter().any(|q| q.id == *message_id)) =>
+                {
+                    Err("scheduled prompt dropped: missing domain pin")
+                }
+                None => Ok(()),
+            };
+            if let Err(reason) = pin_check {
                 let drop_event = Event::MessageUnqueued {
                     thread_id: thread_id.clone(),
                     message_id: message_id.clone(),
@@ -954,9 +1010,54 @@ impl Inner {
                     at,
                     event: drop_event,
                 }));
-                return Err(Error::Invalid(
-                    "scheduled prompt dropped: thread authorization domain changed".into(),
-                ));
+                return Err(Error::Invalid(reason.into()));
+            }
+        }
+        // Similarly, if continuing a restart-interrupted scheduled turn, revalidate its persisted
+        // turn domain pin atomically under the store lock before committing the continuation turn.
+        if let [
+            Event::TurnStarted {
+                thread_id,
+                continues: Some(prev_turn_id),
+                sender,
+                ..
+            },
+            ..,
+        ] = events.as_slice()
+        {
+            let is_scheduled_sender = matches!(
+                sender,
+                Some(nc_protocol::Sender::Agent { thread_id: s_tid, title })
+                    if s_tid == thread_id && title == "Scheduled task"
+            );
+            let pin_check = match store.turn_schedule_pin(prev_turn_id)? {
+                Some(expected_domain) => {
+                    let shell = self.restrict_subscriptions(store.shell()?);
+                    let ok = shell
+                        .threads
+                        .iter()
+                        .find(|t| t.id == *thread_id)
+                        .filter(|t| !t.archived)
+                        .is_some_and(|t| {
+                            agent_tools::thread_domain_id(&shell, t)
+                                .is_ok_and(|cur| cur == expected_domain.as_deref())
+                        });
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(
+                            "scheduled turn continuation refused: thread authorization domain changed",
+                        )
+                    }
+                }
+                None if is_scheduled_sender => {
+                    Err("scheduled turn continuation refused: missing domain pin")
+                }
+                None => Ok(()),
+            };
+            if let Err(reason) = pin_check {
+                let _ = store.clear_turn_schedule_pin(prev_turn_id);
+                return Err(Error::Invalid(reason.into()));
             }
         }
         let mut wakeup = nc_store::WakeupCommit {

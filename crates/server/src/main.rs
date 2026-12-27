@@ -575,7 +575,7 @@ fn usage_report(args: &[&str]) -> Result<(), Error> {
 
 fn schedules_cmd(args: &[&str]) -> Result<(), Error> {
     if let ["cancel", id] = args {
-        let cancelled = store()?.cancel_schedule(id, None, now_ms(), "user_cancelled")?;
+        let cancelled = store()?.cancel_schedule(id, None, None, now_ms(), "user_cancelled")?;
         if cancelled {
             println!("cancelled schedule {id}");
             return Ok(());
@@ -606,7 +606,7 @@ fn schedules_cmd(args: &[&str]) -> Result<(), Error> {
             }
         }
     }
-    let tasks = store()?.list_schedules(thread_id, include_inactive)?;
+    let tasks = store()?.list_schedules(thread_id, None, include_inactive)?;
     for t in tasks {
         let state = t.cancel_reason.as_deref().unwrap_or("active");
         let cadence = if t.recurring {

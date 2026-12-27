@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/017_admissions.sql"),
     include_str!("migrations/018_wakeup_state.sql"),
     include_str!("migrations/019_schedules.sql"),
+    include_str!("migrations/020_schedule_pins.sql"),
 ];
 
 #[derive(Debug)]
@@ -273,7 +274,43 @@ impl Store {
                 }
                 _ => {}
             }
-            if let Event::MessageUnqueued { message_id, .. } = e {
+            if let Event::TurnStarted {
+                turn_id,
+                continues: Some(prev_turn_id),
+                ..
+            } = e
+            {
+                tx.execute(
+                    "INSERT OR REPLACE INTO turn_schedule_pins (turn_id, thread_id, pinned_domain) \
+                     SELECT ?1, thread_id, pinned_domain FROM turn_schedule_pins WHERE turn_id = ?2",
+                    params![turn_id, prev_turn_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM turn_schedule_pins WHERE turn_id = ?1",
+                    [prev_turn_id],
+                )?;
+            }
+            if let Event::TurnEnded { turn_id, cause, .. } = e
+                && !matches!(cause.as_deref(), Some("server_restart" | "server_shutdown"))
+            {
+                tx.execute(
+                    "DELETE FROM turn_schedule_pins WHERE turn_id = ?1",
+                    [turn_id],
+                )?;
+            }
+            if let Event::MessageUnqueued {
+                message_id,
+                started_turn,
+                ..
+            } = e
+            {
+                if let Some(turn_id) = started_turn {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO turn_schedule_pins (turn_id, thread_id, pinned_domain) \
+                         SELECT ?1, thread_id, pinned_domain FROM queued_schedule_pins WHERE message_id = ?2",
+                        params![turn_id, message_id],
+                    )?;
+                }
                 tx.execute(
                     "DELETE FROM queued_wakeup_hops WHERE message_id = ?1",
                     [message_id],
@@ -317,6 +354,10 @@ impl Store {
                 )?;
                 tx.execute(
                     "DELETE FROM queued_schedule_pins WHERE thread_id = ?1",
+                    [thread_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM turn_schedule_pins WHERE thread_id = ?1",
                     [thread_id],
                 )?;
             }

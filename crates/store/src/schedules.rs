@@ -74,9 +74,9 @@ impl Store {
                 .query_row(
                     &format!(
                         "SELECT {COLS} FROM scheduled_tasks \
-                         WHERE thread_id = ?1 AND client_request_id = ?2"
+                         WHERE thread_id = ?1 AND pinned_domain IS ?2 AND client_request_id = ?3"
                     ),
-                    params![task.thread_id, req_id],
+                    params![task.thread_id, task.pinned_domain, req_id],
                     row_to_task,
                 )
                 .optional()?;
@@ -159,38 +159,81 @@ impl Store {
             .optional()?)
     }
 
-    /// List scheduled tasks, optionally filtered to one thread and/or active-only.
+    /// Return the pinned domain carried by an active or restart-interrupted scheduled turn.
+    pub fn turn_schedule_pin(&self, turn_id: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pinned_domain FROM turn_schedule_pins WHERE turn_id = ?1",
+                [turn_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?)
+    }
+
+    /// Delete any persisted scheduled-turn domain pin for `turn_id`.
+    pub fn clear_turn_schedule_pin(&self, turn_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM turn_schedule_pins WHERE turn_id = ?1",
+            [turn_id],
+        )?;
+        Ok(())
+    }
+
+    /// List scheduled tasks, optionally filtered by `thread_id`, `pinned_domain`
+    /// (`Some(d)` requires `pinned_domain IS d`; `None` returns all domains), and active-only.
     pub fn list_schedules(
         &self,
         thread_id: Option<&str>,
+        pinned_domain: Option<Option<&str>>,
         include_inactive: bool,
     ) -> Result<Vec<ScheduledTask>> {
+        let (filter_domain, domain_val) = match pinned_domain {
+            Some(d) => (1i64, d),
+            None => (0i64, None),
+        };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {COLS} FROM scheduled_tasks \
              WHERE (?1 IS NULL OR thread_id = ?1) \
-               AND (?2 = 1 OR cancelled_at IS NULL) \
+               AND (?2 = 0 OR pinned_domain IS ?3) \
+               AND (?4 = 1 OR cancelled_at IS NULL) \
              ORDER BY cancelled_at IS NOT NULL, next_fire_at ASC, created_at ASC, id ASC"
         ))?;
         let rows = stmt
-            .query_map(params![thread_id, i64::from(include_inactive)], row_to_task)?
+            .query_map(
+                params![
+                    thread_id,
+                    filter_domain,
+                    domain_val,
+                    i64::from(include_inactive)
+                ],
+                row_to_task,
+            )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
-    /// Cancel an active schedule by exact id (optionally restricted to `thread_id`).
-    /// Returns `true` if an active schedule was cancelled.
+    /// Cancel an active schedule by exact id, optionally restricted to `thread_id` and
+    /// `pinned_domain`. Returns `true` if an active schedule was cancelled.
     pub fn cancel_schedule(
         &self,
         id: &str,
         thread_id: Option<&str>,
+        pinned_domain: Option<Option<&str>>,
         now_ms: i64,
         reason: &str,
     ) -> Result<bool> {
+        let (filter_domain, domain_val) = match pinned_domain {
+            Some(d) => (1i64, d),
+            None => (0i64, None),
+        };
         let n = self.conn.execute(
             "UPDATE scheduled_tasks \
              SET cancelled_at = ?1, cancel_reason = ?2 \
-             WHERE id = ?3 AND cancelled_at IS NULL AND (?4 IS NULL OR thread_id = ?4)",
-            params![now_ms, reason, id, thread_id],
+             WHERE id = ?3 AND cancelled_at IS NULL \
+               AND (?4 IS NULL OR thread_id = ?4) \
+               AND (?5 = 0 OR pinned_domain IS ?6)",
+            params![now_ms, reason, id, thread_id, filter_domain, domain_val],
         )?;
         Ok(n > 0)
     }
