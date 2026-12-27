@@ -2,11 +2,6 @@
   description = "nix3code: a coding-agent environment with native clients";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-  # nixpkgs' rustc ships std for the host only; fenix adds the iOS std libraries.
-  inputs.fenix = {
-    url = "git+https://github.com/nix-community/fenix?shallow=1";
-    inputs.nixpkgs.follows = "nixpkgs";
-  };
 
   # Checks with evidence, and the gate main must pass: see docs/decisions.md, "provable".
   inputs.provable = {
@@ -18,7 +13,6 @@
     {
       self,
       nixpkgs,
-      fenix,
       provable,
       ...
     }:
@@ -63,23 +57,14 @@
 
       toolchainFor =
         pkgs:
-        let
-          inherit (pkgs.stdenv.hostPlatform) isDarwin system;
-          toolchain = fenix.packages.${system};
-        in
-        toolchain.combine (
-          [
-            toolchain.stable.cargo
-            toolchain.stable.rustc
-            toolchain.stable.clippy
-            toolchain.stable.rustfmt
-            toolchain.stable.rust-src
-          ]
-          ++ pkgs.lib.optionals isDarwin [
-            toolchain.targets.aarch64-apple-ios.stable.rust-std
-            toolchain.targets.aarch64-apple-ios-sim.stable.rust-std
-          ]
-        );
+        provable.lib.rust {
+          inherit self pkgs;
+          components = [ "rust-src" ];
+          targets = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+            "aarch64-apple-ios"
+            "aarch64-apple-ios-sim"
+          ];
+        };
 
       linuxLinker = pkgs: [
         pkgs.mold

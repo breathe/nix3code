@@ -6,7 +6,7 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 
 ## Toolchain
 
-- Rust comes from fenix (stable) on every system, so the iOS std targets are available. The
+- Rust follows Provable’s shared toolchain. Darwin adds the device and simulator iOS targets. The
   Rust build runs outside Xcode (`nix develop -c <build script>`); Xcode only links a prebuilt
   XCFramework, so a Swift edit never rebuilds Rust. Generated Swift bindings are not committed.
 - The XCFramework is recreated only when headers change; otherwise only the `.a` files are
