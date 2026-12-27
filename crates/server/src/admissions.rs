@@ -309,6 +309,35 @@ fn parse(job: &Admission, v: &Value) -> Observation {
             .collect()
     };
     let mut result = json!({"came":end["came"],"channel":end["channel"],"branch":end["branch"],"runs":runs,"unread":!v["unread"].is_null()});
+    // The admission decision stands even when the optional explanation is
+    // missing or newer than this reader. Never forward why, pass paths or keys.
+    if let Some(unmet) = v["unmet"].as_array().filter(|items| !items.is_empty()) {
+        let rows: Vec<_> = unmet
+            .iter()
+            .filter_map(|r| {
+                let kind = r["kind"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "check" | "build" | "channel" | "lock"))?;
+                let system = r["system"].as_str().filter(|s| step_name(s))?;
+                let name = r["name"].as_str().filter(|s| step_name(s))?;
+                let reason = r["reason"].as_str().filter(|s| {
+                    matches!(
+                        *s,
+                        "failed"
+                            | "not_run"
+                            | "blocked"
+                            | "no_answer"
+                            | "not_shared"
+                            | "unreadable"
+                    )
+                });
+                Some(json!({"kind":kind,"system":system,"name":name,"reason":reason}))
+            })
+            .take(64)
+            .collect();
+        result["unmet_omitted"] = json!(unmet.len() - rows.len());
+        result["unmet"] = Value::Array(rows);
+    }
     if v["schema"] == "provable.attempt_shown.v3" && !end["effect"].is_null() {
         if !matches!(
             end["effect"].as_str(),
@@ -751,6 +780,21 @@ mod tests {
         v3["schema"] = json!("provable.attempt_shown.v3");
         v3["began"] = json!({"name":"id","kind":"admission","of":"main","commit":"sha"});
         assert!(matches!(parse(&job, &v3), Observation::Ended(ref value) if value == &result));
+        let mut refused = v3.clone();
+        refused["state"] = json!("ended");
+        refused["end"] = json!({"came":"refused"});
+        refused["unmet"] = json!([
+            {"kind":"check","system":"x86_64-linux","name":"tests","reason":"no_answer","why":"private","pass":"/private"},
+            {"kind":"build","system":"aarch64-darwin","name":"app","reason":"private"},
+            {"kind":"check","system":"x86_64-linux","name":"../private","reason":"failed"}
+        ]);
+        let Observation::Ended(report) = parse(&job, &refused) else {
+            panic!()
+        };
+        assert_eq!(report["unmet"][0]["reason"], "no_answer");
+        assert_eq!(report["unmet"][1]["reason"], Value::Null);
+        assert_eq!(report["unmet_omitted"], 1);
+        assert!(!report.to_string().contains("private"));
         for field in ["name", "commit", "kind", "of"] {
             let mut wrong = v3.clone();
             wrong["began"]["target"] = json!("main");

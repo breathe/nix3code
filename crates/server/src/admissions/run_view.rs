@@ -7,6 +7,55 @@ fn name(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| step_name(s))
 }
 
+// Only observed wall time bounds coverage. Concurrent work across cores can
+// consume more CPU seconds than the elapsed interval. Never sum across steps.
+fn machine_activity(v: &Value) -> Option<Value> {
+    let duration = v["step_seconds"].as_f64()?;
+    let covered = v["covered_seconds"].as_f64()?;
+    if covered <= 0. || covered > duration {
+        return None;
+    }
+    let cpu = |key: &str| v["cpu_seconds"][key].as_f64().filter(|n| *n >= 0.);
+    let mut activity = json!({
+        "step_seconds":duration, "covered_seconds":covered,
+        "cpu_seconds":{
+            "step":cpu("step")?,
+            "rest_of_run":cpu("rest_of_run")?,
+            "outside_run":cpu("outside_run")?,
+        }
+    });
+    // Build each group from numeric fields only. The same record can contain
+    // a host-wide inventory of programs outside this thread's domain.
+    let memory = &v["memory"];
+    if let (Some(total), Some(peak), Some(moved), Some(returned)) = (
+        memory["total_bytes"].as_u64(),
+        memory["used_peak_bytes"].as_u64(),
+        memory["moved_out_bytes"].as_u64(),
+        memory["returned_bytes"].as_u64(),
+    ) && total > 0
+        && peak <= total
+    {
+        activity["memory"] = json!({"total_bytes":total,"used_peak_bytes":peak,
+            "moved_out_bytes":moved,"returned_bytes":returned});
+        if let Some(wait) = memory["waited_seconds"].as_f64().filter(|n| *n >= 0.) {
+            activity["memory"]["waited_seconds"] = json!(wait);
+        }
+    }
+    if let (Some(read), Some(written)) = (
+        v["disk"]["read_bytes"].as_u64(),
+        v["disk"]["written_bytes"].as_u64(),
+    ) {
+        activity["disk"] = json!({"read_bytes":read,"written_bytes":written});
+    }
+    if let (Some(busy), Some(readings)) = (v["gpu"]["busy"].as_f64(), v["gpu"]["readings"].as_u64())
+        && (0.0..=1.0).contains(&busy)
+        && readings > 0
+    {
+        activity["gpu"] = json!({"busy":busy,"readings":readings});
+    }
+    Some(activity)
+}
+
 fn step(v: &Value) -> Option<Value> {
     let mut row = json!({"step":name(&v["step"])?, "record":v["record"].as_str()?});
     match v["record"].as_str()? {
@@ -16,12 +65,22 @@ fn step(v: &Value) -> Option<Value> {
     }
     let state = step_state(&v["state"])?;
     row["state"] = json!(state);
+    if matches!(state, "Blocked" | "NotStarted")
+        && let Some(producer) = name(&v["producer"])
+    {
+        row["producer"] = json!(producer);
+    }
     if let Some(code) = v["cause"].as_str().filter(|s| {
         !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
     }) {
         row["cause"] = json!(code);
     }
     let out = &v["output"];
+    if state != "Reused"
+        && let Some(activity) = machine_activity(&out["machine_activity"])
+    {
+        row["machine_activity"] = activity;
+    }
     if state == "Reused"
         && let Some(id) = out["reuse"]["run"].as_str().filter(|s| run_id(s))
     {
@@ -77,6 +136,58 @@ fn step(v: &Value) -> Option<Value> {
         });
     }
     Some(row)
+}
+
+#[test]
+fn machine_counters_omit_unavailable_groups_and_program_identities() {
+    let mut v = json!({"step_seconds":3,"covered_seconds":2,
+        "cpu_seconds":{"step":0,"rest_of_run":1,"outside_run":2},
+        "memory":{"total_bytes":100,"used_peak_bytes":80,"moved_out_bytes":0,
+                  "returned_bytes":0,"waited_seconds":0.25,"label":"private"},
+        "disk":{"read_bytes":0,"written_bytes":42,"path":"private"},
+        "gpu":{"busy":0.25,"readings":3,"device":"private"},
+        "other_programs":{"most":[{"name":"private"}]}});
+    let projected = machine_activity(&v).unwrap();
+    assert!(!projected.to_string().contains("private"));
+    assert!(projected.get("other_programs").is_none());
+    assert_eq!(projected["disk"]["read_bytes"], 0);
+    assert_eq!(projected["memory"]["waited_seconds"], 0.25);
+    assert_eq!(projected["gpu"]["readings"], 3);
+    v["memory"]["used_peak_bytes"] = json!(101);
+    v["disk"]["read_bytes"] = Value::Null;
+    v["gpu"]["busy"] = json!(1.1);
+    let partial = machine_activity(&v).unwrap();
+    for key in ["memory", "disk", "gpu"] {
+        assert!(partial.get(key).is_none());
+    }
+}
+
+#[test]
+fn idle_step_can_overlap_other_work_without_covering_the_entire_step() {
+    let activity = json!({"step_seconds":10,"covered_seconds":2,
+        "cpu_seconds":{"step":0,"rest_of_run":1,"outside_run":6,"processes":["private"]}});
+    let mut record = json!({"record":"read","step":"idle","state":"Succeeded",
+        "output":{"machine_activity":activity,"machine":{"waited_seconds":1}}});
+    let row = step(&record).unwrap();
+    assert_eq!(row["machine_activity"]["cpu_seconds"]["outside_run"], 6.);
+    assert_eq!(row["machine_activity"]["cpu_seconds"]["step"], 0.);
+    assert_eq!(row["machine_activity"]["covered_seconds"], 2.);
+    assert!(!row.to_string().contains("private"));
+    for (path, bad) in [
+        ("/covered_seconds", json!(0)),
+        ("/covered_seconds", json!(11)),
+        ("/cpu_seconds/outside_run", Value::Null),
+        ("/cpu_seconds/step", json!(-1)),
+    ] {
+        let mut changed = activity.clone();
+        *changed.pointer_mut(path).unwrap() = bad;
+        assert!(machine_activity(&changed).is_none());
+    }
+    record["state"] = json!("Reused");
+    assert!(step(&record).unwrap().get("machine_activity").is_none());
+    record["state"] = json!("Succeeded");
+    record["output"]["machine_activity"] = Value::Null;
+    assert!(step(&record).unwrap().get("machine_activity").is_none());
 }
 
 pub(super) fn summary(v: &Value, run: &str, task: &str, target: &str) -> Result<Value> {

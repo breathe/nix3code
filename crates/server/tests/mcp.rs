@@ -3353,7 +3353,9 @@ async fn inspect_run_through_authenticated_mcp() {
         "steps/01_compile.json",
         json!({"schema":"provable.step.v1","run":"check-1","step":"compile",
         "position":1,"attempt":1,"kind":"build","acts_as":"nobody","state":"Failed",
-        "cause":{"code":"tests_failed","summary":"private detail"},"output":{"scheduled":{"waited_seconds":2.5}}}),
+        "cause":{"code":"tests_failed","summary":"private detail"},"output":{"scheduled":{"waited_seconds":2.5},
+        "machine_activity":{"step_seconds":4,"covered_seconds":2,"cpu_seconds":{
+            "step":1,"rest_of_run":0.5,"outside_run":4.5,"extra":"private detail"}}}}),
     );
     let project = e.add_project(&repo, "project").unwrap();
     let account = e.add_account("test").unwrap();
@@ -3394,8 +3396,106 @@ async fn inspect_run_through_authenticated_mcp() {
         "{reply}"
     );
     assert_eq!(result["inspection"]["steps"][0]["waited_seconds"], 2.5);
+    let activity = &result["inspection"]["steps"][0]["machine_activity"];
+    assert_eq!(activity["covered_seconds"], 2.);
+    assert_eq!(activity["step_seconds"], 4.);
+    assert_eq!(activity["cpu_seconds"]["outside_run"], 4.5);
     assert_eq!(result["result"]["came"], "refused");
     assert!(!reply.to_string().contains("private detail"));
+}
+
+/// Run via spikes/observation/schedule --inspect. Only the watcher receipt is
+/// seeded. Recover the decision and run links from the real attempt.
+#[tokio::test]
+#[ignore = "requires disposable Barz admission records"]
+async fn inspect_barz_admission() {
+    let w = world("barz-inspect").await;
+    let e = &w.server.engine;
+    let env = |k| std::env::var(k).unwrap();
+    e.set_provable(env("NC_RUN_READER").into());
+    let cwd = env("NC_TRIAL_PROJECT");
+    let id = env("NC_TRIAL_ATTEMPT");
+    let project = e.add_project(std::path::Path::new(&cwd), "Barz").unwrap();
+    let account = e.add_account("test").unwrap();
+    let owner = e
+        .create_thread(&project, &account, "owner", "haiku")
+        .unwrap();
+    let job = nc_store::Admission {
+        id: id.clone(),
+        project,
+        cwd,
+        target: "trial".into(),
+        rev: env("NC_TRIAL_REV"),
+        owner: owner.clone(),
+        started: 1,
+        state: "starting".into(),
+        result: None,
+    };
+    nc_store::Store::open(&w.dir.join("home/state.sqlite"))
+        .unwrap()
+        .claim_admission(&job, "request")
+        .unwrap();
+    e.recover().await.unwrap();
+    let grant = w
+        .server
+        .mint_agent_run(&owner, Duration::from_secs(60))
+        .unwrap();
+    let ask = async |arguments: Value| {
+        let (status, reply) = post_mcp(w.addr,&grant.key,&grant.token,&owner,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"provable_admission_status","arguments":arguments}})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reply = ask(json!({"client_request_id":"request"})).await;
+            if !reply["result"].is_null() {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let run = receipt["result"]["runs"][0].as_str().unwrap();
+    let reply = ask(json!({"task_id":id,"run":run})).await;
+    println!("{}", reply["inspection"]);
+    let steps = reply["inspection"]["steps"].as_array().unwrap();
+    let step = |name: &str| steps.iter().find(|s| s["step"] == name).unwrap();
+    let state = |name: &str| step(name)["state"].as_str().unwrap();
+    assert_eq!(step("score-think")["supervision"]["gone"], true);
+    let activity = &step("score-think")["machine_activity"];
+    assert!(activity["step_seconds"].as_f64().unwrap() >= 3.);
+    assert!(activity["covered_seconds"].as_f64().unwrap() > 0.);
+    assert!(!reply.to_string().contains("other_programs"));
+    let expected = if id == "broken" {
+        assert_eq!(step("score-think")["cause"], "check_failed");
+        assert_eq!(step("report")["cause"], "producer_not_passed");
+        assert_eq!(step("report")["producer"], "score-think");
+        ["Succeeded", "Failed", "NotStarted"]
+    } else {
+        assert_eq!(step("score-plain")["reused_from_run"], env("NC_PRIOR_RUN"));
+        assert!(step("score-plain").get("tree_usage").is_none());
+        assert!(step("score-plain").get("machine_activity").is_none());
+        assert_eq!(
+            step("report")["inputs"],
+            json!(["score-plain", "score-think"])
+        );
+        ["Reused", "Succeeded", "Succeeded"]
+    };
+    assert_eq!(
+        ["score-plain", "score-think", "report"].map(state),
+        expected
+    );
+    assert_eq!(
+        receipt["result"]["came"],
+        if id == "broken" {
+            "checks_failed"
+        } else {
+            "admitted"
+        }
+    );
 }
 
 #[tokio::test]

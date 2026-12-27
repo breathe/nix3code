@@ -32,7 +32,11 @@ shrink to nothing.
   lists live runs and their steps. Pass a linked `run` alone for up to 64 step
   summaries, failed and uncertain first. Requires Provable `show run` with a
   matching attempt. An unavailable reader leaves the admission result intact.
-  Tree usage covers the command and its children. Missing supervision says
+  When present, `result.unmet` gives requirement names and known refusal
+  reasons. A blocked step may name its producer. Tree usage covers the
+  command and its children. Optional `machine_activity` reports CPU coverage
+  during the command and machine-wide memory, disk and sampled GPU activity
+  where available. MCP omits the host program inventory. Missing supervision says
   nothing about cleanup. Pass a linked `run`, a step name as `check`, and
   optionally `after` from the last `sample.next_after` for up to 64 event summaries.
   V1 attempts expose run IDs at completion only. Standalone proving remains synchronous.
