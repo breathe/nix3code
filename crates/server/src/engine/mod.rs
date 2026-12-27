@@ -390,12 +390,15 @@ struct Ended {
     parent: Option<(String, u8)>,
 }
 
-/// A live provider session and the specific turn id currently submitted to it (if any).
-/// Binding `turn_id` to the exact session prevents a retired pump from ever learning or ending a
-/// replacement session's turn.
+/// A live provider session, the specific turn id currently submitted to it (if any), and the
+/// authorization domain active when that process was started.
+/// Binding `turn_id` prevents a retired pump from ending a replacement session's turn; binding
+/// `domain_id` prevents reusing a process started under another domain's authorities even when
+/// no MCP bridge renewal handle is attached (such as sessions started during `recover()`).
 pub(super) struct LiveRun {
     pub(super) session: Arc<dyn AgentSession>,
     pub(super) turn_id: Option<String>,
+    pub(super) domain_id: Option<String>,
 }
 
 pub(super) struct Inner {

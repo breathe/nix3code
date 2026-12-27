@@ -4575,4 +4575,150 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
         Some("domain_changed")
     );
     e3c.shutdown().await;
+
+    // 14. Recovery session reuse across domain oscillation (A -> B -> A without MCP bridge):
+    // A schedule pinned to dom_oss survives a restart where an unrelated turn resumes under
+    // dom_work (leaving a live recovered session with dom_work authorities and no MCP renewal
+    // handle). Moving project + login back to dom_oss before the schedule fires must NOT reuse
+    // dom_work's provider process — it must retire it and spawn a fresh process under dom_oss.
+    let fake4a = Fake::default();
+    let cfg4a = nc_server::Config {
+        home: w.dir.join("home"),
+        claude: std::path::PathBuf::from("/nix/store/fake/bin/claude"),
+        git: nc_server::testkit::git(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let e4a =
+        nc_server::Engine::open(cfg4a, std::sync::Arc::new(FakeLauncher(fake4a.clone()))).unwrap();
+    // Place move_dir + a_move in dom_oss and create a dom_oss-pinned schedule.
+    e4a.set_domain(
+        Some(&dom_work),
+        "work",
+        &[work_dir.to_string_lossy().into_owned()],
+        &[],
+    )
+    .unwrap();
+    e4a.set_domain(
+        Some(&dom_oss),
+        "oss",
+        &[
+            oss_dir.to_string_lossy().into_owned(),
+            move_dir.to_string_lossy().into_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    e4a.assign_account(&a_move, Some(&dom_oss)).unwrap();
+    let t_osc = e4a
+        .create_thread(&p_move, &a_move, "Oscillating Domain", "haiku")
+        .unwrap();
+    let (osc_sched, _) = e4a
+        .create_schedule_for_agent(
+            &t_osc,
+            Some(&dom_oss),
+            nc_server::engine::schedules::CreateScheduleRequest {
+                prompt: "OSS_AFTER_WORK_RECOVERY",
+                interval_secs: 600,
+                recurring: false,
+                max_runs: None,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    // Move to dom_work, start an unrelated hung turn, and shut down.
+    e4a.set_domain(
+        Some(&dom_oss),
+        "oss",
+        &[oss_dir.to_string_lossy().into_owned()],
+        &[],
+    )
+    .unwrap();
+    e4a.set_domain(
+        Some(&dom_work),
+        "work",
+        &[
+            work_dir.to_string_lossy().into_owned(),
+            move_dir.to_string_lossy().into_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    e4a.assign_account(&a_move, Some(&dom_work)).unwrap();
+    fake4a.script(vec![Step::Hang("unrelated turn in work".into())]);
+    e4a.send(&t_osc, "unrelated turn").await.unwrap();
+    e4a.shutdown().await;
+
+    // Reopen with NO MCP bridge attached (matching main.rs startup before attach_mcp_bridge),
+    // recover the unrelated turn under dom_work so a live dom_work session sits in `runs`.
+    let fake4b = Fake::default();
+    fake4b.script(vec![Step::Text("resumed in work".into())]);
+    let cfg4b = nc_server::Config {
+        home: w.dir.join("home"),
+        claude: std::path::PathBuf::from("/nix/store/fake/bin/claude"),
+        git: nc_server::testkit::git(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let e4b =
+        nc_server::Engine::open(cfg4b, std::sync::Arc::new(FakeLauncher(fake4b.clone()))).unwrap();
+    e4b.recover().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = e4b.thread(&t_osc).unwrap().unwrap();
+        if d.turns.len() == 2 && d.thread.active_turn_id.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recovered dom_work turn did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let starts_after_work_recovery = fake4b.starts().len();
+    assert!(starts_after_work_recovery >= 1);
+
+    // Move move_dir + a_move back to dom_oss and fire the dom_oss-pinned schedule.
+    e4b.set_domain(
+        Some(&dom_work),
+        "work",
+        &[work_dir.to_string_lossy().into_owned()],
+        &[],
+    )
+    .unwrap();
+    e4b.set_domain(
+        Some(&dom_oss),
+        "oss",
+        &[
+            oss_dir.to_string_lossy().into_owned(),
+            move_dir.to_string_lossy().into_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    e4b.assign_account(&a_move, Some(&dom_oss)).unwrap();
+
+    fake4b.script(vec![Step::Text("fresh oss process".into())]);
+    assert_eq!(
+        e4b.fire_due_schedules(osc_sched.next_fire_at + 100)
+            .unwrap(),
+        1
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = e4b.thread(&t_osc).unwrap().unwrap();
+        if d.turns.len() == 3 && d.thread.active_turn_id.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "scheduled turn did not finish");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        fake4b.starts().len(),
+        starts_after_work_recovery + 1,
+        "scheduled turn under dom_oss must retire dom_work's recovered session and spawn a fresh process"
+    );
+    e4b.shutdown().await;
 }

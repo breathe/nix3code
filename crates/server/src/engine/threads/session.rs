@@ -72,6 +72,7 @@ impl Engine {
                     .into(),
             ));
         }
+        let current_domain_id = domain.map(|d| d.id.clone());
         let cwd = workdir(&shell, thread)?;
         let devshell = self.inner.devshell.resolve(&cwd, &self.inner.cfg.env).await;
         let existing = self
@@ -80,8 +81,8 @@ impl Engine {
             .lock()
             .unwrap()
             .get(&thread.id)
-            .map(|r| r.session.clone());
-        if let Some(s) = existing {
+            .map(|r| (r.session.clone(), r.domain_id.clone()));
+        if let Some((s, session_domain_id)) = existing {
             let active_fp = self
                 .inner
                 .session_devshell_fp
@@ -90,7 +91,15 @@ impl Engine {
                 .get(&thread.id)
                 .cloned()
                 .flatten();
-            let mcp_fresh = if active_fp == devshell.fingerprint {
+            let reusable = if session_domain_id != current_domain_id {
+                tracing::info!(
+                    thread = %thread.id,
+                    old_domain = ?session_domain_id,
+                    new_domain = ?current_domain_id,
+                    "thread authorization domain changed; restarting provider session with updated authorities"
+                );
+                false
+            } else if active_fp == devshell.fingerprint {
                 // Clone out of the map before invoking `renew()` so the `session_mcp_renew`
                 // lock is never held while renewal queries `store`.
                 let renew = self
@@ -123,7 +132,7 @@ impl Engine {
                 );
                 false
             };
-            if mcp_fresh {
+            if reusable {
                 return Ok((s, devshell.error.is_some()));
             }
             // Never retire or replace a live session while it still owns an active turn.
@@ -339,6 +348,7 @@ impl Engine {
                     LiveRun {
                         session: session.clone(),
                         turn_id: None,
+                        domain_id: current_domain_id,
                     },
                 );
                 true

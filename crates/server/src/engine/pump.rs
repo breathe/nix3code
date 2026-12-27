@@ -642,6 +642,7 @@ mod tests {
             super::super::LiveRun {
                 session: session.clone(),
                 turn_id: None,
+                domain_id: None,
             },
         );
 
@@ -704,6 +705,7 @@ mod tests {
             super::super::LiveRun {
                 session: session.clone(),
                 turn_id: Some("active-turn".into()),
+                domain_id: None,
             },
         );
         // Force `!mcp_fresh` via a failing MCP renew handle while `turn_id` is active.
@@ -784,6 +786,31 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+
+        // Also verify LiveRun domain mismatch forces session retirement even with no MCP renewal
+        // handle attached (e.g. a recovered session started under dom_a when thread is now dom_b).
+        let stale_session: Arc<dyn AgentSession> = Arc::new(DummySession);
+        e.inner.runs.lock().unwrap().insert(
+            t.clone(),
+            super::super::LiveRun {
+                session: stale_session.clone(),
+                turn_id: None,
+                domain_id: Some(dom_a.clone()),
+            },
+        );
+        e.inner
+            .session_devshell_fp
+            .lock()
+            .unwrap()
+            .insert(t.clone(), None);
+        // DummyProvider::start returns Provider("unused"), proving ensure_session refused to
+        // reuse `stale_session` and retired it to start a fresh session under dom_b.
+        let res = e.ensure_session(&detail, Some(Some(dom_b.as_str()))).await;
+        assert!(matches!(res, Err(crate::engine::Error::Provider(_))));
+        assert!(
+            !e.inner.runs.lock().unwrap().contains_key(&t),
+            "cross-domain session must be retired before reuse"
+        );
         e.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
     }
