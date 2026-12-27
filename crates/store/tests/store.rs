@@ -1382,18 +1382,9 @@ fn schema_19_database_upgrades_cleanly_to_schema_20() {
     // Simulate a database initialized at schema 19 (commit b042514) with a live scheduled task.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let migrations_dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/migrations");
-        let mut files: Vec<_> = std::fs::read_dir(&migrations_dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "sql"))
-            .collect();
-        files.sort();
-        assert!(files.len() >= 20);
-        for (i, path) in files.iter().take(19).enumerate() {
-            let sql = std::fs::read_to_string(path).unwrap();
-            conn.execute_batch(&sql).unwrap();
+        assert!(nc_store::MIGRATIONS.len() >= 20);
+        for (i, sql) in nc_store::MIGRATIONS.iter().take(19).enumerate() {
+            conn.execute_batch(sql).unwrap();
             conn.pragma_update(None, "user_version", i + 1).unwrap();
         }
         conn.execute(

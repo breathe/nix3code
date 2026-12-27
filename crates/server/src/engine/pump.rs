@@ -752,6 +752,7 @@ mod tests {
             vec![Arc::new(DummyProvider)],
         )
         .unwrap();
+        e.set_confinement_mode(crate::ConfinementMode::Disabled);
         let dom_a = e
             .set_domain(None, "a", &[proj.to_string_lossy().into_owned()], &[])
             .unwrap();

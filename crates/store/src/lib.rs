@@ -23,7 +23,8 @@ mod trust;
 
 pub use trust::{Device, ENROLLMENT_TTL_MS, Enrollment};
 
-const MIGRATIONS: &[&str] = &[
+/// Embedded SQLite schema migrations, in version order (`user_version = 1..=MIGRATIONS.len()`).
+pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_trust.sql"),
     include_str!("migrations/003_add_dirs.sql"),
