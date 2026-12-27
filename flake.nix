@@ -600,23 +600,10 @@
           remote = "origin";
           branch = "main";
         };
-        checks.aarch64-darwin = [
-          "pin"
-          "fmt"
-          "clippy"
-          "compile"
-          "tests"
-          "core"
-          "app"
-          "core-ios"
-          "ios"
-        ];
-        checks.x86_64-linux = [
-          "pin"
-          "fmt"
-          "clippy"
-          "compile"
-          "tests"
+        # Every check of both systems is required, one added later too.
+        systems = [
+          "aarch64-darwin"
+          "x86_64-linux"
         ];
         # What an admitted commit offers this Mac to install: the Mac app as Xcode built it, the
         # iPhone app for it to put on the phones, the server, and the pinned agent CLIs.
