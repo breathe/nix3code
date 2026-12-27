@@ -23,3 +23,13 @@ CREATE INDEX scheduled_tasks_thread ON scheduled_tasks (thread_id, created_at);
 CREATE UNIQUE INDEX scheduled_tasks_idempotency
     ON scheduled_tasks (thread_id, client_request_id)
     WHERE client_request_id IS NOT NULL;
+
+-- Domain pin carried by a queued message originated from a scheduled task so queue promotion
+-- revalidates the schedule's original authority atomically even if the thread's project and
+-- account moved together into another valid domain while the thread was busy.
+CREATE TABLE queued_schedule_pins (
+    message_id    TEXT PRIMARY KEY,
+    thread_id     TEXT NOT NULL,
+    pinned_domain TEXT
+);
+CREATE INDEX queued_schedule_pins_thread ON queued_schedule_pins (thread_id);

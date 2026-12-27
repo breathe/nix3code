@@ -4,7 +4,9 @@
 //! bursts, auto-cancel on thread archival, deletion, or authorization domain change, and obey the
 //! same rolling wakeup budget and hop caps as peer/child agent wakeups.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use nc_protocol::{Event, Sender};
 use nc_store::{ScheduledTask, WakeupCommit};
@@ -261,84 +263,154 @@ impl Engine {
         Ok(self.inner.store.lock().unwrap().next_schedule_fire_at()?)
     }
 
+    /// Start the background scheduler loop at most once (invoked by [`Engine::recover`] after
+    /// startup declarative configuration and interrupted-turn recovery have completed).
+    pub(super) fn start_scheduler(&self) {
+        if self
+            .inner
+            .scheduler_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let wake = self.inner.schedule_wake.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else { break };
+                if inner.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                let eng = Engine { inner };
+                let tick_err = match eng.fire_due_schedules(now_ms()) {
+                    Ok(_) => false,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "scheduled task tick failed");
+                        true
+                    }
+                };
+                let next = match eng.next_schedule_fire_at() {
+                    Ok(at) => at,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "scheduled task deadline query failed");
+                        drop(eng);
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            _ = wake.notified() => {}
+                        }
+                        continue;
+                    }
+                };
+                drop(eng);
+                if tick_err {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
+                match next {
+                    Some(at) => {
+                        let delay_ms = at.saturating_sub(now_ms()).max(0) as u64;
+                        if delay_ms == 0 {
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        let sleep = Duration::from_millis(delay_ms.min(60_000));
+                        tokio::select! {
+                            _ = tokio::time::sleep(sleep) => {}
+                            _ = wake.notified() => {}
+                        }
+                    }
+                    None => {
+                        wake.notified().await;
+                    }
+                }
+            }
+        });
+    }
+
     /// Evaluate and fire all due schedules at or before `now` (unix ms).
     /// Returns the number of schedules fired. Exposed for deterministic testing as well as
     /// the background scheduler loop.
+    ///
+    /// Broadcasts `Push::Event` and wakes `idle` immediately after each committed tick while
+    /// holding the store lock so sequence ordering matches normal engine commits and partial
+    /// batch errors never strand already-committed prompts.
     pub fn fire_due_schedules(&self, now: i64) -> Result<usize> {
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             return Ok(0);
         }
-        let mut fired_events = Vec::new();
-        let mut wake_threads = Vec::new();
-        {
-            let mut store = self.inner.store.lock().unwrap();
-            if self.inner.shutting_down.load(Ordering::SeqCst) {
-                return Ok(0);
+        let mut store = self.inner.store.lock().unwrap();
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let due = store.due_schedules(now, 64)?;
+        if due.is_empty() {
+            return Ok(0);
+        }
+        let shell = self.inner.restrict_subscriptions(store.shell()?);
+        let since_ms = now.saturating_sub(WAKEUP_WINDOW_MS);
+        let mut fired = 0;
+        for task in due {
+            let Some(thread) = shell.threads.iter().find(|t| t.id == task.thread_id) else {
+                store.cancel_schedule(&task.id, None, now, "thread_deleted")?;
+                continue;
+            };
+            if thread.archived {
+                store.cancel_schedule(&task.id, None, now, "thread_archived")?;
+                continue;
             }
-            let due = store.due_schedules(now, 64)?;
-            if due.is_empty() {
-                return Ok(0);
+            let domain_ok = match thread_domain_id(&shell, thread) {
+                Ok(cur) => cur == task.pinned_domain.as_deref(),
+                Err(_) => false,
+            };
+            if !domain_ok {
+                store.cancel_schedule(&task.id, None, now, "domain_changed")?;
+                continue;
             }
-            let shell = self.inner.restrict_subscriptions(store.shell()?);
-            let since_ms = now.saturating_sub(WAKEUP_WINDOW_MS);
-            for task in due {
-                let Some(thread) = shell.threads.iter().find(|t| t.id == task.thread_id) else {
-                    store.cancel_schedule(&task.id, None, now, "thread_deleted")?;
-                    continue;
-                };
-                if thread.archived {
-                    store.cancel_schedule(&task.id, None, now, "thread_archived")?;
-                    continue;
-                }
-                let domain_ok = match thread_domain_id(&shell, thread) {
-                    Ok(cur) => cur == task.pinned_domain.as_deref(),
-                    Err(_) => false,
-                };
-                if !domain_ok {
-                    store.cancel_schedule(&task.id, None, now, "domain_changed")?;
-                    continue;
-                }
-                if store.recent_wakeup_count(&task.thread_id, since_ms)? >= MAX_WAKEUPS_PER_WINDOW {
-                    store.defer_schedule(
-                        &task.id,
-                        task.next_fire_at,
-                        now.saturating_add(BUDGET_DEFER_MS),
-                    )?;
-                    continue;
-                }
-                let current_hop = store.wakeup_hop(&task.thread_id)?;
-                let hop = current_hop.max(task.fire_hop).min(MAX_WAKEUP_HOPS);
-                let message_id = new_id();
-                let event = Event::MessageQueued {
+            let current_hop = store.wakeup_hop(&task.thread_id)?;
+            if current_hop >= MAX_WAKEUP_HOPS {
+                store.cancel_schedule(&task.id, None, now, "wakeup_hop_limit")?;
+                continue;
+            }
+            if store.recent_wakeup_count(&task.thread_id, since_ms)? >= MAX_WAKEUPS_PER_WINDOW {
+                store.defer_schedule(
+                    &task.id,
+                    task.next_fire_at,
+                    now.saturating_add(BUDGET_DEFER_MS),
+                )?;
+                continue;
+            }
+            let hop = current_hop
+                .saturating_add(1)
+                .max(task.fire_hop)
+                .min(MAX_WAKEUP_HOPS);
+            let message_id = new_id();
+            let event = Event::MessageQueued {
+                thread_id: task.thread_id.clone(),
+                message_id: message_id.clone(),
+                text: task.prompt.clone(),
+                sender: Some(Sender::Agent {
                     thread_id: task.thread_id.clone(),
-                    message_id: message_id.clone(),
-                    text: task.prompt.clone(),
-                    sender: Some(Sender::Agent {
-                        thread_id: task.thread_id.clone(),
-                        title: "Scheduled task".into(),
-                    }),
-                    review: false,
-                };
-                let wakeup = WakeupCommit {
-                    queued_wakeups: vec![(task.thread_id.clone(), message_id, hop)],
-                    prune_before_ms: Some(since_ms),
-                    ..Default::default()
-                };
-                if let Some(stored) =
-                    store.fire_schedule(&task.id, task.next_fire_at, now, event, &wakeup)?
-                {
-                    wake_threads.push(task.thread_id);
-                    fired_events.push(stored);
-                }
+                    title: "Scheduled task".into(),
+                }),
+                review: false,
+            };
+            let wakeup = WakeupCommit {
+                queued_wakeups: vec![(task.thread_id.clone(), message_id, hop)],
+                prune_before_ms: Some(since_ms),
+                ..Default::default()
+            };
+            if let Some(stored) =
+                store.fire_schedule(&task.id, task.next_fire_at, now, event, &wakeup)?
+            {
+                let _ = self.inner.pushes.send(Push::Event(stored));
+                let _ = self.inner.idle.send(task.thread_id);
+                fired += 1;
             }
         }
-        let count = fired_events.len();
-        for stored in fired_events {
-            let _ = self.inner.pushes.send(Push::Event(stored));
-        }
-        for thread_id in wake_threads {
-            let _ = self.inner.idle.send(thread_id);
-        }
-        Ok(count)
+        Ok(fired)
     }
 }

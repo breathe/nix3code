@@ -453,6 +453,8 @@ pub(super) struct Inner {
     pub(crate) confinement_probe: Mutex<Option<std::result::Result<(), String>>>,
     /// True when domains and accounts are managed declaratively (`nix3code.server.v1`).
     pub(crate) managed: AtomicBool,
+    /// Ensures the background scheduler task starts once, only after `recover()` completes.
+    pub(super) scheduler_started: AtomicBool,
     /// Wakes the background scheduler loop when schedules change, recover, or shut down.
     pub(super) schedule_wake: Arc<tokio::sync::Notify>,
 }
@@ -527,6 +529,7 @@ impl Engine {
                 confinement_mode: Mutex::new(ConfinementMode::Required),
                 confinement_probe: Mutex::default(),
                 managed: AtomicBool::new(false),
+                scheduler_started: AtomicBool::new(false),
                 schedule_wake: Arc::new(tokio::sync::Notify::new()),
             }),
         };
@@ -563,52 +566,6 @@ impl Engine {
                         let _ = inner.idle.send(parent);
                     }
                 });
-            }
-        });
-        // Durable scheduled task runner: sleeps until the next due schedule (or wake notification)
-        // and fires due tasks atomically into their threads' queues.
-        let weak = Arc::downgrade(&engine.inner);
-        let wake = engine.inner.schedule_wake.clone();
-        tokio::spawn(async move {
-            loop {
-                let Some(inner) = weak.upgrade() else { break };
-                if inner.shutting_down.load(Ordering::SeqCst) {
-                    break;
-                }
-                let eng = Engine { inner };
-                let tick_err = match eng.fire_due_schedules(now_ms()) {
-                    Ok(_) => false,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "scheduled task tick failed");
-                        true
-                    }
-                };
-                let next = eng.next_schedule_fire_at().ok().flatten();
-                drop(eng);
-                if tick_err {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                        _ = wake.notified() => {}
-                    }
-                    continue;
-                }
-                match next {
-                    Some(at) => {
-                        let delay_ms = at.saturating_sub(now_ms()).max(0) as u64;
-                        if delay_ms == 0 {
-                            tokio::task::yield_now().await;
-                            continue;
-                        }
-                        let sleep = Duration::from_millis(delay_ms.min(60_000));
-                        tokio::select! {
-                            _ = tokio::time::sleep(sleep) => {}
-                            _ = wake.notified() => {}
-                        }
-                    }
-                    None => {
-                        wake.notified().await;
-                    }
-                }
             }
         });
         Ok(engine)
@@ -770,10 +727,12 @@ impl Engine {
             }
         }
         self.recover_admissions()?;
-        // Messages queued before the stop still get their turn, and due schedules fire once.
+        // Messages queued before the stop still get their turn, and the scheduler starts only
+        // now that startup declarative config and interrupted-turn recovery have completed.
         for thread in self.shell()?.threads {
             let _ = self.inner.idle.send(thread.id);
         }
+        self.start_scheduler();
         self.inner.schedule_wake.notify_one();
         Ok(())
     }
@@ -953,6 +912,53 @@ impl Inner {
         suppress_turns: Vec<(String, String)>,
     ) -> Result<u64> {
         let at = now_ms();
+        // If promoting a queued message that originated from a scheduled task, revalidate its
+        // pinned authorization domain atomically under the store lock before committing the turn.
+        // If the thread moved to another domain (or became invalid/archived) while busy, drop the
+        // stale queued prompt so it never runs under new authority and does not block the queue.
+        if let [
+            Event::TurnStarted { thread_id, .. },
+            ..,
+            Event::MessageUnqueued {
+                message_id,
+                started_turn: Some(_),
+                ..
+            },
+        ] = events.as_slice()
+            && let Some(expected_domain) = store.queued_schedule_pin(message_id)?
+        {
+            let shell = self.restrict_subscriptions(store.shell()?);
+            let domain_ok = shell
+                .threads
+                .iter()
+                .find(|t| t.id == *thread_id)
+                .filter(|t| !t.archived)
+                .is_some_and(|t| {
+                    agent_tools::thread_domain_id(&shell, t)
+                        .is_ok_and(|cur| cur == expected_domain.as_deref())
+                });
+            if !domain_ok {
+                let drop_event = Event::MessageUnqueued {
+                    thread_id: thread_id.clone(),
+                    message_id: message_id.clone(),
+                    started_turn: None,
+                };
+                let seq = store.append_with_receipt_and_wakeup(
+                    at,
+                    std::slice::from_ref(&drop_event),
+                    None,
+                    &nc_store::WakeupCommit::default(),
+                )?;
+                let _ = self.pushes.send(Push::Event(Stored {
+                    seq,
+                    at,
+                    event: drop_event,
+                }));
+                return Err(Error::Invalid(
+                    "scheduled prompt dropped: thread authorization domain changed".into(),
+                ));
+            }
+        }
         let mut wakeup = nc_store::WakeupCommit {
             suppress_turns,
             ..Default::default()

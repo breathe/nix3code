@@ -3959,29 +3959,61 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
     // Restore domain for hop-cap + budget tests.
     e.assign_account(&a_oss, Some(&dom_oss)).unwrap();
 
-    // 9. Wakeup budget saturation defers firing rather than exceeding rolling window.
-    let (budget_sched, _) = e
+    // 9a. Unlimited recurring schedule consumes one hop per autonomous firing and auto-cancels at
+    // MAX_WAKEUP_HOPS (4) without an intervening human turn.
+    let t_rec = e
+        .create_thread(&p_oss, &a_oss, "Unlimited Recurring", "haiku")
+        .unwrap();
+    let (inf_sched, _) = e
         .create_schedule_for_agent(
-            &t2,
+            &t_rec,
             Some(&dom_oss),
             nc_server::engine::schedules::CreateScheduleRequest {
-                prompt: "Budgeted check",
-                interval_secs: 600,
-                recurring: false,
+                prompt: "Poll forever",
+                interval_secs: 60,
+                recurring: true,
                 max_runs: None,
                 client_request_id: None,
             },
         )
         .unwrap();
-    // Saturate t2's 16-per-5m rolling wakeup window with 16 one-shots, then confirm a 17th defers.
-    let due_ms = budget_sched.next_fire_at;
-    for i in 0..15 {
-        let _ = e
+    let mut next_tick = inf_sched.next_fire_at + 100;
+    for expected_run in 1..=4 {
+        fake.script(vec![Step::Text(format!("poll-{expected_run}"))]);
+        assert_eq!(e.fire_due_schedules(next_tick).unwrap(), 1);
+        let row = e
+            .list_schedules(Some(&t_rec), true)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == inf_sched.id)
+            .unwrap();
+        assert_eq!(row.runs, expected_run);
+        assert_eq!(row.cancelled_at, None);
+        next_tick = row.next_fire_at + 100;
+    }
+    // 5th autonomous tick hits MAX_WAKEUP_HOPS and auto-cancels.
+    assert_eq!(e.fire_due_schedules(next_tick).unwrap(), 0);
+    let stopped_rec = e
+        .list_schedules(Some(&t_rec), true)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == inf_sched.id)
+        .unwrap();
+    assert_eq!(stopped_rec.runs, 4);
+    assert_eq!(
+        stopped_rec.cancel_reason.as_deref(),
+        Some("wakeup_hop_limit")
+    );
+
+    // 9b. Wakeup budget saturation defers firing by 30s when hops are reset by human turns within
+    // the same 5-minute window.
+    let mut budget_now = {
+        let (first, _) = e
             .create_schedule_for_agent(
                 &t2,
                 Some(&dom_oss),
                 nc_server::engine::schedules::CreateScheduleRequest {
-                    prompt: &format!("burst-{i}"),
+                    prompt: "budget-seed",
                     interval_secs: 600,
                     recurring: false,
                     max_runs: None,
@@ -3989,11 +4021,61 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
                 },
             )
             .unwrap();
+        first.next_fire_at + 5_000
+    };
+    // Run 4 waves of 4 schedules (16 total wakeups within 5m), resetting hops with a human turn
+    // between waves so hop cap does not trigger before the rolling wakeup budget.
+    for wave in 0..4 {
+        let need = if wave == 0 { 3 } else { 4 };
+        for i in 0..need {
+            let _ = e
+                .create_schedule_for_agent(
+                    &t2,
+                    Some(&dom_oss),
+                    nc_server::engine::schedules::CreateScheduleRequest {
+                        prompt: &format!("wave-{wave}-{i}"),
+                        interval_secs: 600,
+                        recurring: false,
+                        max_runs: None,
+                        client_request_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(e.fire_due_schedules(budget_now).unwrap(), 4);
+        // Clear queued items on t2 and run a human turn so hop resets to 0.
+        for q in e.thread(&t2).unwrap().unwrap().queued {
+            let _ = e.unqueue(&t2, &q.id);
+        }
+        let wait_idle = Instant::now() + Duration::from_secs(5);
+        while e
+            .thread(&t2)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .is_some()
+        {
+            assert!(Instant::now() < wait_idle, "t2 active turn did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fake.script(vec![Step::Text(format!("human-reset-{wave}"))]);
+        e.send(&t2, "human reset").await.unwrap();
+        let wait_reset = Instant::now() + Duration::from_secs(5);
+        while e
+            .thread(&t2)
+            .unwrap()
+            .unwrap()
+            .thread
+            .active_turn_id
+            .is_some()
+        {
+            assert!(Instant::now() < wait_reset, "human reset did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        budget_now += 100;
     }
-    // All 16 active schedules on t2 fire at due_ms + 5000 (filling the 16-per-5m budget).
-    let burst_at = due_ms + 5_000;
-    assert_eq!(e.fire_due_schedules(burst_at).unwrap(), 16);
-    // Create one more schedule on t2 and try to fire within the same 5-minute window -> deferred!
+    // 17th schedule within the same 5-minute window (at hop 0) must defer by 30s.
     let (deferred_task, _) = e
         .create_schedule_for_agent(
             &t2,
@@ -4007,7 +4089,7 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
             },
         )
         .unwrap();
-    let probe_at = deferred_task.next_fire_at.max(burst_at + 100);
+    let probe_at = deferred_task.next_fire_at.max(budget_now + 100);
     assert_eq!(e.fire_due_schedules(probe_at).unwrap(), 0);
     let after_defer = e
         .list_schedules(Some(&t2), false)
@@ -4021,37 +4103,13 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
         after_defer.next_fire_at
     );
 
-    // 10. Hop-cap refusal: a thread at hop 4 cannot create new schedules (until a human turn resets it).
+    // 10. Hop-cap refusal: a thread at hop 4 cannot create new schedules.
     let t_hop = e.create_thread(&p_oss, &a_oss, "Hop Cap", "haiku").unwrap();
     let g_hop = w
         .server
         .mint_agent_run(&t_hop, Duration::from_secs(60))
         .unwrap();
-    // t1 is at hop 1 from its scheduled turns -> t_hop gets hop 2 -> t1 gets hop 3 -> t_hop gets hop 4.
-    let (_, h2) = post_mcp(
-        w.addr,
-        &g1.key,
-        &g1.token,
-        &t1,
-        json!({
-            "jsonrpc": "2.0", "id": 20, "method": "tools/call",
-            "params": { "name": "thread_send", "arguments": { "thread_id": t_hop, "message": "hop 2", "mode": "queue" } }
-        }),
-    )
-    .await;
-    assert_eq!(h2["result"]["isError"], false, "h2 failed: {h2}");
-    let (_, h3) = post_mcp(
-        w.addr,
-        &g_hop.key,
-        &g_hop.token,
-        &t_hop,
-        json!({
-            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
-            "params": { "name": "thread_send", "arguments": { "thread_id": t1, "message": "hop 3", "mode": "queue" } }
-        }),
-    )
-    .await;
-    assert_eq!(h3["result"]["isError"], false, "h3 failed: {h3}");
+    // t1 is at hop 3 from its 3 scheduled ticks above, so one send to t_hop puts t_hop at hop 4.
     let (_, h4) = post_mcp(
         w.addr,
         &g1.key,
@@ -4088,17 +4146,118 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
             .contains("wakeup limit")
     );
 
-    // 11. Restart survival: create an active schedule on a fresh thread, shut down, reopen, fire.
+    // 11. Queued scheduled prompt revalidates its domain pin atomically at promotion: moving BOTH
+    // the project root and account into another valid domain while the thread is busy drops the
+    // scheduled prompt instead of running it under the new authority, and still advances the queue.
+    let move_dir = w.dir.join("move-repo");
+    std::fs::create_dir_all(&move_dir).unwrap();
+    let p_move = e.add_project(&move_dir, "move-repo").unwrap();
+    let a_move = e.add_account("Movable").unwrap();
+    e.set_domain(
+        Some(&dom_oss),
+        "oss",
+        &[
+            oss_dir.to_string_lossy().into_owned(),
+            move_dir.to_string_lossy().into_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    e.assign_account(&a_move, Some(&dom_oss)).unwrap();
+    let t_pin = e
+        .create_thread(&p_move, &a_move, "Domain Move Queue", "haiku")
+        .unwrap();
+
+    // Start a held turn on t_pin so the scheduled prompt queues instead of promoting immediately.
+    fake.script(vec![Step::Hang("holding".into())]);
+    let hold_start = e.send(&t_pin, "initial busy turn").await.unwrap();
+    assert!(!hold_start.is_empty());
+    let (pinned_sched, _) = e
+        .create_schedule_for_agent(
+            &t_pin,
+            Some(&dom_oss),
+            nc_server::engine::schedules::CreateScheduleRequest {
+                prompt: "STALE_OSS_SCHEDULED_PROMPT",
+                interval_secs: 600,
+                recurring: false,
+                max_runs: None,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        e.fire_due_schedules(pinned_sched.next_fire_at + 100)
+            .unwrap(),
+        1
+    );
+    // Queue a genuine human follow-up behind the scheduled prompt.
+    e.send(&t_pin, "HUMAN_FOLLOWUP_IN_WORK").await.unwrap();
+    assert_eq!(e.thread(&t_pin).unwrap().unwrap().queued.len(), 2);
+
+    // Move BOTH move_dir and a_move together into dom_work before the active turn finishes.
+    e.set_domain(
+        Some(&dom_oss),
+        "oss",
+        &[oss_dir.to_string_lossy().into_owned()],
+        &[],
+    )
+    .unwrap();
+    e.set_domain(
+        Some(&dom_work),
+        "work",
+        &[
+            work_dir.to_string_lossy().into_owned(),
+            move_dir.to_string_lossy().into_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    e.assign_account(&a_move, Some(&dom_work)).unwrap();
+
+    // Interrupt the held turn; only the human follow-up should run, never STALE_OSS_SCHEDULED_PROMPT.
+    fake.script(vec![Step::Text("Human followup ran".into())]);
+    e.interrupt(&t_pin).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pin_detail = loop {
+        let d = e.thread(&t_pin).unwrap().unwrap();
+        if d.turns.len() >= 2 && d.thread.active_turn_id.is_none() && d.queued.is_empty() {
+            break d;
+        }
+        assert!(Instant::now() < deadline, "t_pin queue did not drain");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert_eq!(pin_detail.turns.len(), 2);
+    let user_texts: Vec<&str> = pin_detail
+        .items
+        .iter()
+        .filter(|i| i.kind == nc_protocol::ItemKind::UserText)
+        .map(|i| i.text.as_str())
+        .collect();
+    assert!(
+        !user_texts
+            .iter()
+            .any(|t| t.contains("STALE_OSS_SCHEDULED_PROMPT")),
+        "stale scheduled prompt ran under new domain: {user_texts:?}"
+    );
+    assert!(
+        user_texts
+            .iter()
+            .any(|t| t.contains("HUMAN_FOLLOWUP_IN_WORK")),
+        "queued human follow-up did not advance after dropping stale schedule: {user_texts:?}"
+    );
+
+    // 12. Startup ordering & restart survival: opening an engine with an already-overdue schedule
+    // must NOT fire it before startup config and `recover()` run.
     let t3 = e
         .create_thread(&p_oss, &a_oss, "Survives restart", "haiku")
         .unwrap();
-    let (persisted, _) = e
+    let (_persisted, _) = e
         .create_schedule_for_agent(
             &t3,
             Some(&dom_oss),
             nc_server::engine::schedules::CreateScheduleRequest {
                 prompt: "After restart",
-                interval_secs: 600,
+                interval_secs: 1,
                 recurring: false,
                 max_runs: None,
                 client_request_id: None,
@@ -4107,6 +4266,9 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
         .unwrap();
     let home_dir = e.home().to_path_buf();
     e.shutdown().await;
+
+    // Wait until the schedule is strictly overdue before reopening the engine.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
 
     let fake2 = Fake::default();
     fake2.script(vec![Step::Text("Ran after restart".into())]);
@@ -4119,12 +4281,14 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
         interrupt_grace: Duration::from_millis(200),
     };
     let e2 = nc_server::Engine::open(cfg2, std::sync::Arc::new(FakeLauncher(fake2))).unwrap();
-    e2.recover().await.unwrap();
+    // Before recover() runs, the background scheduler must not have started or fired the overdue task.
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(e2.list_schedules(Some(&t3), false).unwrap().len(), 1);
-    assert_eq!(
-        e2.fire_due_schedules(persisted.next_fire_at + 100).unwrap(),
-        1
-    );
+    assert!(e2.thread(&t3).unwrap().unwrap().turns.is_empty());
+    assert!(e2.thread(&t3).unwrap().unwrap().queued.is_empty());
+
+    // Once recover() completes, the scheduler starts and fires the overdue task automatically.
+    e2.recover().await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let d = e2.thread(&t3).unwrap().unwrap();

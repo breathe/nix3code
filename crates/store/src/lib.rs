@@ -278,6 +278,10 @@ impl Store {
                     "DELETE FROM queued_wakeup_hops WHERE message_id = ?1",
                     [message_id],
                 )?;
+                tx.execute(
+                    "DELETE FROM queued_schedule_pins WHERE message_id = ?1",
+                    [message_id],
+                )?;
             }
             if let Event::ThreadArchived {
                 thread_id,
@@ -309,6 +313,10 @@ impl Store {
                 )?;
                 tx.execute(
                     "DELETE FROM scheduled_tasks WHERE thread_id = ?1",
+                    [thread_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM queued_schedule_pins WHERE thread_id = ?1",
                     [thread_id],
                 )?;
             }

@@ -145,6 +145,20 @@ impl Store {
             .optional()?)
     }
 
+    /// Return the pinned domain recorded when a scheduled task queued `message_id`.
+    /// `None` means `message_id` was not queued by a schedule; `Some(domain)` means it was
+    /// queued by a schedule pinned to `domain` (which itself may be `None`).
+    pub fn queued_schedule_pin(&self, message_id: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pinned_domain FROM queued_schedule_pins WHERE message_id = ?1",
+                [message_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?)
+    }
+
     /// List scheduled tasks, optionally filtered to one thread and/or active-only.
     pub fn list_schedules(
         &self,
@@ -233,6 +247,7 @@ impl Store {
     ) -> Result<Option<Stored>> {
         let Event::MessageQueued {
             thread_id: event_thread_id,
+            message_id,
             review: false,
             ..
         } = &event
@@ -286,6 +301,11 @@ impl Store {
         }
         let seq = append_event(&tx, now_ms, &event)?;
         apply_wakeup_commit(&tx, now_ms, wakeup)?;
+        tx.execute(
+            "INSERT INTO queued_schedule_pins (message_id, thread_id, pinned_domain) \
+             VALUES (?1, ?2, ?3)",
+            params![message_id, task.thread_id, task.pinned_domain],
+        )?;
         tx.commit()?;
         Ok(Some(Stored {
             seq,

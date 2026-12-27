@@ -1140,6 +1140,10 @@ fn scheduled_tasks_persist_fire_atomically_and_clean_up_on_archive_delete() {
     assert_eq!(done1.last_fired_at, Some(10_500));
     assert_eq!(done1.cancel_reason.as_deref(), Some("completed"));
     assert_eq!(s.queued_wakeup_hop("m-1").unwrap(), Some(1));
+    assert_eq!(
+        s.queued_schedule_pin("m-1").unwrap(),
+        Some(Some("dom".into()))
+    );
     assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 1);
 
     // Recurring schedule fired far past due advances from `now` (no catch-up burst).
@@ -1165,15 +1169,39 @@ fn scheduled_tasks_persist_fire_atomically_and_clean_up_on_archive_delete() {
     assert_eq!(mid2.runs, 1);
     assert_eq!(mid2.cancelled_at, None);
     assert_eq!(mid2.next_fire_at, far_future + 60_000);
+    assert_eq!(
+        s.queued_schedule_pin("m-2").unwrap(),
+        Some(Some("dom".into()))
+    );
 
-    // Operational schedules survive projection rebuilds.
+    // Operational schedules and queued schedule pins survive projection rebuilds.
     s.rebuild().unwrap();
     assert_eq!(s.list_schedules(Some(T), false).unwrap().len(), 1);
     assert_eq!(s.list_schedules(Some(T), true).unwrap().len(), 2);
+    assert_eq!(
+        s.queued_schedule_pin("m-1").unwrap(),
+        Some(Some("dom".into()))
+    );
+
+    // Unqueueing clears the queued schedule pin for that message only.
+    s.append(
+        far_future + 1,
+        &[Event::MessageUnqueued {
+            thread_id: T.into(),
+            message_id: "m-1".into(),
+            started_turn: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(s.queued_schedule_pin("m-1").unwrap(), None);
+    assert_eq!(
+        s.queued_schedule_pin("m-2").unwrap(),
+        Some(Some("dom".into()))
+    );
 
     // Archiving the thread auto-cancels remaining active schedules.
     s.append(
-        far_future + 1,
+        far_future + 2,
         &[Event::ThreadArchived {
             thread_id: T.into(),
             archived: true,
@@ -1184,13 +1212,14 @@ fn scheduled_tasks_persist_fire_atomically_and_clean_up_on_archive_delete() {
     assert_eq!(arch2.cancel_reason.as_deref(), Some("thread_archived"));
     assert!(s.list_schedules(Some(T), false).unwrap().is_empty());
 
-    // Deleting the thread deletes all schedule rows.
+    // Deleting the thread deletes all schedule rows and remaining queued schedule pins.
     s.append(
-        far_future + 2,
+        far_future + 3,
         &[Event::ThreadDeleted {
             thread_id: T.into(),
         }],
     )
     .unwrap();
     assert!(s.list_schedules(Some(T), true).unwrap().is_empty());
+    assert_eq!(s.queued_schedule_pin("m-2").unwrap(), None);
 }
