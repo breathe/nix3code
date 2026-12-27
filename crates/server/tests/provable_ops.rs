@@ -69,6 +69,12 @@ case "${{1:-}}" in
     echo '{{"run":"check-1","check":"clippy","step":"running","log_bytes":351,"log_events":8,"events":[{{"by":"command","index":8,"event":{{"kind":"test","name":"private"}}}}],"log":"private","tail":"private"}}'
     ;;
   show)
+    if [ "$2" = run ]; then
+        [ "$*" = "show run check-1 --json" ] || exit 2
+        read -r view < '{log}.view'
+        echo "$view"
+        exit 0
+    fi
     if [ -f '{log}.shown' ]; then
         read -r shown < '{log}.shown'
         echo "$shown"
@@ -526,6 +532,56 @@ async fn restart_observes_one_shared_attempt_without_resubmitting() {
     assert_eq!(live["sample"]["next_after"], 8);
     assert_eq!(live["sample"]["events"][0]["kind"], "test");
     assert!(!live.to_string().contains("private"));
+    assert!(
+        e.admission_run("stranger", "original", "check-1")
+            .await
+            .is_err()
+    );
+    assert!(
+        e.admission_run(&other, "original", "unrelated")
+            .await
+            .is_err()
+    );
+    let inspect = || e.admission_run(&other, "original", "check-1");
+    assert_eq!(inspect().await.unwrap()["inspection"]["available"], false);
+    let mut view = json!({"schema":"provable.run_shown.v1","run":"check-1","state":"ended",
+        "attempt":{"name":"original","target":"main"},
+        "steps":[{"step":"compile","record":"read","state":"Reused","output":{"reuse":{"run":"earlier","pass":"private"}}},
+        {"step":"clippy","record":"read","state":"Failed","cause":"service_not_returned","summary":"private",
+         "output":{"consumes":{"IN":{"check":"compile","path":"private"}},
+         "scheduled":{"waited_for":[{"for":"resource","held_by":"compile","resource":"private"}]},
+         "usage":{"user_seconds":0.5,"covered":0.75,"extra":"private"},"borrows":{"not_returned":["private"]},"supervision":{"strays":true,"gone":false,"outside":[{"name":"private","pid":12345}]}}},
+        {"step":"later","record":"pending"},{"step":"unknown","record":"unread","why":"private"}]});
+    let write =
+        |v: &serde_json::Value| std::fs::write(dir.join("log.view"), format!("{v}\n")).unwrap();
+    write(&view);
+    let got = inspect().await.unwrap();
+    let steps = &got["inspection"]["steps"];
+    assert_eq!(steps[0]["cause"], "service_not_returned");
+    assert_eq!(steps[0]["inputs"], json!(["compile"]));
+    assert_eq!(steps[0]["supervision"]["outside_count"], 1);
+    assert_eq!(steps[0]["tree_usage"]["covered"], 0.75);
+    assert!(steps[0]["tree_usage"]["system_seconds"].is_null());
+    assert!(steps[1].get("tree_usage").is_none());
+    assert_eq!(steps[0]["supervision"]["gone"], false);
+    assert_eq!(steps[0]["waited_for"][0]["held_by"], "compile");
+    assert_eq!(steps[0]["not_returned_at_handoff"], 1);
+    assert_eq!(steps[1]["reused_from_run"], "earlier");
+    assert_eq!(steps[2]["record"], "pending");
+    assert_eq!(steps[3]["record"], "unread");
+    assert!(!got.to_string().contains("private"));
+    assert!(!got.to_string().contains("12345"));
+    for field in ["/attempt/name", "/attempt/target", "/run", "/schema"] {
+        let mut wrong = view.clone();
+        *wrong.pointer_mut(field).unwrap() = json!("wrong");
+        write(&wrong);
+        assert!(inspect().await.is_err());
+    }
+    let mut many = vec![view["steps"][1].clone(); 80];
+    many.push(view["steps"][0].clone());
+    view["steps"] = json!(many);
+    write(&view);
+    assert_eq!(inspect().await.unwrap()["inspection"]["omitted"], 17);
     shown["schema"] = serde_json::json!("provable.attempt_shown.v3");
     shown["began"] =
         serde_json::json!({"name":"original","kind":"admission","of":"main","commit":joined.rev});

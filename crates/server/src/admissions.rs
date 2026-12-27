@@ -9,6 +9,13 @@ use std::{path::Path, process::Stdio, sync::atomic::Ordering, time::Duration};
 use tokio::io::AsyncReadExt;
 use tokio::{process::Command, sync::oneshot};
 
+mod run_view;
+
+struct RunRequest<'a> {
+    run: &'a str,
+    sample: Option<(&'a str, u64)>,
+}
+
 fn command(bin: &Path, job: &Admission, engine: &Engine) -> Command {
     let mut cmd = Command::new(bin);
     cmd.current_dir(&job.cwd)
@@ -24,7 +31,7 @@ fn command(bin: &Path, job: &Admission, engine: &Engine) -> Command {
     cmd
 }
 
-// Both commands read project-controlled records. Bound the response before parsing it.
+// Commands read project-controlled records. Bound the response before parsing it.
 async fn read_json(mut cmd: Command) -> std::result::Result<Value, Option<i32>> {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut child = cmd
@@ -464,6 +471,28 @@ impl Engine {
         id: &str,
         sample: Option<(&str, &str, u64)>,
     ) -> Result<Value> {
+        self.observe_progress(
+            thread,
+            id,
+            sample.map(|(run, check, after)| RunRequest {
+                run,
+                sample: Some((check, after)),
+            }),
+        )
+        .await
+    }
+
+    pub async fn admission_run(&self, thread: &str, id: &str, run: &str) -> Result<Value> {
+        self.observe_progress(thread, id, Some(RunRequest { run, sample: None }))
+            .await
+    }
+
+    async fn observe_progress(
+        &self,
+        thread: &str,
+        id: &str,
+        detail: Option<RunRequest<'_>>,
+    ) -> Result<Value> {
         let job = self.watched_admission(thread, id)?;
         let bin = self.inner.devshell.provable_path();
         let mut reply = status(&job);
@@ -490,7 +519,7 @@ impl Engine {
                 }
             }
         }
-        if let Some((run, check, after)) = sample {
+        if let Some(RunRequest { run, sample }) = detail {
             if !run_id(run)
                 || !runs
                     .as_array()
@@ -498,11 +527,19 @@ impl Engine {
             {
                 return Err(Error::Invalid("run is not linked to this admission".into()));
             }
+            let bin = bin.ok_or_else(|| Error::NotFound("provable".into()))?;
+            let mut cmd = command(&bin, &job, self);
+            let Some((check, after)) = sample else {
+                cmd.args(["show", "run", run, "--json"]);
+                reply["inspection"] = match read_json(cmd).await {
+                    Ok(v) => run_view::summary(&v, run, &job.id, &job.target)?,
+                    Err(_) => json!({"available":false}),
+                };
+                return Ok(reply);
+            };
             if !step_name(check) {
                 return Err(Error::Invalid("invalid check".into()));
             }
-            let bin = bin.ok_or_else(|| Error::NotFound("provable".into()))?;
-            let mut cmd = command(&bin, &job, self);
             cmd.args([
                 "sample",
                 check,

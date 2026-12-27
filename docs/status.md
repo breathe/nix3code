@@ -29,7 +29,11 @@ shrink to nothing.
   Restart restores observation only. An unresolved attempt blocks another launch for
   that project and target until reconciled. An unsupported attempt schema pauses
   recovery until a compatible server restarts. With Provable v2 attempt output, status
-  lists live runs and their steps. Pass a linked `run`, a step name as `check`, and
+  lists live runs and their steps. Pass a linked `run` alone for up to 64 step
+  summaries, failed and uncertain first. Requires Provable `show run` with a
+  matching attempt. An unavailable reader leaves the admission result intact.
+  Tree usage covers the command and its children. Missing supervision says
+  nothing about cleanup. Pass a linked `run`, a step name as `check`, and
   optionally `after` from the last `sample.next_after` for up to 64 event summaries.
   V1 attempts expose run IDs at completion only. Standalone proving remains synchronous.
 - **Server-managed Nix devShell, confinement & high-authority MCP grants.** Part 1 (cached

@@ -105,15 +105,17 @@ async fn dispatch_admission_control(
             .admission_status(caller_thread, &id, true)
             .map_err(|e| e.to_string());
     }
-    let sample = match (
-        args["run"].as_str(),
-        args["check"].as_str(),
-        args.get("after"),
-    ) {
+    let sample = match (args.get("run"), args.get("check"), args.get("after")) {
         (None, None, None) => None,
-        (Some(run), Some(check), after) => Some((
-            run,
-            check,
+        (Some(Value::String(run)), None, None) => {
+            return e
+                .admission_run(caller_thread, &id, run)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        (Some(Value::String(run)), Some(Value::String(check)), after) => Some((
+            run.as_str(),
+            check.as_str(),
             match after {
                 Some(n) => n.as_u64().ok_or("after must be a nonnegative integer")?,
                 None => 0,
@@ -157,7 +159,7 @@ pub(super) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name":"provable_admission_status",
-            "description":"Read your task by task_id or recover a lost receipt with client_request_id. Read runs while active or result.runs after completion. Include a linked run ID and check name for a progress sample. Pass sample.next_after as after to resume. Samples do not establish publication.",
+            "description":"Read your task by task_id or recover a lost receipt with client_request_id. Read runs while active or result.runs after completion. Include a linked run alone to inspect step outcomes, reuse, waits and cleanup when available. Include run and check for a progress sample. Pass sample.next_after as after to resume. Only the admission result establishes publication.",
             "inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"client_request_id":{"type":"string"},"run":{"type":"string"},"check":{"type":"string"},"after":{"type":"integer","minimum":0}}}
         }),
         json!({

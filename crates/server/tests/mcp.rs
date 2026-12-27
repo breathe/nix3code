@@ -3327,6 +3327,77 @@ async fn mcp_review_cancel_suppresses_active_turn_return_notice_and_enforces_req
     e.shutdown().await;
 }
 
+/// Exercise the actual reader while it is still ahead of the pinned channel.
+/// Only the temporary run records and admission receipt are fixtures.
+#[tokio::test]
+#[ignore = "set NC_RUN_READER to a Provable binary with show run"]
+async fn inspect_run_through_authenticated_mcp() {
+    let w = world("inspect").await;
+    let e = &w.server.engine;
+    e.set_provable(std::env::var_os("NC_RUN_READER").unwrap().into());
+    let repo = w.dir.join("project");
+    let run = repo.join(".provable/runs/check-1");
+    std::fs::create_dir_all(run.join("steps")).unwrap();
+    let write =
+        |file: &str, record: Value| std::fs::write(run.join(file), record.to_string()).unwrap();
+    write(
+        "began.json",
+        json!({"schema":"provable.attempt.v2","kind":"run","name":"check-1","of":"admit",
+        "pid":42,"began":"2026-12-26T00:00:00Z","attempt":{"target":"main","name":"trial"}}),
+    );
+    write(
+        "ended.json",
+        json!({"schema":"provable.attempt_end.v2","ended":"2026-12-26T00:01:00Z","said":"","came":"reported"}),
+    );
+    write(
+        "steps/01_compile.json",
+        json!({"schema":"provable.step.v1","run":"check-1","step":"compile",
+        "position":1,"attempt":1,"kind":"build","acts_as":"nobody","state":"Failed",
+        "cause":{"code":"tests_failed","summary":"private detail"},"output":{"scheduled":{"waited_seconds":2.5}}}),
+    );
+    let project = e.add_project(&repo, "project").unwrap();
+    let account = e.add_account("test").unwrap();
+    let owner = e
+        .create_thread(&project, &account, "owner", "haiku")
+        .unwrap();
+    let job = nc_store::Admission {
+        id: "trial".into(),
+        project,
+        cwd: repo.to_string_lossy().into_owned(),
+        target: "main".into(),
+        rev: "a".repeat(40),
+        owner: owner.clone(),
+        started: 1,
+        state: "starting".into(),
+        result: None,
+    };
+    let mut db = nc_store::Store::open(&w.dir.join("home/state.sqlite")).unwrap();
+    db.claim_admission(&job, "request").unwrap();
+    db.finish_admission(
+        "trial",
+        &json!({"runs":["check-1"],"came":"refused"}),
+        2,
+        vec![],
+    )
+    .unwrap();
+    let grant = w
+        .server
+        .mint_agent_run(&owner, Duration::from_secs(60))
+        .unwrap();
+    let (status, reply) = post_mcp(w.addr,&grant.key,&grant.token,&owner,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"provable_admission_status",
+            "arguments":{"client_request_id":"request","run":"check-1"}}})).await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &reply["result"]["structuredContent"];
+    assert_eq!(
+        result["inspection"]["steps"][0]["cause"], "tests_failed",
+        "{reply}"
+    );
+    assert_eq!(result["inspection"]["steps"][0]["waited_seconds"], 2.5);
+    assert_eq!(result["result"]["came"], "refused");
+    assert!(!reply.to_string().contains("private detail"));
+}
+
 #[tokio::test]
 async fn mcp_usage_summary_is_domain_scoped_and_aggregates_turn_costs() {
     let w = world("usage-summary").await;
