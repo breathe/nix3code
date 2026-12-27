@@ -180,6 +180,43 @@ impl Store {
         Ok(())
     }
 
+    /// Return `true` if `turn_id` or any ancestor along its persisted `continues` chain was
+    /// started by a scheduled task (`Sender::Agent { thread_id, title: "Scheduled task" }`).
+    /// Used to fail closed on unpinned legacy scheduled turns and continuations after a
+    /// schema 19 -> 20 upgrade (where `continues` turns intentionally have `sender = None`).
+    pub fn turn_originates_from_schedule(&self, thread_id: &str, turn_id: &str) -> Result<bool> {
+        let mut cur = Some(turn_id.to_owned());
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = cur {
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            let row: Option<(Option<String>, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT continues, sender FROM turns WHERE id = ?1 AND thread_id = ?2",
+                    params![id, thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((continues, sender_json)) = row else {
+                break;
+            };
+            if let Some(raw) = sender_json
+                && let Ok(nc_protocol::Sender::Agent {
+                    thread_id: s_tid,
+                    title,
+                }) = serde_json::from_str::<nc_protocol::Sender>(&raw)
+                && s_tid == thread_id
+                && title == "Scheduled task"
+            {
+                return Ok(true);
+            }
+            cur = continues;
+        }
+        Ok(false)
+    }
+
     /// List scheduled tasks, optionally filtered by `thread_id`, `pinned_domain`
     /// (`Some(d)` requires `pinned_domain IS d`; `None` returns all domains), and active-only.
     pub fn list_schedules(

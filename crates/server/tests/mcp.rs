@@ -4447,4 +4447,132 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     e2.shutdown().await;
+
+    // 13. Legacy schema-19 scheduled continuation across upgrade + domain move:
+    // A scheduled turn `u1` produces provider output, gets continued on restart into `u2`
+    // (`continues: Some(u1)`, `sender: None`), then upgrades without a `turn_schedule_pins` row
+    // and moves domains before the next restart. `recover()` must follow `continues` and fail
+    // closed with cause="domain_changed" instead of resuming `u2` under the new domain.
+    let fake3a = Fake::default();
+    let cfg3a = nc_server::Config {
+        home: w.dir.join("home"),
+        claude: std::path::PathBuf::from("/nix/store/fake/bin/claude"),
+        git: nc_server::testkit::git(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let e3a =
+        nc_server::Engine::open(cfg3a, std::sync::Arc::new(FakeLauncher(fake3a.clone()))).unwrap();
+    let t_leg = e3a
+        .create_thread(&p_move, &a_move, "Legacy Continuation", "haiku")
+        .unwrap();
+    let (leg_sched, _) = e3a
+        .create_schedule_for_agent(
+            &t_leg,
+            Some(&dom_oss),
+            nc_server::engine::schedules::CreateScheduleRequest {
+                prompt: "LEGACY_OSS_PROMPT",
+                interval_secs: 600,
+                recurring: false,
+                max_runs: None,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    fake3a.script(vec![Step::Hang("partial output from u1".into())]);
+    assert_eq!(
+        e3a.fire_due_schedules(leg_sched.next_fire_at + 100)
+            .unwrap(),
+        1
+    );
+    // Wait until u1 has emitted provider output so continuation uses CONTINUE_PROMPT (sender=None).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = e3a.thread(&t_leg).unwrap().unwrap();
+        let has_provider_out = d
+            .items
+            .iter()
+            .any(|i| i.kind != nc_protocol::ItemKind::UserText);
+        if d.thread.active_turn_id.is_some() && has_provider_out {
+            break;
+        }
+        assert!(Instant::now() < deadline, "u1 did not produce output");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    e3a.shutdown().await;
+
+    // First restart (still in dom_oss): u1 continues into u2 with sender=None, which hangs.
+    let fake3b = Fake::default();
+    fake3b.script(vec![Step::Hang("u2 running".into())]);
+    let cfg3b = nc_server::Config {
+        home: w.dir.join("home"),
+        claude: std::path::PathBuf::from("/nix/store/fake/bin/claude"),
+        git: nc_server::testkit::git(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let e3b = nc_server::Engine::open(cfg3b, std::sync::Arc::new(FakeLauncher(fake3b))).unwrap();
+    e3b.recover().await.unwrap();
+    let u2_id = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let d = e3b.thread(&t_leg).unwrap().unwrap();
+            if d.turns.len() == 2 && d.thread.active_turn_id.is_some() {
+                assert_eq!(d.turns[1].sender, None);
+                assert_eq!(
+                    d.turns[1].continues.as_deref(),
+                    Some(d.turns[0].id.as_str())
+                );
+                break d.turns[1].id.clone();
+            }
+            assert!(Instant::now() < deadline, "u2 continuation did not start");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+    e3b.shutdown().await;
+
+    // Second restart simulating a schema-19 -> schema-20 upgrade (empty turn_schedule_pins) plus
+    // domain reassignment of move_dir + a_move into dom_work before recover().
+    let fake3c = Fake::default();
+    let cfg3c = nc_server::Config {
+        home: w.dir.join("home"),
+        claude: std::path::PathBuf::from("/nix/store/fake/bin/claude"),
+        git: nc_server::testkit::git(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let e3c = nc_server::Engine::open(cfg3c, std::sync::Arc::new(FakeLauncher(fake3c))).unwrap();
+    e3c.with_store(|s| s.clear_turn_schedule_pin(&u2_id))
+        .unwrap();
+    e3c.set_domain(
+        Some(&dom_oss),
+        "oss",
+        &[oss_dir.to_string_lossy().into_owned()],
+        &[],
+    )
+    .unwrap();
+    e3c.set_domain(
+        Some(&dom_work),
+        "work",
+        &[
+            work_dir.to_string_lossy().into_owned(),
+            move_dir.to_string_lossy().into_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    e3c.assign_account(&a_move, Some(&dom_work)).unwrap();
+
+    e3c.recover().await.unwrap();
+    let leg_after = e3c.thread(&t_leg).unwrap().unwrap();
+    assert_eq!(leg_after.turns.len(), 2);
+    assert_eq!(leg_after.thread.active_turn_id, None);
+    assert_eq!(
+        leg_after.turns.last().unwrap().cause.as_deref(),
+        Some("domain_changed")
+    );
+    e3c.shutdown().await;
 }

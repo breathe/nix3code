@@ -1298,6 +1298,8 @@ fn scheduled_tasks_persist_fire_atomically_and_clean_up_on_archive_delete() {
         s.turn_schedule_pin("u-sched-2").unwrap(),
         Some(Some("dom".into()))
     );
+    assert!(s.turn_originates_from_schedule(T, "u-sched-1").unwrap());
+    assert!(s.turn_originates_from_schedule(T, "u-sched-2").unwrap());
     s.append(
         far_future + 4,
         &[Event::TurnEnded {
@@ -1311,6 +1313,29 @@ fn scheduled_tasks_persist_fire_atomically_and_clean_up_on_archive_delete() {
     )
     .unwrap();
     assert_eq!(s.turn_schedule_pin("u-sched-2").unwrap(), None);
+    // A normal human turn is never treated as schedule-originated.
+    s.append(
+        far_future + 4,
+        &[
+            Event::TurnStarted {
+                thread_id: T.into(),
+                turn_id: "u-human".into(),
+                continues: None,
+                origin: None,
+                sender: None,
+            },
+            Event::TurnEnded {
+                thread_id: T.into(),
+                turn_id: "u-human".into(),
+                outcome: Outcome::Completed,
+                cause: None,
+                error: None,
+                cost_usd: None,
+            },
+        ],
+    )
+    .unwrap();
+    assert!(!s.turn_originates_from_schedule(T, "u-human").unwrap());
     assert_eq!(
         s.queued_schedule_pin("m-2").unwrap(),
         Some(Some("dom".into()))

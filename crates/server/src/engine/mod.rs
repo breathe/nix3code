@@ -657,12 +657,13 @@ impl Engine {
             // its parent notice commit together when the crash cap is reached.
             // A child turn explicitly cancelled by its parent before the crash
             // stays cancelled (no resurrection and no spurious parent wakeup).
-            let (suppressed, turn_pin) = {
+            let (suppressed, turn_pin, legacy_scheduled) = {
                 let store = self.inner.store.lock().unwrap();
-                (
-                    store.is_turn_wakeup_suppressed(&turn_id)?,
-                    store.turn_schedule_pin(&turn_id)?,
-                )
+                let suppressed = store.is_turn_wakeup_suppressed(&turn_id)?;
+                let turn_pin = store.turn_schedule_pin(&turn_id)?;
+                let legacy_scheduled = turn_pin.is_none()
+                    && store.turn_originates_from_schedule(&thread.id, &turn_id)?;
+                (suppressed, turn_pin, legacy_scheduled)
             };
             let mut detail = self
                 .thread(&thread.id)?
@@ -670,13 +671,6 @@ impl Engine {
             if let Some(last) = detail.turns.last_mut() {
                 last.cause = Some(cause.into());
             }
-            let is_scheduled_sender = detail.turns.last().is_some_and(|u| {
-                matches!(
-                    &u.sender,
-                    Some(nc_protocol::Sender::Agent { thread_id: s_tid, title })
-                        if s_tid == &thread.id && title == "Scheduled task"
-                )
-            });
             let schedule_domain_mismatch = match turn_pin {
                 Some(expected_domain) => {
                     let shell = self.execution_shell()?;
@@ -690,7 +684,7 @@ impl Engine {
                                 .is_ok_and(|cur| cur == expected_domain.as_deref())
                         })
                 }
-                None => is_scheduled_sender,
+                None => legacy_scheduled,
             };
             let resume =
                 !suppressed && !schedule_domain_mismatch && continuation_allowed(&detail, now_ms());
@@ -1050,7 +1044,9 @@ impl Inner {
                         )
                     }
                 }
-                None if is_scheduled_sender => {
+                None if is_scheduled_sender
+                    || store.turn_originates_from_schedule(thread_id, prev_turn_id)? =>
+                {
                     Err("scheduled turn continuation refused: missing domain pin")
                 }
                 None => Ok(()),
