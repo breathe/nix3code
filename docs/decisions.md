@@ -275,10 +275,10 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - The server is offered on the Mac as a build (`server`): `provable prove --builds` builds the
   `nix3code` package, pushes it with its closure (the pinned `claude`, its wrapper's tools)
   to a binary cache and signs it, and the gate admits a commit only when the cache holds it.
-  The cache and the signing key belong to the machine, so the dev shell names them
-  (`PROVABLE_BINARY_CACHE`); the flake declares only the public keys of the machines that
-  build. Linux is not offered yet: provable admits an offer only for the gating machine's
-  system.
+  The cache and the signing key belong to the machine, so each machine's
+  `~/.config/provable/machine.json` names the binary cache and authority routes; the flake
+  declares only the public keys of the machines that build. Linux is not offered yet: provable
+  admits an offer only for the gating machine's system.
 - Built servers live in the tailnet's private binary cache (an S3 store on max-framework).
   provable reaches it only as the authorities the flake names (`readAuthority`,
   `writeAuthority`); each machine holds its own credentials file for them, named by the dev

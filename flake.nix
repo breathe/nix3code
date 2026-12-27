@@ -644,12 +644,10 @@
 
               RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
               # Scripts check this to refuse running outside the dev shell (and its pinned Rust).
-              # The tailnet's private binary cache, for `provable admit` (and `build` and `gate`).
-              # What reaches it, signs builds and signs the channel are named credentials the
-              # machine has (its routes file, which its own configuration names in
-              # PROVABLE_AUTHORITIES). Nothing here is worked out on entering the shell: the
-              # shell is declared, so provable's shell hook can load it.
-              PROVABLE_BINARY_CACHE = "s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache";
+              # The binary cache URL and authority routes live in each machine's
+              # `~/.config/provable/machine.json` (never hardcoded in the repo flake). Nothing here
+              # is worked out on entering the shell: the shell is declared, so provable's shell
+              # hook can load it.
               NIX3CODE_DEV_SHELL = "1";
               NIX3CODE_TEST_NIXPKGS = "${nixpkgs}";
               NIX3CODE_TEST_SYSTEM = pkgs.stdenv.hostPlatform.system;
