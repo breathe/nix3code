@@ -68,11 +68,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1798366206,
-        "narHash": "sha256-543g2yuM2e0fgudxEHt93ReGoT52rn2YVM1eS30I0SQ=",
+        "lastModified": 1798367456,
+        "narHash": "sha256-3ZEa6VmKzWXuBVDxu4By3dOFmqPdAaJfEo+tGHg5qE4=",
         "ref": "refs/heads/main",
-        "rev": "fa8d5cba8a977d69a1ff3420b98b0f9b5a8b2ee6",
-        "revCount": 709,
+        "rev": "cf33f94dc0adfb1211956482bdd06c3c54a5e0a1",
+        "revCount": 711,
         "type": "git",
         "url": "https://github.com/breathe/provable"
       },
@@ -113,11 +113,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795522582,
-        "narHash": "sha256-2UgrrjTeYt4UMmsjdcUjhxSnCGYOlzMuGuk7dRB5Kq4=",
+        "lastModified": 1798360360,
+        "narHash": "sha256-o/hgIfdzx63lANwiyxBLifR23vVS6jK6mreNfvka6Fo=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "639e209cc8eecd0c307fd95c8aabc011bf047c41",
+        "rev": "571aca634c15edf0765a67167a4aa999f04324fe",
         "type": "github"
       },
       "original": {
