@@ -713,7 +713,7 @@ mod tests {
             .unwrap()
             .insert(t.clone(), Arc::new(|| Err("expired".into())));
         let detail = e.thread(&t).unwrap().unwrap();
-        let res = e.ensure_session(&detail).await;
+        let res = e.ensure_session(&detail, None).await;
         assert!(matches!(res, Err(crate::engine::Error::Busy(_))));
         assert!(
             e.inner
@@ -725,6 +725,65 @@ mod tests {
                     && r.turn_id.as_deref() == Some("active-turn")),
             "active run must remain intact when refresh is refused"
         );
+        e.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ensure_session_rejects_mismatched_schedule_domain_pin() {
+        let base = std::env::temp_dir().join(format!(
+            "nc-session-sched-pin-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let e = crate::Engine::open_with_providers(
+            crate::Config {
+                home: base.join("home"),
+                claude: PathBuf::from("/fake/claude"),
+                git: PathBuf::from("/usr/bin/git"),
+                env: vec![],
+                permission_mode: "default".into(),
+                interrupt_grace: Duration::from_secs(1),
+            },
+            vec![Arc::new(DummyProvider)],
+        )
+        .unwrap();
+        let dom_a = e
+            .set_domain(None, "a", &[proj.to_string_lossy().into_owned()], &[])
+            .unwrap();
+        let dom_b = e.set_domain(None, "b", &[], &[]).unwrap();
+        let p = e.add_project(&proj, "proj").unwrap();
+        let a = e.add_account("personal").unwrap();
+        e.assign_account(&a, Some(&dom_a)).unwrap();
+        let t = e.create_thread(&p, &a, "Pinned", "haiku").unwrap();
+        let detail = e.thread(&t).unwrap().unwrap();
+
+        // Simulate concurrent move of both project root and account from dom_a -> dom_b after
+        // turn intake but before ensure_session selects provider authorities.
+        e.set_domain(Some(&dom_a), "a", &[], &[]).unwrap();
+        e.set_domain(
+            Some(&dom_b),
+            "b",
+            &[proj.to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+        e.assign_account(&a, Some(&dom_b)).unwrap();
+
+        // Must refuse both Some(dom_a) -> Some(dom_b) and None -> Some(dom_b) before launch.
+        for pin in [Some(dom_a.as_str()), None] {
+            let err = e
+                .ensure_session(&detail, Some(pin))
+                .await
+                .err()
+                .expect("mismatched schedule domain pin must fail closed");
+            assert!(
+                err.to_string().contains("domain changed"),
+                "unexpected error: {err}"
+            );
+        }
         e.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
     }

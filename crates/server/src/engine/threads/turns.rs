@@ -168,7 +168,7 @@ impl Engine {
             ))
         })?;
 
-        let (session, _) = self.ensure_session(&detail).await?;
+        let (session, _) = self.ensure_session(&detail, None).await?;
         session
             .approve_guardian_denied_action(guardian_event)
             .await
@@ -599,18 +599,37 @@ impl Engine {
             }
             return Err(e);
         }
+        let expected_schedule_domain = self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .turn_schedule_pin(&turn_id)?;
         let wire_text = format_prompt_for_provider(text, sender.as_ref());
-        let (session, shell_failed) = match self.ensure_session(&detail).await {
+        let (session, shell_failed) = match self
+            .ensure_session(
+                &detail,
+                expected_schedule_domain.as_ref().map(|d| d.as_deref()),
+            )
+            .await
+        {
             Ok(pair) => pair,
             Err(e) => {
                 // During graceful shutdown, leave the committed turn running so recover()
                 // continues it cleanly on next start rather than failing it permanently.
                 if !self.inner.shutting_down.load(Ordering::SeqCst) {
+                    let cause = if expected_schedule_domain.is_some()
+                        && e.to_string().contains("domain changed")
+                    {
+                        "domain_changed"
+                    } else {
+                        "provider_start"
+                    };
                     self.inner.append(vec![Event::TurnEnded {
                         thread_id: thread_id.to_owned(),
                         turn_id,
                         outcome: Outcome::Failed,
-                        cause: Some("provider_start".into()),
+                        cause: Some(cause.into()),
                         error: Some(e.to_string()),
                         cost_usd: None,
                     }])?;
@@ -618,25 +637,50 @@ impl Engine {
                 return Err(e);
             }
         };
-        // If this turn was cancelled while the provider session was starting up, close it
-        // cleanly without ever submitting the cancelled prompt to the provider.
-        let cancelled = {
+        // If this turn was cancelled or its scheduled domain pin changed while the provider
+        // session was starting up, close it cleanly without ever submitting the prompt.
+        let (cancelled, domain_changed) = {
             let store = self.inner.store.lock().unwrap();
-            store.is_turn_wakeup_suppressed(&turn_id)?
+            let cancelled = store.is_turn_wakeup_suppressed(&turn_id)?
                 || store
                     .thread(thread_id)?
                     .and_then(|d| d.thread.active_turn_id)
                     .as_deref()
-                    != Some(turn_id.as_str())
+                    != Some(turn_id.as_str());
+            let domain_changed = if let Some(ref expected) = expected_schedule_domain {
+                let shell = self.inner.restrict_subscriptions(store.shell()?);
+                !shell
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .filter(|t| !t.archived)
+                    .is_some_and(|t| {
+                        super::super::agent_tools::thread_domain_id(&shell, t)
+                            .is_ok_and(|cur| cur == expected.as_deref())
+                    })
+            } else {
+                false
+            };
+            (cancelled, domain_changed)
         };
-        if cancelled {
+        if cancelled || domain_changed {
             if self.inner.active_turn(thread_id).as_deref() == Some(turn_id.as_str()) {
+                let (cause, error) = if cancelled {
+                    ("cancelled", None)
+                } else {
+                    (
+                        "domain_changed",
+                        Some(
+                            "Scheduled turn cancelled: thread authorization domain changed".into(),
+                        ),
+                    )
+                };
                 self.inner.append(vec![Event::TurnEnded {
                     thread_id: thread_id.to_owned(),
                     turn_id: turn_id.clone(),
                     outcome: Outcome::Interrupted,
-                    cause: Some("cancelled".into()),
-                    error: None,
+                    cause: Some(cause.into()),
+                    error,
                     cost_usd: None,
                 }])?;
             }

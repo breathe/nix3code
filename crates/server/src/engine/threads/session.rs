@@ -34,9 +34,14 @@ impl Engine {
     }
 
     /// The thread's live session, starting (or resuming) one if needed.
+    /// When `expected_domain` is `Some(pin)`, verifies against the exact same execution shell
+    /// snapshot used to select provider authorities that the thread still belongs to `pin`
+    /// (preventing a concurrent domain reassignment after turn intake from launching a scheduled
+    /// prompt under the new domain).
     pub(in crate::engine) async fn ensure_session(
         &self,
         detail: &ThreadDetail,
+        expected_domain: Option<Option<&str>>,
     ) -> Result<(Arc<dyn AgentSession>, bool)> {
         let thread = &detail.thread;
         let shell = self.execution_shell()?;
@@ -59,6 +64,14 @@ impl Engine {
             std::iter::once(project.path.as_str())
                 .chain(thread.add_dirs.iter().map(String::as_str)),
         )?;
+        if let Some(expected) = expected_domain
+            && domain.map(|d| d.id.as_str()) != expected
+        {
+            return Err(Error::Invalid(
+                "scheduled turn refused: thread authorization domain changed before session startup"
+                    .into(),
+            ));
+        }
         let cwd = workdir(&shell, thread)?;
         let devshell = self.inner.devshell.resolve(&cwd, &self.inner.cfg.env).await;
         let existing = self
