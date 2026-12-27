@@ -1009,3 +1009,188 @@ fn wakeup_state_commits_atomically_survives_rebuild_and_cleans_up_on_delete() {
     assert_eq!(s.queued_wakeup_hop("qm2").unwrap(), None);
     assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 0);
 }
+
+#[test]
+fn scheduled_tasks_persist_fire_atomically_and_clean_up_on_archive_delete() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.append(1, &setup()).unwrap();
+
+    let make_task = |id: &str, req: Option<&str>, recurring: bool, max_runs: Option<u32>| {
+        nc_store::ScheduledTask {
+            id: id.into(),
+            thread_id: T.into(),
+            client_request_id: req.map(str::to_owned),
+            pinned_domain: Some("dom".into()),
+            fire_hop: 1,
+            prompt: format!("prompt-{id}"),
+            interval_secs: 60,
+            recurring,
+            max_runs,
+            runs: 0,
+            next_fire_at: 10_000,
+            last_fired_at: None,
+            created_at: 1_000,
+            cancelled_at: None,
+            cancel_reason: None,
+        }
+    };
+
+    // Idempotent creation with client_request_id and parameter-mismatch rejection.
+    let t1 = make_task("sch-1", Some("req-1"), false, Some(1));
+    let (created, dedup) = s.create_schedule(&t1, 2).unwrap();
+    assert!(!dedup);
+    assert_eq!(created.id, "sch-1");
+
+    let mut replay = t1.clone();
+    replay.id = "sch-1-replay".into();
+    let (replayed, dedup) = s.create_schedule(&replay, 2).unwrap();
+    assert!(dedup);
+    assert_eq!(replayed.id, "sch-1");
+
+    let mut mismatch = t1.clone();
+    mismatch.id = "sch-1-mismatch".into();
+    mismatch.prompt = "different".into();
+    assert!(s.create_schedule(&mismatch, 2).is_err());
+
+    // Active cap enforcement.
+    let t2 = make_task("sch-2", None, true, Some(2));
+    assert!(!s.create_schedule(&t2, 2).unwrap().1);
+    let t3 = make_task("sch-3", None, false, Some(1));
+    assert!(s.create_schedule(&t3, 2).is_err());
+
+    // Fire rejects wrong event kinds and wrong thread_id without mutating schedule state.
+    assert!(
+        s.fire_schedule(
+            "sch-1",
+            10_000,
+            10_500,
+            Event::MessageQueued {
+                thread_id: "other-thread".into(),
+                message_id: "bad".into(),
+                text: "x".into(),
+                sender: None,
+                review: false,
+            },
+            &nc_store::WakeupCommit::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        s.fire_schedule(
+            "sch-1",
+            10_000,
+            10_500,
+            Event::MessageQueued {
+                thread_id: T.into(),
+                message_id: "bad-rev".into(),
+                text: "x".into(),
+                sender: None,
+                review: true,
+            },
+            &nc_store::WakeupCommit::default(),
+        )
+        .is_err()
+    );
+    // Stale expected_next_fire_at is a clean no-op.
+    assert!(
+        s.fire_schedule(
+            "sch-1",
+            9_999,
+            10_500,
+            Event::MessageQueued {
+                thread_id: T.into(),
+                message_id: "noop".into(),
+                text: "x".into(),
+                sender: None,
+                review: false,
+            },
+            &nc_store::WakeupCommit::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // One-shot fires atomically, completes, queues message, and commits wakeup accounting.
+    let wakeup = nc_store::WakeupCommit {
+        queued_wakeups: vec![(T.into(), "m-1".into(), 1)],
+        ..Default::default()
+    };
+    let stored = s
+        .fire_schedule(
+            "sch-1",
+            10_000,
+            10_500,
+            Event::MessageQueued {
+                thread_id: T.into(),
+                message_id: "m-1".into(),
+                text: "prompt-sch-1".into(),
+                sender: Some(nc_protocol::Sender::Agent {
+                    thread_id: T.into(),
+                    title: "Scheduled task".into(),
+                }),
+                review: false,
+            },
+            &wakeup,
+        )
+        .unwrap()
+        .expect("one-shot fired");
+    assert_eq!(stored.at, 10_500);
+    let done1 = s.get_schedule("sch-1").unwrap().unwrap();
+    assert_eq!(done1.runs, 1);
+    assert_eq!(done1.last_fired_at, Some(10_500));
+    assert_eq!(done1.cancel_reason.as_deref(), Some("completed"));
+    assert_eq!(s.queued_wakeup_hop("m-1").unwrap(), Some(1));
+    assert_eq!(s.recent_wakeup_count(T, 0).unwrap(), 1);
+
+    // Recurring schedule fired far past due advances from `now` (no catch-up burst).
+    let far_future = 10_000_000;
+    assert!(
+        s.fire_schedule(
+            "sch-2",
+            10_000,
+            far_future,
+            Event::MessageQueued {
+                thread_id: T.into(),
+                message_id: "m-2".into(),
+                text: "prompt-sch-2".into(),
+                sender: None,
+                review: false,
+            },
+            &nc_store::WakeupCommit::default(),
+        )
+        .unwrap()
+        .is_some()
+    );
+    let mid2 = s.get_schedule("sch-2").unwrap().unwrap();
+    assert_eq!(mid2.runs, 1);
+    assert_eq!(mid2.cancelled_at, None);
+    assert_eq!(mid2.next_fire_at, far_future + 60_000);
+
+    // Operational schedules survive projection rebuilds.
+    s.rebuild().unwrap();
+    assert_eq!(s.list_schedules(Some(T), false).unwrap().len(), 1);
+    assert_eq!(s.list_schedules(Some(T), true).unwrap().len(), 2);
+
+    // Archiving the thread auto-cancels remaining active schedules.
+    s.append(
+        far_future + 1,
+        &[Event::ThreadArchived {
+            thread_id: T.into(),
+            archived: true,
+        }],
+    )
+    .unwrap();
+    let arch2 = s.get_schedule("sch-2").unwrap().unwrap();
+    assert_eq!(arch2.cancel_reason.as_deref(), Some("thread_archived"));
+    assert!(s.list_schedules(Some(T), false).unwrap().is_empty());
+
+    // Deleting the thread deletes all schedule rows.
+    s.append(
+        far_future + 2,
+        &[Event::ThreadDeleted {
+            thread_id: T.into(),
+        }],
+    )
+    .unwrap();
+    assert!(s.list_schedules(Some(T), true).unwrap().is_empty());
+}

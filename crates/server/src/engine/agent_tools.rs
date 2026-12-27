@@ -17,7 +17,7 @@ use super::{Engine, Error, Inner, Result, new_id};
 /// intervening human user turn. Prevents infinite ping-pong wakeup loops.
 pub(crate) const MAX_WAKEUP_HOPS: u8 = 4;
 /// Maximum agent-initiated messages/wakeups delivered to any single thread within the rolling window.
-const MAX_WAKEUPS_PER_WINDOW: usize = 16;
+pub(super) const MAX_WAKEUPS_PER_WINDOW: usize = 16;
 pub(super) const WAKEUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 
 /// Cached delivery receipt returned by `thread_send` (and replayed on `client_request_id` retry).

@@ -21,6 +21,9 @@ pub(super) fn operation_for(name: &str) -> Option<&'static str> {
         "delegate_task" => Some("mcp.delegate"),
         "task_status" => Some("mcp.task.status"),
         "task_cancel" => Some("mcp.task.cancel"),
+        "schedule_task" => Some("mcp.schedule.create"),
+        "schedule_list" => Some("mcp.schedule.list"),
+        "schedule_cancel" => Some("mcp.schedule.cancel"),
         "request_secret" => Some("mcp.secret.request"),
         _ => None,
     }
@@ -54,6 +57,24 @@ pub(super) async fn dispatch(
         "delegate_task" => Some(dispatch_delegate_task(e, caller_thread, args).await),
         "task_status" => Some(dispatch_task_status(e, caller_thread, args)),
         "task_cancel" => Some(dispatch_task_cancel(e, caller_thread, pinned_domain, args).await),
+        "schedule_task" => Some(dispatch_schedule_task(
+            e,
+            caller_thread,
+            pinned_domain,
+            args,
+        )),
+        "schedule_list" => Some(dispatch_schedule_list(
+            e,
+            caller_thread,
+            pinned_domain,
+            args,
+        )),
+        "schedule_cancel" => Some(dispatch_schedule_cancel(
+            e,
+            caller_thread,
+            pinned_domain,
+            args,
+        )),
         "request_secret" => Some(dispatch_request_secret(e, caller_thread, args).await),
         _ => None,
     }
@@ -297,6 +318,98 @@ async fn dispatch_task_cancel(
     Ok(json!({ "thread_id": target, "cancelled": cancelled }))
 }
 
+fn dispatch_schedule_task(
+    e: &Engine,
+    caller_thread: &str,
+    pinned_domain: Option<&str>,
+    args: Value,
+) -> Result<Value, String> {
+    let prompt = args["prompt"]
+        .as_str()
+        .ok_or_else(|| "missing prompt".to_owned())?;
+    let delay_val = args.get("delay_secs").filter(|v| !v.is_null());
+    let interval_val = args.get("interval_secs").filter(|v| !v.is_null());
+    let (interval_secs, recurring) = match (delay_val, interval_val) {
+        (Some(_), Some(_)) => {
+            return Err("provide either delay_secs or interval_secs, not both".into());
+        }
+        (None, None) => {
+            return Err(
+                "schedule_task requires either delay_secs (one-shot) or interval_secs (recurring)"
+                    .into(),
+            );
+        }
+        (Some(v), None) => (
+            v.as_u64()
+                .ok_or_else(|| "delay_secs must be a positive integer".to_owned())?,
+            false,
+        ),
+        (None, Some(v)) => (
+            v.as_u64()
+                .ok_or_else(|| "interval_secs must be a positive integer".to_owned())?,
+            true,
+        ),
+    };
+    let max_runs = match args.get("max_runs").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "max_runs must be a positive integer".to_owned())?;
+            Some(u32::try_from(n).map_err(|_| "max_runs is out of range".to_owned())?)
+        }
+        None => None,
+    };
+    let client_request_id = match args.get("client_request_id").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "client_request_id must be a string".to_owned())?,
+        ),
+        None => None,
+    };
+    let (task, deduplicated) = e
+        .create_schedule_for_agent(
+            caller_thread,
+            pinned_domain,
+            crate::engine::schedules::CreateScheduleRequest {
+                prompt,
+                interval_secs,
+                recurring,
+                max_runs,
+                client_request_id,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "schedule": task, "deduplicated": deduplicated }))
+}
+
+fn dispatch_schedule_list(
+    e: &Engine,
+    caller_thread: &str,
+    pinned_domain: Option<&str>,
+    args: Value,
+) -> Result<Value, String> {
+    let include_inactive = args["include_inactive"].as_bool().unwrap_or(false);
+    let schedules = e
+        .list_schedules_for_agent(caller_thread, pinned_domain, include_inactive)
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "schedules": schedules }))
+}
+
+fn dispatch_schedule_cancel(
+    e: &Engine,
+    caller_thread: &str,
+    pinned_domain: Option<&str>,
+    args: Value,
+) -> Result<Value, String> {
+    let schedule_id = args["schedule_id"]
+        .as_str()
+        .ok_or_else(|| "missing schedule_id".to_owned())?;
+    let cancelled = e
+        .cancel_schedule_for_agent(caller_thread, pinned_domain, schedule_id)
+        .map_err(|err| err.to_string())?;
+    Ok(json!({ "schedule_id": schedule_id, "cancelled": cancelled }))
+}
+
 async fn dispatch_request_secret(
     e: &Engine,
     caller_thread: &str,
@@ -443,6 +556,42 @@ pub(super) fn definitions() -> Vec<Value> {
                     "thread_id": { "type": "string" }
                 },
                 "required": ["thread_id"]
+            }
+        }),
+        json!({
+            "name": "schedule_task",
+            "description": "Schedule a durable one-shot timer (delay_secs) or recurring interval (interval_secs) that queues a prompt on the current thread. Survives restarts without catch-up bursts, auto-cancels on archive/delete/domain change, and honors wakeup budgets. Reuse client_request_id for idempotent retries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "delay_secs": { "type": "integer", "minimum": 1, "maximum": 2592000 },
+                    "interval_secs": { "type": "integer", "minimum": 10, "maximum": 2592000 },
+                    "max_runs": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                    "client_request_id": { "type": "string" }
+                },
+                "required": ["prompt"]
+            }
+        }),
+        json!({
+            "name": "schedule_list",
+            "description": "List durable scheduled tasks owned by the current thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_inactive": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "schedule_cancel",
+            "description": "Cancel an active durable scheduled task owned by the current thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "schedule_id": { "type": "string" }
+                },
+                "required": ["schedule_id"]
             }
         }),
         json!({

@@ -64,6 +64,7 @@ async fn main() {
         ["grants", "revoke", id] => grants_revoke(id),
         ["turns"] => turns(),
         ["usage", rest @ ..] => usage_report(rest),
+        ["schedules", rest @ ..] => schedules_cmd(rest),
         ["domains"] => domains_list(),
         ["domain", "run", name, "--", command @ ..] if !command.is_empty() => {
             domain_run(name, command)
@@ -76,7 +77,7 @@ async fn main() {
         ["mcp-bridge"] => nc_server::mcp::run_bridge().await,
         _ => {
             eprintln!(
-                "usage: nix3code serve [--port N] [--owner LOGIN] [--config PATH] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants external <thread> <public-key> | grants list | grants revoke <id> | turns | usage [--hours N] | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
+                "usage: nix3code serve [--port N] [--owner LOGIN] [--config PATH] [--allow-unconfined] | devices list | devices approve <code> | devices revoke <key> | grants external <thread> <public-key> | grants list | grants revoke <id> | turns | usage [--hours N] | schedules [--all] [--thread <id>] | schedules cancel <id> | domains | domain run <name> -- <command> | service install | service uninstall | mcp-bridge"
             );
             std::process::exit(2);
         }
@@ -568,6 +569,59 @@ fn usage_report(args: &[&str]) -> Result<(), Error> {
                 p.project_name, p.turns, p.cost_usd
             );
         }
+    }
+    Ok(())
+}
+
+fn schedules_cmd(args: &[&str]) -> Result<(), Error> {
+    if let ["cancel", id] = args {
+        let cancelled = store()?.cancel_schedule(id, None, now_ms(), "user_cancelled")?;
+        if cancelled {
+            println!("cancelled schedule {id}");
+            return Ok(());
+        }
+        return Err(format!("no active schedule with id {id:?}").into());
+    }
+    let mut include_inactive = false;
+    let mut thread_id: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--all" => {
+                include_inactive = true;
+                i += 1;
+            }
+            "--thread" => {
+                let Some(tid) = args.get(i + 1) else {
+                    return Err("usage: nix3code schedules [--all] [--thread <id>]".into());
+                };
+                thread_id = Some(tid);
+                i += 2;
+            }
+            _ => {
+                return Err(
+                    "usage: nix3code schedules [--all] [--thread <id>] | schedules cancel <id>"
+                        .into(),
+                );
+            }
+        }
+    }
+    let tasks = store()?.list_schedules(thread_id, include_inactive)?;
+    for t in tasks {
+        let state = t.cancel_reason.as_deref().unwrap_or("active");
+        let cadence = if t.recurring {
+            match t.max_runs {
+                Some(m) => format!("every {}s ({}/{m})", t.interval_secs, t.runs),
+                None => format!("every {}s ({}/∞)", t.interval_secs, t.runs),
+            }
+        } else {
+            format!("once {}s ({}/1)", t.interval_secs, t.runs)
+        };
+        let snippet: String = t.prompt.chars().take(60).collect();
+        println!(
+            "{}  {state:<15}  {cadence:<20}  thread={}  {snippet:?}",
+            t.id, t.thread_id
+        );
     }
     Ok(())
 }

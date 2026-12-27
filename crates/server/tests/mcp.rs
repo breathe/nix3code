@@ -3663,3 +3663,476 @@ async fn mcp_usage_summary_is_domain_scoped_and_aggregates_turn_costs() {
 
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
+    let w = world("mcp-schedules").await;
+    let fake = &w.fake;
+    let e = &w.server.engine;
+
+    let oss_dir = w.dir.join("oss-repo");
+    let work_dir = w.dir.join("work-repo");
+    std::fs::create_dir_all(&oss_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let dom_oss = e
+        .set_domain(None, "oss", &[oss_dir.to_string_lossy().into_owned()], &[])
+        .unwrap();
+    let dom_work = e
+        .set_domain(
+            None,
+            "work",
+            &[work_dir.to_string_lossy().into_owned()],
+            &[],
+        )
+        .unwrap();
+
+    let p_oss = e.add_project(&oss_dir, "oss-repo").unwrap();
+    let a_oss = e.add_account("OSS").unwrap();
+    e.assign_account(&a_oss, Some(&dom_oss)).unwrap();
+
+    let t1 = e
+        .create_thread(&p_oss, &a_oss, "Worker 1", "haiku")
+        .unwrap();
+    let t2 = e
+        .create_thread(&p_oss, &a_oss, "Worker 2", "haiku")
+        .unwrap();
+
+    let g1 = w
+        .server
+        .mint_agent_run(&t1, Duration::from_secs(60))
+        .unwrap();
+    let g2 = w
+        .server
+        .mint_agent_run(&t2, Duration::from_secs(60))
+        .unwrap();
+
+    // 1. Input validation failures.
+    for bad_args in [
+        json!({ "prompt": "   ", "delay_secs": 30 }),
+        json!({ "prompt": "missing timing" }),
+        json!({ "prompt": "both timings", "delay_secs": 30, "interval_secs": 60 }),
+        json!({ "prompt": "too fast recurring", "interval_secs": 5 }),
+        json!({ "prompt": "max_runs on oneshot", "delay_secs": 30, "max_runs": 2 }),
+        json!({ "prompt": "zero max_runs", "interval_secs": 60, "max_runs": 0 }),
+    ] {
+        let (st, res) = post_mcp(
+            w.addr,
+            &g1.key,
+            &g1.token,
+            &t1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "schedule_task", "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res["result"]["isError"], true);
+    }
+
+    // 2. Create one-shot with idempotency + mismatch check.
+    let (st, created) = post_mcp(
+        w.addr,
+        &g1.key,
+        &g1.token,
+        &t1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "schedule_task",
+                "arguments": {
+                    "prompt": "Check build status",
+                    "delay_secs": 600,
+                    "client_request_id": "oneshot-1"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(created["result"]["isError"], false);
+    assert_eq!(
+        created["result"]["structuredContent"]["deduplicated"],
+        false
+    );
+    let oneshot_id = created["result"]["structuredContent"]["schedule"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let oneshot_due = created["result"]["structuredContent"]["schedule"]["next_fire_at"]
+        .as_i64()
+        .unwrap();
+
+    let (_, replay) = post_mcp(
+        w.addr,
+        &g1.key,
+        &g1.token,
+        &t1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "schedule_task",
+                "arguments": {
+                    "prompt": "Check build status",
+                    "delay_secs": 600,
+                    "client_request_id": "oneshot-1"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(replay["result"]["isError"], false);
+    assert_eq!(replay["result"]["structuredContent"]["deduplicated"], true);
+    assert_eq!(
+        replay["result"]["structuredContent"]["schedule"]["id"],
+        oneshot_id
+    );
+
+    // 3. Create recurring schedule (max_runs = 2) on t1.
+    let (_, rec) = post_mcp(
+        w.addr,
+        &g1.key,
+        &g1.token,
+        &t1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "schedule_task",
+                "arguments": {
+                    "prompt": "Recurring check",
+                    "interval_secs": 300,
+                    "max_runs": 2
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(rec["result"]["isError"], false);
+    let rec_id = rec["result"]["structuredContent"]["schedule"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 4. Thread isolation: t2 cannot see or cancel t1's schedules (no existence oracle).
+    let (_, t2_list) = post_mcp(
+        w.addr,
+        &g2.key,
+        &g2.token,
+        &t2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "schedule_list", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(t2_list["result"]["isError"], false);
+    assert_eq!(
+        t2_list["result"]["structuredContent"]["schedules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let (_, t2_cancel) = post_mcp(
+        w.addr,
+        &g2.key,
+        &g2.token,
+        &t2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "schedule_cancel", "arguments": { "schedule_id": oneshot_id } }
+        }),
+    )
+    .await;
+    assert_eq!(t2_cancel["result"]["isError"], false);
+    assert_eq!(t2_cancel["result"]["structuredContent"]["cancelled"], false);
+
+    // 5. Stale pinned domain fails closed on create/list/cancel.
+    assert!(
+        e.list_schedules_for_agent(&t1, Some(&dom_work), true)
+            .unwrap_err()
+            .to_string()
+            .contains("domain changed")
+    );
+    assert!(
+        e.cancel_schedule_for_agent(&t1, Some(&dom_work), &oneshot_id)
+            .unwrap_err()
+            .to_string()
+            .contains("domain changed")
+    );
+
+    // 6. Fire both schedules deterministically and confirm delivery + recurring advance.
+    fake.script(vec![Step::Text("Tick 1 done".into())]);
+    fake.script(vec![Step::Text("Tick 2 done".into())]);
+    let fire_at = oneshot_due + 5_000;
+    let fired = e.fire_due_schedules(fire_at).unwrap();
+    assert_eq!(fired, 2);
+
+    // Wait for both scheduled turns to run and complete on t1.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let detail = loop {
+        let d = e.thread(&t1).unwrap().unwrap();
+        if d.turns.len() >= 2 && d.thread.active_turn_id.is_none() && d.queued.is_empty() {
+            break d;
+        }
+        assert!(Instant::now() < deadline, "scheduled turns did not finish");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert_eq!(
+        detail.turns[0].sender,
+        Some(nc_protocol::Sender::Agent {
+            thread_id: t1.clone(),
+            title: "Scheduled task".into(),
+        })
+    );
+    let all_t1 = e.list_schedules(Some(&t1), true).unwrap();
+    let one_row = all_t1.iter().find(|s| s.id == oneshot_id).unwrap();
+    assert_eq!(one_row.cancel_reason.as_deref(), Some("completed"));
+    let rec_row = all_t1.iter().find(|s| s.id == rec_id).unwrap();
+    assert_eq!(rec_row.runs, 1);
+    assert_eq!(rec_row.cancelled_at, None);
+    assert_eq!(rec_row.next_fire_at, fire_at + 300_000);
+
+    // 7. Second tick completes the recurring schedule (`max_runs = 2`).
+    fake.script(vec![Step::Text("Tick 3 done".into())]);
+    assert_eq!(e.fire_due_schedules(rec_row.next_fire_at + 1).unwrap(), 1);
+    let rec_done = e
+        .list_schedules(Some(&t1), true)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == rec_id)
+        .unwrap();
+    assert_eq!(rec_done.runs, 2);
+    assert_eq!(rec_done.cancel_reason.as_deref(), Some("completed"));
+
+    // 8. Domain change auto-cancels an active schedule instead of firing it.
+    let (_, dom_sched) = post_mcp(
+        w.addr,
+        &g1.key,
+        &g1.token,
+        &t1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "schedule_task",
+                "arguments": { "prompt": "Should cancel on domain move", "delay_secs": 600 }
+            }
+        }),
+    )
+    .await;
+    let dom_sched_id = dom_sched["result"]["structuredContent"]["schedule"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dom_sched_due = dom_sched["result"]["structuredContent"]["schedule"]["next_fire_at"]
+        .as_i64()
+        .unwrap();
+    // Reassign account to dom_work -> thread t1 is no longer in dom_oss.
+    e.assign_account(&a_oss, Some(&dom_work)).unwrap();
+    assert_eq!(e.fire_due_schedules(dom_sched_due + 1000).unwrap(), 0);
+    let cancelled_row = e
+        .list_schedules(Some(&t1), true)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == dom_sched_id)
+        .unwrap();
+    assert_eq!(
+        cancelled_row.cancel_reason.as_deref(),
+        Some("domain_changed")
+    );
+    // Restore domain for hop-cap + budget tests.
+    e.assign_account(&a_oss, Some(&dom_oss)).unwrap();
+
+    // 9. Wakeup budget saturation defers firing rather than exceeding rolling window.
+    let (budget_sched, _) = e
+        .create_schedule_for_agent(
+            &t2,
+            Some(&dom_oss),
+            nc_server::engine::schedules::CreateScheduleRequest {
+                prompt: "Budgeted check",
+                interval_secs: 600,
+                recurring: false,
+                max_runs: None,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    // Saturate t2's 16-per-5m rolling wakeup window with 16 one-shots, then confirm a 17th defers.
+    let due_ms = budget_sched.next_fire_at;
+    for i in 0..15 {
+        let _ = e
+            .create_schedule_for_agent(
+                &t2,
+                Some(&dom_oss),
+                nc_server::engine::schedules::CreateScheduleRequest {
+                    prompt: &format!("burst-{i}"),
+                    interval_secs: 600,
+                    recurring: false,
+                    max_runs: None,
+                    client_request_id: None,
+                },
+            )
+            .unwrap();
+    }
+    // All 16 active schedules on t2 fire at due_ms + 5000 (filling the 16-per-5m budget).
+    let burst_at = due_ms + 5_000;
+    assert_eq!(e.fire_due_schedules(burst_at).unwrap(), 16);
+    // Create one more schedule on t2 and try to fire within the same 5-minute window -> deferred!
+    let (deferred_task, _) = e
+        .create_schedule_for_agent(
+            &t2,
+            Some(&dom_oss),
+            nc_server::engine::schedules::CreateScheduleRequest {
+                prompt: "Should defer",
+                interval_secs: 10,
+                recurring: false,
+                max_runs: None,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    let probe_at = deferred_task.next_fire_at.max(burst_at + 100);
+    assert_eq!(e.fire_due_schedules(probe_at).unwrap(), 0);
+    let after_defer = e
+        .list_schedules(Some(&t2), false)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == deferred_task.id)
+        .unwrap();
+    assert!(
+        after_defer.next_fire_at >= probe_at + 30_000,
+        "expected budget deferral by 30s, got {}",
+        after_defer.next_fire_at
+    );
+
+    // 10. Hop-cap refusal: a thread at hop 4 cannot create new schedules (until a human turn resets it).
+    let t_hop = e.create_thread(&p_oss, &a_oss, "Hop Cap", "haiku").unwrap();
+    let g_hop = w
+        .server
+        .mint_agent_run(&t_hop, Duration::from_secs(60))
+        .unwrap();
+    // t1 is at hop 1 from its scheduled turns -> t_hop gets hop 2 -> t1 gets hop 3 -> t_hop gets hop 4.
+    let (_, h2) = post_mcp(
+        w.addr,
+        &g1.key,
+        &g1.token,
+        &t1,
+        json!({
+            "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+            "params": { "name": "thread_send", "arguments": { "thread_id": t_hop, "message": "hop 2", "mode": "queue" } }
+        }),
+    )
+    .await;
+    assert_eq!(h2["result"]["isError"], false, "h2 failed: {h2}");
+    let (_, h3) = post_mcp(
+        w.addr,
+        &g_hop.key,
+        &g_hop.token,
+        &t_hop,
+        json!({
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": { "name": "thread_send", "arguments": { "thread_id": t1, "message": "hop 3", "mode": "queue" } }
+        }),
+    )
+    .await;
+    assert_eq!(h3["result"]["isError"], false, "h3 failed: {h3}");
+    let (_, h4) = post_mcp(
+        w.addr,
+        &g1.key,
+        &g1.token,
+        &t1,
+        json!({
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": { "name": "thread_send", "arguments": { "thread_id": t_hop, "message": "hop 4", "mode": "queue" } }
+        }),
+    )
+    .await;
+    assert_eq!(h4["result"]["isError"], false, "h4 failed: {h4}");
+    let (_, hop_refused) = post_mcp(
+        w.addr,
+        &g_hop.key,
+        &g_hop.token,
+        &t_hop,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "schedule_task",
+                "arguments": { "prompt": "Blocked at hop 4", "delay_secs": 60 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(hop_refused["result"]["isError"], true);
+    assert!(
+        hop_refused["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("wakeup limit")
+    );
+
+    // 11. Restart survival: create an active schedule on a fresh thread, shut down, reopen, fire.
+    let t3 = e
+        .create_thread(&p_oss, &a_oss, "Survives restart", "haiku")
+        .unwrap();
+    let (persisted, _) = e
+        .create_schedule_for_agent(
+            &t3,
+            Some(&dom_oss),
+            nc_server::engine::schedules::CreateScheduleRequest {
+                prompt: "After restart",
+                interval_secs: 600,
+                recurring: false,
+                max_runs: None,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    let home_dir = e.home().to_path_buf();
+    e.shutdown().await;
+
+    let fake2 = Fake::default();
+    fake2.script(vec![Step::Text("Ran after restart".into())]);
+    let cfg2 = nc_server::Config {
+        home: home_dir,
+        claude: std::path::PathBuf::from("/nix/store/fake/bin/claude"),
+        git: nc_server::testkit::git(),
+        env: vec![],
+        permission_mode: "default".into(),
+        interrupt_grace: Duration::from_millis(200),
+    };
+    let e2 = nc_server::Engine::open(cfg2, std::sync::Arc::new(FakeLauncher(fake2))).unwrap();
+    e2.recover().await.unwrap();
+    assert_eq!(e2.list_schedules(Some(&t3), false).unwrap().len(), 1);
+    assert_eq!(
+        e2.fire_due_schedules(persisted.next_fire_at + 100).unwrap(),
+        1
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = e2.thread(&t3).unwrap().unwrap();
+        if d.turns.len() == 1 && d.thread.active_turn_id.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "restarted schedule did not run");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    e2.shutdown().await;
+}

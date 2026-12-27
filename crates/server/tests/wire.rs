@@ -749,3 +749,152 @@ async fn thread_scoped_device_token_cannot_call_server_wide_usage_summary() {
     );
     w.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn thread_scoped_device_token_schedule_isolation() {
+    let fake = Fake::default();
+    let w = world("schedule-scope", &fake).await;
+    let (key, owner_token) = enroll(&w).await;
+    let key_bytes = key.to_bytes();
+
+    let project = w
+        .engine
+        .add_project(&w.dir.join("project"), "project")
+        .unwrap();
+    let account = w.engine.add_account("Personal").unwrap();
+    let t1 = w
+        .engine
+        .create_thread(&project, &account, "Thread 1", "haiku")
+        .unwrap();
+    let t2 = w
+        .engine
+        .create_thread(&project, &account, "Thread 2", "haiku")
+        .unwrap();
+
+    let (s1, _) = w
+        .engine
+        .create_schedule_for_agent(
+            &t1,
+            None,
+            nc_server::engine::schedules::CreateScheduleRequest {
+                prompt: "Task 1",
+                interval_secs: 600,
+                recurring: false,
+                max_runs: None,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    let (s2, _) = w
+        .engine
+        .create_schedule_for_agent(
+            &t2,
+            None,
+            nc_server::engine::schedules::CreateScheduleRequest {
+                prompt: "Task 2",
+                interval_secs: 600,
+                recurring: false,
+                max_runs: None,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+
+    let scoped_token = nc_trust::attenuate(
+        &owner_token,
+        w.server.authority.public(),
+        &[nc_trust::Restriction::Thread(t1.clone())],
+    )
+    .unwrap();
+    let mut scoped = connect(
+        w.addr,
+        FileKey::from_bytes(&key_bytes).unwrap(),
+        Some(scoped_token),
+    )
+    .await
+    .unwrap();
+
+    // Scoped token can list its own thread's schedules, but not server-wide or another thread.
+    let mine = scoped
+        .call("schedule.list", json!({ "thread_id": t1 }))
+        .await
+        .unwrap();
+    let mine_arr = mine["schedules"].as_array().unwrap();
+    assert_eq!(mine_arr.len(), 1);
+    assert_eq!(mine_arr[0]["id"], s1.id);
+
+    assert_eq!(
+        scoped.call("schedule.list", json!({})).await.unwrap_err().0,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        scoped
+            .call("schedule.list", json!({ "thread_id": t2 }))
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::Unauthorized
+    );
+
+    // Scoped token cannot cancel another thread's schedule even by spoofing `thread_id`, nor probe
+    // nonexistent schedule ids.
+    assert_eq!(
+        scoped
+            .call(
+                "schedule.cancel",
+                json!({ "schedule_id": s2.id, "thread_id": t1 })
+            )
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        scoped
+            .call("schedule.cancel", json!({ "schedule_id": s2.id }))
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        scoped
+            .call("schedule.cancel", json!({ "schedule_id": "nonexistent" }))
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::Unauthorized
+    );
+
+    // Scoped token CAN cancel its own thread's schedule.
+    let cancelled = scoped
+        .call("schedule.cancel", json!({ "schedule_id": s1.id }))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+
+    // Owner token sees all schedules, rejects unknown fields, and cancels t2's schedule.
+    let mut owner = connect(w.addr, key, Some(owner_token)).await.unwrap();
+    let active = owner.call("schedule.list", json!({})).await.unwrap();
+    assert_eq!(active["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(active["schedules"][0]["id"], s2.id);
+
+    assert_eq!(
+        owner
+            .call(
+                "schedule.cancel",
+                json!({ "schedule_id": s2.id, "extra": 1 })
+            )
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::BadRequest
+    );
+    let c2 = owner
+        .call("schedule.cancel", json!({ "schedule_id": s2.id }))
+        .await
+        .unwrap();
+    assert_eq!(c2["cancelled"], true);
+
+    w.engine.shutdown().await;
+}

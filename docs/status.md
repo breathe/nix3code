@@ -77,11 +77,14 @@ shrink to nothing.
   `thread.review.cancel` WS command to cancel an active return notice without interrupting the
   reviewer's turn), linked cross-provider `delegate_task` with durable completion wakeup,
   `task_status`, `task_cancel`, `thread_set_title`, domain-scoped `usage_summary` (plus
-  `usage.summary` WS command and `nix3code usage` CLI), and in-memory `request_secret`.
+  `usage.summary` WS command and `nix3code usage` CLI), durable thread-scoped scheduled tasks
+  (`schedule_task` / `schedule_list` / `schedule_cancel`, WS `schedule.list` / `schedule.cancel`,
+  and `nix3code schedules` CLI, surviving restarts without catch-up bursts and auto-cancelling on
+  thread archival, deletion, or authorization domain change), and in-memory `request_secret`.
   Per-session MCP bridge credentials rotate automatically before expiry (and synchronously on
   reused turns after host sleep) within a per-run read-only directory, revoking superseded
   tokens and failing closed when thread authority is archived or changes domain. Still missing:
-  HTML/browser previews and scheduled tasks.
+  HTML/browser previews.
   The server commits send receipts with intake, removes a queued message when its turn
   commits, and queues an eligible parent notice when the child finishes. Provider
   execution can still be interrupted after intake. Cancellation suppression and wakeup

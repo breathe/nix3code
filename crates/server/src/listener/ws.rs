@@ -225,9 +225,16 @@ async fn run(
         Some(token) => {
             // The thread a command is about, for thread-narrowed tokens. Global ops (like
             // `usage.summary`) always authorize with `thread: None` so a thread-restricted token
-            // cannot spoof its scope by injecting an extra `thread_id` field.
+            // cannot spoof its scope by injecting an extra `thread_id` field. `schedule.cancel`
+            // derives its thread strictly from `schedule_id` in the store, never from `thread_id`.
             let thread = if cmd.op == "usage.summary" {
                 None
+            } else if cmd.op == "schedule.cancel" {
+                serde_json::from_str::<Value>(&cmd.body).ok().and_then(|v| {
+                    v["schedule_id"]
+                        .as_str()
+                        .and_then(|sid| server.engine.schedule_thread(sid))
+                })
             } else {
                 serde_json::from_str::<Value>(&cmd.body).ok().and_then(|v| {
                     v["thread_id"].as_str().map(str::to_owned).or_else(|| {
@@ -483,6 +490,18 @@ async fn run(
         "usage.summary" => {
             let a: ops::UsageSummaryGet = args(&cmd.body)?;
             ok(e.usage_summary(a.project_id.as_deref(), a.window_hours)?)
+        }
+        "schedule.list" => {
+            let a: ops::ScheduleList = args(&cmd.body)?;
+            ok(serde_json::json!({
+                "schedules": e.list_schedules(a.thread_id.as_deref(), a.include_inactive)?
+            }))
+        }
+        "schedule.cancel" => {
+            let a: ops::ScheduleCancel = args(&cmd.body)?;
+            ok(serde_json::json!({
+                "cancelled": e.cancel_schedule(&a.schedule_id)?
+            }))
         }
         "thread.interrupt" => {
             let a: ops::ThreadInterrupt = args(&cmd.body)?;

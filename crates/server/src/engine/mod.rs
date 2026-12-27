@@ -10,6 +10,7 @@ pub(crate) mod agent_tools;
 pub(crate) mod checkpoints;
 mod fs;
 mod pump;
+pub mod schedules;
 mod terminals;
 mod threads;
 
@@ -452,6 +453,14 @@ pub(super) struct Inner {
     pub(crate) confinement_probe: Mutex<Option<std::result::Result<(), String>>>,
     /// True when domains and accounts are managed declaratively (`nix3code.server.v1`).
     pub(crate) managed: AtomicBool,
+    /// Wakes the background scheduler loop when schedules change, recover, or shut down.
+    pub(super) schedule_wake: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.schedule_wake.notify_one();
+    }
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -518,6 +527,7 @@ impl Engine {
                 confinement_mode: Mutex::new(ConfinementMode::Required),
                 confinement_probe: Mutex::default(),
                 managed: AtomicBool::new(false),
+                schedule_wake: Arc::new(tokio::sync::Notify::new()),
             }),
         };
         // The queue runner: when a thread goes idle, its oldest queued message starts a turn.
@@ -553,6 +563,52 @@ impl Engine {
                         let _ = inner.idle.send(parent);
                     }
                 });
+            }
+        });
+        // Durable scheduled task runner: sleeps until the next due schedule (or wake notification)
+        // and fires due tasks atomically into their threads' queues.
+        let weak = Arc::downgrade(&engine.inner);
+        let wake = engine.inner.schedule_wake.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else { break };
+                if inner.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                let eng = Engine { inner };
+                let tick_err = match eng.fire_due_schedules(now_ms()) {
+                    Ok(_) => false,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "scheduled task tick failed");
+                        true
+                    }
+                };
+                let next = eng.next_schedule_fire_at().ok().flatten();
+                drop(eng);
+                if tick_err {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
+                match next {
+                    Some(at) => {
+                        let delay_ms = at.saturating_sub(now_ms()).max(0) as u64;
+                        if delay_ms == 0 {
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        let sleep = Duration::from_millis(delay_ms.min(60_000));
+                        tokio::select! {
+                            _ = tokio::time::sleep(sleep) => {}
+                            _ = wake.notified() => {}
+                        }
+                    }
+                    None => {
+                        wake.notified().await;
+                    }
+                }
             }
         });
         Ok(engine)
@@ -714,10 +770,11 @@ impl Engine {
             }
         }
         self.recover_admissions()?;
-        // Messages queued before the stop still get their turn.
+        // Messages queued before the stop still get their turn, and due schedules fire once.
         for thread in self.shell()?.threads {
             let _ = self.inner.idle.send(thread.id);
         }
+        self.inner.schedule_wake.notify_one();
         Ok(())
     }
 
@@ -725,6 +782,7 @@ impl Engine {
     /// the next start to continue without counting it as a crash.
     pub async fn shutdown(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
+        self.inner.schedule_wake.notify_one();
         if let Err(e) = std::fs::write(self.inner.cfg.home.join(CLEAN_SHUTDOWN), b"") {
             tracing::warn!(error = %e, "could not mark the shutdown as clean");
         }

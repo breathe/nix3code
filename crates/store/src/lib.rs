@@ -17,6 +17,8 @@ use serde::de::DeserializeOwned;
 
 mod admissions;
 pub use admissions::Admission;
+mod schedules;
+pub use schedules::ScheduledTask;
 mod trust;
 
 pub use trust::{Device, ENROLLMENT_TTL_MS, Enrollment};
@@ -40,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/016_review.sql"),
     include_str!("migrations/017_admissions.sql"),
     include_str!("migrations/018_wakeup_state.sql"),
+    include_str!("migrations/019_schedules.sql"),
 ];
 
 #[derive(Debug)]
@@ -276,6 +279,17 @@ impl Store {
                     [message_id],
                 )?;
             }
+            if let Event::ThreadArchived {
+                thread_id,
+                archived: true,
+            } = e
+            {
+                tx.execute(
+                    "UPDATE scheduled_tasks SET cancelled_at = ?1, cancel_reason = 'thread_archived'
+                     WHERE thread_id = ?2 AND cancelled_at IS NULL",
+                    params![at, thread_id],
+                )?;
+            }
             if let Event::ThreadDeleted { thread_id } = e {
                 tx.execute(
                     "DELETE FROM thread_wakeup_state WHERE thread_id = ?1",
@@ -291,6 +305,10 @@ impl Store {
                 )?;
                 tx.execute(
                     "DELETE FROM suppressed_turn_wakeups WHERE thread_id = ?1",
+                    [thread_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM scheduled_tasks WHERE thread_id = ?1",
                     [thread_id],
                 )?;
             }
@@ -345,79 +363,7 @@ impl Store {
                 params![caller,target,request_id,id,delivery,at,review.then_some(id)],
             )?;
         }
-        for thread_id in &wakeup.reset_hops {
-            tx.execute(
-                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, 0)
-                 ON CONFLICT(thread_id) DO UPDATE SET hop = 0",
-                [thread_id],
-            )?;
-        }
-        for (thread_id, hop) in &wakeup.raise_hops {
-            tx.execute(
-                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
-                 ON CONFLICT(thread_id) DO UPDATE SET hop = MAX(thread_wakeup_state.hop, excluded.hop)",
-                params![thread_id, i64::from(*hop)],
-            )?;
-        }
-        if (!wakeup.wakeups.is_empty() || !wakeup.queued_wakeups.is_empty())
-            && let Some(cutoff) = wakeup.prune_before_ms
-        {
-            tx.execute("DELETE FROM wakeup_events WHERE at_ms < ?1", [cutoff])?;
-        }
-        for (thread_id, hop) in &wakeup.wakeups {
-            tx.execute(
-                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
-                 ON CONFLICT(thread_id) DO UPDATE SET hop = MAX(thread_wakeup_state.hop, excluded.hop)",
-                params![thread_id, i64::from(*hop)],
-            )?;
-            tx.execute(
-                "INSERT INTO wakeup_events (thread_id, at_ms) VALUES (?1, ?2)",
-                params![thread_id, at],
-            )?;
-        }
-        for (thread_id, message_id, hop) in &wakeup.queued_wakeups {
-            tx.execute(
-                "INSERT INTO queued_wakeup_hops (message_id, thread_id, hop) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(message_id) DO UPDATE SET hop = excluded.hop",
-                params![message_id, thread_id, i64::from(*hop)],
-            )?;
-            // Advance thread_wakeup_state monotonically at intake so immediate ping-pong
-            // `mode="queue"` loops still hit MAX_WAKEUP_HOPS before promotion, without allowing
-            // a lower-depth queued message to downgrade an active higher-depth turn.
-            tx.execute(
-                "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
-                 ON CONFLICT(thread_id) DO UPDATE SET hop = MAX(thread_wakeup_state.hop, excluded.hop)",
-                params![thread_id, i64::from(*hop)],
-            )?;
-            tx.execute(
-                "INSERT INTO wakeup_events (thread_id, at_ms) VALUES (?1, ?2)",
-                params![thread_id, at],
-            )?;
-        }
-        for (thread_id, turn_id) in &wakeup.suppress_turns {
-            let active: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT active_turn_id FROM threads WHERE id = ?1",
-                    [thread_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if active.flatten().as_deref() != Some(turn_id.as_str()) {
-                return invariant(format!(
-                    "turn {turn_id} is not active on thread {thread_id}"
-                ));
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO suppressed_turn_wakeups (turn_id, thread_id) VALUES (?1, ?2)",
-                params![turn_id, thread_id],
-            )?;
-        }
-        for turn_id in &wakeup.clear_suppressed {
-            tx.execute(
-                "DELETE FROM suppressed_turn_wakeups WHERE turn_id = ?1",
-                [turn_id],
-            )?;
-        }
+        apply_wakeup_commit(&tx, at, wakeup)?;
         tx.commit()?;
         Ok(seq)
     }
@@ -1129,6 +1075,83 @@ impl Store {
 }
 
 /// Fold one event into the projections.
+fn apply_wakeup_commit(tx: &Transaction, at: i64, wakeup: &WakeupCommit) -> Result<()> {
+    for thread_id in &wakeup.reset_hops {
+        tx.execute(
+            "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, 0)
+             ON CONFLICT(thread_id) DO UPDATE SET hop = 0",
+            [thread_id],
+        )?;
+    }
+    for (thread_id, hop) in &wakeup.raise_hops {
+        tx.execute(
+            "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
+             ON CONFLICT(thread_id) DO UPDATE SET hop = MAX(thread_wakeup_state.hop, excluded.hop)",
+            params![thread_id, i64::from(*hop)],
+        )?;
+    }
+    if (!wakeup.wakeups.is_empty() || !wakeup.queued_wakeups.is_empty())
+        && let Some(cutoff) = wakeup.prune_before_ms
+    {
+        tx.execute("DELETE FROM wakeup_events WHERE at_ms < ?1", [cutoff])?;
+    }
+    for (thread_id, hop) in &wakeup.wakeups {
+        tx.execute(
+            "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
+             ON CONFLICT(thread_id) DO UPDATE SET hop = MAX(thread_wakeup_state.hop, excluded.hop)",
+            params![thread_id, i64::from(*hop)],
+        )?;
+        tx.execute(
+            "INSERT INTO wakeup_events (thread_id, at_ms) VALUES (?1, ?2)",
+            params![thread_id, at],
+        )?;
+    }
+    for (thread_id, message_id, hop) in &wakeup.queued_wakeups {
+        tx.execute(
+            "INSERT INTO queued_wakeup_hops (message_id, thread_id, hop) VALUES (?1, ?2, ?3)
+             ON CONFLICT(message_id) DO UPDATE SET hop = excluded.hop",
+            params![message_id, thread_id, i64::from(*hop)],
+        )?;
+        // Advance thread_wakeup_state monotonically at intake so immediate ping-pong
+        // `mode="queue"` loops still hit MAX_WAKEUP_HOPS before promotion, without allowing
+        // a lower-depth queued message to downgrade an active higher-depth turn.
+        tx.execute(
+            "INSERT INTO thread_wakeup_state (thread_id, hop) VALUES (?1, ?2)
+             ON CONFLICT(thread_id) DO UPDATE SET hop = MAX(thread_wakeup_state.hop, excluded.hop)",
+            params![thread_id, i64::from(*hop)],
+        )?;
+        tx.execute(
+            "INSERT INTO wakeup_events (thread_id, at_ms) VALUES (?1, ?2)",
+            params![thread_id, at],
+        )?;
+    }
+    for (thread_id, turn_id) in &wakeup.suppress_turns {
+        let active: Option<Option<String>> = tx
+            .query_row(
+                "SELECT active_turn_id FROM threads WHERE id = ?1",
+                [thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active.flatten().as_deref() != Some(turn_id.as_str()) {
+            return invariant(format!(
+                "turn {turn_id} is not active on thread {thread_id}"
+            ));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO suppressed_turn_wakeups (turn_id, thread_id) VALUES (?1, ?2)",
+            params![turn_id, thread_id],
+        )?;
+    }
+    for turn_id in &wakeup.clear_suppressed {
+        tx.execute(
+            "DELETE FROM suppressed_turn_wakeups WHERE turn_id = ?1",
+            [turn_id],
+        )?;
+    }
+    Ok(())
+}
+
 fn append_event(tx: &Transaction, at: i64, e: &Event) -> Result<u64> {
     tx.execute(
         "INSERT INTO events (at, thread_id, type, data) VALUES (?1, ?2, ?3, ?4)",

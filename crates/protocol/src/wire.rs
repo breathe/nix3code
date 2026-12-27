@@ -490,6 +490,23 @@ pub mod ops {
         pub window_hours: Option<u32>,
     }
 
+    /// List durable scheduled tasks (optionally scoped to one thread and/or including inactive).
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ScheduleList {
+        #[serde(default)]
+        pub thread_id: Option<String>,
+        #[serde(default)]
+        pub include_inactive: bool,
+    }
+
+    /// Cancel an active durable scheduled task by exact id.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ScheduleCancel {
+        pub schedule_id: String,
+    }
+
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct ProviderUsage {
         pub provider: String,
