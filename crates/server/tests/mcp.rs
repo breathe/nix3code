@@ -4004,6 +4004,16 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
         stopped_rec.cancel_reason.as_deref(),
         Some("wakeup_hop_limit")
     );
+    // Drain all 4 scheduled turns on t_rec so its 4 scripted replies cannot race later steps.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = e.thread(&t_rec).unwrap().unwrap();
+        if d.turns.len() == 4 && d.thread.active_turn_id.is_none() && d.queued.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "t_rec turns did not drain");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // 9b. Wakeup budget saturation defers firing by 30s when hops are reset by human turns within
     // the same 5-minute window.
@@ -4111,6 +4121,7 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
         .mint_agent_run(&t_hop, Duration::from_secs(60))
         .unwrap();
     // t1 is at hop 3 from its 3 scheduled ticks above, so one send to t_hop puts t_hop at hop 4.
+    fake.script(vec![Step::Text("hop 4 ok".into())]);
     let (_, h4) = post_mcp(
         w.addr,
         &g1.key,
@@ -4123,6 +4134,15 @@ async fn mcp_scheduled_tasks_lifecycle_isolation_domain_change_and_hop_caps() {
     )
     .await;
     assert_eq!(h4["result"]["isError"], false, "h4 failed: {h4}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = e.thread(&t_hop).unwrap().unwrap();
+        if d.turns.len() == 1 && d.thread.active_turn_id.is_none() && d.queued.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "t_hop turn did not drain");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (_, hop_refused) = post_mcp(
         w.addr,
         &g_hop.key,
