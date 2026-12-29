@@ -3615,7 +3615,7 @@ dependencies = [
 [[package]]
 name = "provable-trust"
 version = "0.0.0"
-source = "git+https://github.com/breathe/provable?rev=d48b95039ce601fac2a028679d9a1e4b2fcf18ee#d48b95039ce601fac2a028679d9a1e4b2fcf18ee"
+source = "git+https://github.com/breathe/provable?rev=cdc578ed61aa6f71ea106f88035f44289bd91fbc#cdc578ed61aa6f71ea106f88035f44289bd91fbc"
 dependencies = [
  "ml-dsa",
  "serde",
