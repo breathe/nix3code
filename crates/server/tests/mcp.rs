@@ -3354,7 +3354,7 @@ async fn inspect_run_through_authenticated_mcp() {
         json!({"schema":"provable.step.v1","run":"check-1","step":"compile",
         "position":1,"attempt":1,"kind":"build","acts_as":"nobody","state":"Failed",
         "cause":{"code":"tests_failed","summary":"private detail"},"output":{"scheduled":{"waited_seconds":2.5},
-        "machine_activity":{"step_seconds":4,"covered_seconds":2,"cpu_seconds":{
+        "machine_activity":{"processors":16,"step_seconds":4,"covered_seconds":2,"cpu_seconds":{
             "step":1,"rest_of_run":0.5,"outside_run":4.5,"extra":"private detail"}}}}),
     );
     let project = e.add_project(&repo, "project").unwrap();
@@ -3400,6 +3400,7 @@ async fn inspect_run_through_authenticated_mcp() {
     assert_eq!(activity["covered_seconds"], 2.);
     assert_eq!(activity["step_seconds"], 4.);
     assert_eq!(activity["cpu_seconds"]["outside_run"], 4.5);
+    assert_eq!(activity["processors"], 16);
     assert_eq!(result["result"]["came"], "refused");
     assert!(!reply.to_string().contains("private detail"));
 }

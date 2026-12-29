@@ -36,7 +36,9 @@ shrink to nothing.
   reasons. A blocked step may name its producer. Tree usage covers the
   command and its children. Optional `machine_activity` reports CPU coverage
   during the command and machine-wide memory, disk and sampled GPU activity
-  where available. MCP omits the host program inventory. Missing supervision says
+  where available. Optional `machine_activity.processors` counts online logical
+  CPUs on the source host at step end, independent of task quotas. Missing
+  counts stay unknown. MCP omits the host program inventory. Missing supervision says
   nothing about cleanup. Pass a linked `run`, a step name as `check`, and
   optionally `after` from the last `sample.next_after` for up to 64 event summaries.
   V1 attempts expose run IDs at completion only. Standalone proving remains synchronous.

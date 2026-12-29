@@ -24,6 +24,10 @@ fn machine_activity(v: &Value) -> Option<Value> {
             "outside_run":cpu("outside_run")?,
         }
     });
+    // The reader may be on another machine. Never fill gaps from this host.
+    if let Some(count) = v["processors"].as_u64().filter(|n| *n > 0) {
+        activity["processors"] = json!(count);
+    }
     // Build each group from numeric fields only. The same record can contain
     // a host-wide inventory of programs outside this thread's domain.
     let memory = &v["memory"];
@@ -153,6 +157,13 @@ fn machine_counters_omit_unavailable_groups_and_program_identities() {
     assert_eq!(projected["disk"]["read_bytes"], 0);
     assert_eq!(projected["memory"]["waited_seconds"], 0.25);
     assert_eq!(projected["gpu"]["readings"], 3);
+    assert!(projected.get("processors").is_none());
+    for invalid in [json!(0), json!(-1), json!(1.5), json!("16")] {
+        v["processors"] = invalid;
+        assert_eq!(machine_activity(&v).unwrap(), projected);
+    }
+    v["processors"] = json!(16);
+    assert_eq!(machine_activity(&v).unwrap()["processors"], 16);
     v["memory"]["used_peak_bytes"] = json!(101);
     v["disk"]["read_bytes"] = Value::Null;
     v["gpu"]["busy"] = json!(1.1);
