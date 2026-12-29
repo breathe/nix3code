@@ -258,6 +258,13 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 
 ## provable
 
+- The server package copies the Rust binaries unchanged and pins the Provable CLI
+  with an absolute link at `libexec/provable`. The service installer and MCP bridge
+  reuse the executable path, so the server must resolve to the final package.
+  An explicit absolute `NIX3CODE_PROVABLE` still wins. A missing packaged pin
+  is an error. Development binaries can run without Provable. A CLI-only update
+  changes the package while retaining `packages.<system>.nix3code.unwrapped`.
+  Changes to the Rust toolchain or the `provable-trust` crate still require compilation.
 - The flake declares its checks for provable (`../provable`): `fmt`, `clippy`, `compile`, one
   `tests.<binary>` per test binary, and on the Mac `core` (the Rust client core and its Swift
   bindings) and `app` (Xcode builds the Mac app around `core`; a host check, since Xcode is

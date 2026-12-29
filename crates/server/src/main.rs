@@ -95,12 +95,11 @@ fn home() -> PathBuf {
     }
 }
 
-/// The store paths of the pinned `claude`, `agy`, `codex`, `git` and `provable`, compiled in by the Nix package.
+/// Stable tool paths compiled in by the Nix package. Provable is pinned separately.
 const PINNED_CLAUDE: Option<&str> = option_env!("NIX3CODE_PINNED_CLAUDE");
 const PINNED_AGY: Option<&str> = option_env!("NIX3CODE_PINNED_AGY");
 const PINNED_CODEX: Option<&str> = option_env!("NIX3CODE_PINNED_CODEX");
 const PINNED_GIT: Option<&str> = option_env!("NIX3CODE_PINNED_GIT");
-const PINNED_PROVABLE: Option<&str> = option_env!("NIX3CODE_PINNED_PROVABLE");
 const PINNED_BWRAP: Option<&str> = option_env!("NIX3CODE_PINNED_BWRAP");
 
 /// A tool the server runs: the path in `variable`, or the one this build pins; always an
@@ -138,16 +137,40 @@ fn git() -> Result<PathBuf, Error> {
 }
 
 fn provable() -> Result<Option<PathBuf>, Error> {
-    match std::env::var("NIX3CODE_PROVABLE") {
-        Ok(p) => {
-            let path = PathBuf::from(p);
-            if !path.is_absolute() {
-                return Err("NIX3CODE_PROVABLE must be an absolute path".into());
-            }
-            Ok(Some(path))
+    resolve_provable(
+        std::env::var_os("NIX3CODE_PROVABLE").map(PathBuf::from),
+        option_env!("NIX3CODE_PACKAGED").is_some(),
+        std::env::current_exe,
+    )
+}
+
+fn resolve_provable(
+    explicit: Option<PathBuf>,
+    packaged: bool,
+    executable: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<Option<PathBuf>, Error> {
+    if let Some(path) = explicit {
+        if !path.is_absolute() {
+            return Err("NIX3CODE_PROVABLE must be an absolute path".into());
         }
-        Err(_) => Ok(PINNED_PROVABLE.map(PathBuf::from)),
+        return Ok(Some(path));
     }
+    if !packaged {
+        return Ok(None);
+    }
+    // Resolve profile links before locating the package's own immutable pin.
+    let exe = executable()?.canonicalize()?;
+    let pin = exe
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing package root")?
+        .join("libexec/provable");
+    let target = std::fs::read_link(&pin)
+        .map_err(|e| format!("cannot read packaged Provable pin {}: {e}", pin.display()))?;
+    if !target.is_absolute() || !target.is_file() {
+        return Err(format!("invalid packaged Provable pin {}", pin.display()).into());
+    }
+    Ok(Some(target))
 }
 
 fn bwrap() -> Result<Option<PathBuf>, Error> {
@@ -177,7 +200,7 @@ fn service_install() -> Result<(), Error> {
         }
     }
     if let Some(p) = provable()?
-        && PINNED_PROVABLE.map(Path::new) != Some(p.as_path())
+        && std::env::var_os("NIX3CODE_PROVABLE").is_some()
     {
         tools.push((
             "NIX3CODE_PROVABLE".to_owned(),
@@ -704,4 +727,38 @@ fn devices_revoke(prefix: &str) -> Result<(), Error> {
         )
         .into()),
     }
+}
+
+#[test]
+fn provable_package_and_override() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    fs::create_dir_all(root.join("package/bin")).unwrap();
+    fs::create_dir(root.join("package/libexec")).unwrap();
+    let exe = root.join("package/bin/nix3code");
+    fs::write(&exe, []).unwrap();
+    symlink(&exe, root.join("profile")).unwrap();
+    let locate = || Ok(root.join("profile"));
+    let pin = root.join("package/libexec/provable");
+    assert!(resolve_provable(None, true, locate).is_err());
+    symlink("relative", &pin).unwrap();
+    assert!(resolve_provable(None, true, locate).is_err());
+    fs::remove_file(&pin).unwrap();
+    let cli = root.join("provable");
+    symlink(&cli, &pin).unwrap();
+    assert!(resolve_provable(None, true, locate).is_err());
+    fs::write(&cli, []).unwrap();
+    assert_eq!(resolve_provable(None, true, locate).unwrap(), Some(cli));
+    assert_eq!(resolve_provable(None, false, locate).unwrap(), None);
+    assert!(resolve_provable(Some("relative".into()), true, locate).is_err());
+    let custom = Some(root.join("custom"));
+    assert_eq!(
+        resolve_provable(custom.clone(), true, locate).unwrap(),
+        custom
+    );
+    fs::remove_dir_all(root).unwrap();
 }

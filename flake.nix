@@ -383,7 +383,7 @@
 
       # The `nix3code` binary, with the pinned agent's store path compiled in: installing it
       # brings its own `claude`, and nothing on the host's PATH is ever used.
-      server =
+      serverBinaries =
         pkgs:
         workspaceFor pkgs {
           pname = "nix3code";
@@ -400,17 +400,33 @@
           NIX3CODE_PINNED_CLAUDE = "${(agents pkgs).claude}/bin/claude";
           NIX3CODE_PINNED_AGY = "${(agents pkgs).antigravity}/bin/agy";
           NIX3CODE_PINNED_CODEX = "${(agents pkgs).codex}/bin/codex";
-          # And the git it makes worktrees and turn snapshots with, plus provable for devShells.
+          # The git used for worktrees and turn snapshots.
           NIX3CODE_PINNED_GIT = "${pkgs.gitMinimal}/bin/git";
-          NIX3CODE_PINNED_PROVABLE = "${
-            provable.packages.${pkgs.stdenv.hostPlatform.system}.provable
-          }/bin/provable";
+          NIX3CODE_PACKAGED = "1";
           # On Linux, pin bubblewrap for kernel-enforced agent process confinement.
           NIX3CODE_PINNED_BWRAP = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.bubblewrap}/bin/bwrap";
           # `nix flake check` runs the tests.
           doCheck = false;
           meta.mainProgram = "nix3code";
         };
+
+      # A new Provable CLI changes only this package. Keep the executable here
+      # because service install and the MCP bridge resolve current_exe().
+      server =
+        pkgs:
+        let
+          unwrapped = serverBinaries pkgs;
+          cli = provable.packages.${pkgs.stdenv.hostPlatform.system}.provable;
+        in
+        pkgs.runCommand unwrapped.name {
+          inherit (unwrapped) pname version;
+          passthru = { inherit unwrapped; };
+          meta.mainProgram = "nix3code";
+        } ''
+          mkdir -p "$out/libexec"
+          cp -R ${unwrapped}/bin "$out/bin"
+          ln -s ${cli}/bin/provable "$out/libexec/provable"
+        '';
 
       # The native Linux Iced client (`nix3code-linux`), wrapped with the libraries Iced dlopens
       # at runtime (Wayland, X11 fallback, xkbcommon, Vulkan, OpenGL) plus a desktop entry.
