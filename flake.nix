@@ -423,8 +423,11 @@
           passthru = { inherit unwrapped; };
           meta.mainProgram = "nix3code";
         } ''
-          mkdir -p "$out/libexec"
-          cp -R ${unwrapped}/bin "$out/bin"
+          mkdir -p "$out/bin" "$out/libexec"
+          cp ${unwrapped}/bin/nix3code "$out/bin/"
+          # The agent does not self-locate. Linking it retains the Rust output
+          # through cache publication and GC for the next CLI-only update.
+          ln -s ${unwrapped}/bin/nix3code-agent "$out/bin/nix3code-agent"
           ln -s ${cli}/bin/provable "$out/libexec/provable"
         '';
 
