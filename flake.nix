@@ -554,6 +554,7 @@
         publicKeys = [
           "m5-max-toast-build-1:uHf1KcNWBuq1v4+GXp6KslPsFmCAGI9+ldHvHjdzY+4="
           "max-framework-build-1:FVUoVHxNExNOvGs3NNL/aGX6iwuu0FeldvE7pePaYI4="
+          "max-framework-build-2:8+qr3/oFHdEJTkdJm5mb4beOx7DPMHIs7a07W2P8zEg="
         ];
         # The cache is private. provable reaches it only as these authorities, which a machine
         # holds as a credentials file of its own (the dev shell names it).
