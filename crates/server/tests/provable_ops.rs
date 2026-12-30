@@ -15,6 +15,10 @@ use nc_protocol::RequestStatus;
 use nc_server::{Config, Engine, Launcher};
 use serde_json::json;
 
+/// Generous bound for async conditions in this file that end as soon as the expected state
+/// arrives (keeps tests fast when idle while avoiding false timeouts under background CPU load).
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
 struct FakeLauncher(Fake);
 impl Launcher for FakeLauncher {
     fn launch(&self, cfg: &SpawnConfig) -> std::io::Result<Transport> {
@@ -100,7 +104,7 @@ async fn wait_for_request(
     thread_id: &str,
     tool_name: &str,
 ) -> nc_protocol::Request {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT_LIMIT;
     loop {
         let d = engine.thread(thread_id).unwrap().unwrap();
         if let Some(r) = d
@@ -219,7 +223,7 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
     let tid_call = tid.clone();
     let prove1_task = tokio::spawn(async move {
         eng_call
-            .run_provable_prove(&tid_call, &["fmt".into()], None, Duration::from_secs(10))
+            .run_provable_prove(&tid_call, &["fmt".into()], None, WAIT_LIMIT)
             .await
     });
     let req1 = wait_for_request(&engine, &tid, "ProvableProve").await;
@@ -270,7 +274,7 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
     let tid_call = tid.clone();
     let prove_exp_task = tokio::spawn(async move {
         eng_call
-            .run_provable_prove(&tid_call, &["unit".into()], None, Duration::from_secs(10))
+            .run_provable_prove(&tid_call, &["unit".into()], None, WAIT_LIMIT)
             .await
     });
     let req_exp = wait_for_request(&engine, &tid, "ProvableProve").await;
@@ -313,7 +317,7 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
     let tid_call = tid.clone();
     let prove_after_revoke = tokio::spawn(async move {
         eng_call
-            .run_provable_prove(&tid_call, &["fmt".into()], None, Duration::from_secs(10))
+            .run_provable_prove(&tid_call, &["fmt".into()], None, WAIT_LIMIT)
             .await
     });
     let req_rev = wait_for_request(&engine, &tid, "ProvableProve").await;
@@ -334,7 +338,7 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
                 "HEAD",
                 Some(300),
                 "admission-one",
-                Duration::from_secs(10),
+                WAIT_LIMIT,
             )
             .await
     });
@@ -377,7 +381,7 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
         "running"
     );
     std::fs::write(dir.join("provable.log.finish"), "").unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    let result = tokio::time::timeout(WAIT_LIMIT, async {
         loop {
             let state = engine.admission_status(&tid, id, false).unwrap();
             if state["state"] == "ended" {
@@ -405,22 +409,15 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
     let eng = engine.clone();
     let owner = tid.clone();
     let second = tokio::spawn(async move {
-        eng.run_provable_admit(
-            &owner,
-            "main",
-            "HEAD",
-            None,
-            "cancel",
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap()
+        eng.run_provable_admit(&owner, "main", "HEAD", None, "cancel", WAIT_LIMIT)
+            .await
+            .unwrap()
     });
     let approval = wait_for_request(&engine, &tid, "ProvableAdmit").await;
     engine.respond(&tid, &approval.id, true).await.unwrap();
     let task = second.await.unwrap();
     let task_id = task["task_id"].as_str().unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(WAIT_LIMIT, async {
         while std::fs::read_to_string(dir.join("provable.log.started"))
             .unwrap_or_default()
             .trim()
@@ -436,7 +433,7 @@ async fn provable_boundary_tools_enforce_pinning_grants_revocation_and_declarati
         engine.admission_status(&tid, task_id, true).unwrap()["state"],
         "cancel_requested"
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(WAIT_LIMIT, async {
         loop {
             let state = engine.admission_status(&tid, task_id, false).unwrap();
             if state["state"] == "ended" {
@@ -595,7 +592,7 @@ async fn restart_observes_one_shared_attempt_without_resubmitting() {
     shown["schema"] = serde_json::json!("provable.attempt_shown.v9");
     std::fs::write(&record, format!("{shown}\n")).unwrap();
     e.recover().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(WAIT_LIMIT, async {
         loop {
             let status = e.admission_status(&first, "original", false).unwrap();
             if status["state"] == "unsupported_schema" {
@@ -623,7 +620,7 @@ async fn restart_observes_one_shared_attempt_without_resubmitting() {
     fake.script(vec![Step::Text("received".into())]);
     fake.script(vec![Step::Text("received".into())]);
     e.recover().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(WAIT_LIMIT, async {
         while fake.prompts().len() < 2 {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
