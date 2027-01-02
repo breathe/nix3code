@@ -1724,6 +1724,8 @@ impl nc_agent::AgentSession for GatedSession {
 }
 
 struct GatedProvider {
+    probes:
+        std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<bool>>>,
     start_entered: Arc<tokio::sync::Notify>,
     release_start: Arc<tokio::sync::Notify>,
     gate_start: Arc<std::sync::atomic::AtomicBool>,
@@ -1739,6 +1741,7 @@ struct GatedProvider {
 impl GatedProvider {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            probes: std::sync::OnceLock::new(),
             start_entered: Arc::new(tokio::sync::Notify::new()),
             release_start: Arc::new(tokio::sync::Notify::new()),
             gate_start: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1833,7 +1836,17 @@ impl nc_agent::Provider for GatedProvider {
         _config_dir: &'a std::path::Path,
         _env: &'a [(String, String)],
     ) -> nc_agent::BoxFuture<'a, nc_agent::Result<Option<nc_agent::AuthStatus>>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            let Some(probes) = self.probes.get() else {
+                return Ok(None);
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            probes.send(tx).unwrap();
+            Ok(Some(nc_agent::AuthStatus {
+                signed_in: rx.await.unwrap(),
+                email: None,
+            }))
+        })
     }
     fn start_login<'a>(
         &'a self,
@@ -2235,4 +2248,62 @@ async fn shutdown_during_provider_startup_preserves_turn_for_recovery_and_archiv
     // must replay the original prompt rather than sending a bare CONTINUE_PROMPT.
     assert_eq!(fake.prompts(), vec!["work"]);
     e2.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_checks_serialize_observation_and_publication_per_login() {
+    let w = World::new("probe-order");
+    let provider = GatedProvider::new();
+    let (tx, mut probes) = tokio::sync::mpsc::unbounded_channel();
+    provider.probes.set(tx).unwrap();
+    let e = Engine::open_with_providers(
+        Config {
+            home: w.home.clone(),
+            claude: "/unused".into(),
+            git: nc_server::testkit::git(),
+            env: vec![],
+            permission_mode: "default".into(),
+            interrupt_grace: Duration::from_secs(2),
+        },
+        vec![provider],
+    )
+    .unwrap();
+    let a = e.add_account("one").unwrap();
+    let b = e.add_account("two").unwrap();
+    let before = e.shell().unwrap().seq;
+
+    // Park an initial check and poll its successor all the way to the first await.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut first = std::pin::pin!(e.check_account(&a));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let reply = probes.try_recv().unwrap();
+    let mut next = std::pin::pin!(e.check_account(&a));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        probes.try_recv().is_err(),
+        "second observation could finish before the first"
+    );
+
+    let mut other = std::pin::pin!(e.check_account(&b));
+    assert!(other.as_mut().poll(&mut cx).is_pending());
+    probes.try_recv().unwrap().send(false).unwrap();
+    assert!(!other.await.unwrap().signed_in);
+
+    reply.send(true).unwrap();
+    assert!(first.await.unwrap().signed_in);
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    probes.try_recv().unwrap().send(true).unwrap();
+    assert!(next.await.unwrap().signed_in);
+    // The second check must compare with the newly published value.
+    assert_eq!(e.events_after(before, None, 10).unwrap().len(), 2);
+
+    let mut cancelled = Box::pin(e.check_account(&a));
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    let abandoned = probes.try_recv().unwrap();
+    drop(cancelled);
+    assert!(abandoned.send(false).is_err());
+    let mut retry = std::pin::pin!(e.check_account(&a));
+    assert!(retry.as_mut().poll(&mut cx).is_pending());
+    probes.try_recv().unwrap().send(false).unwrap();
+    assert!(!retry.await.unwrap().signed_in);
 }

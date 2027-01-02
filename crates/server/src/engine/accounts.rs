@@ -256,6 +256,18 @@ impl Engine {
 
     /// Ask the provider whether a login is signed in, and record the answer if it changed.
     pub async fn check_account(&self, id: &str) -> Result<ops::LoginState> {
+        // Validate before allocating a slot for a caller-supplied identifier.
+        self.active_account(id)?;
+        let probe = self
+            .inner
+            .probes
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
+        let _guard = probe.lock().await;
+        // A previous check or configuration change may have landed while we waited.
         let account = self.active_account(id)?;
         let known = ops::LoginState {
             signed_in: account.signed_in.unwrap_or(false),

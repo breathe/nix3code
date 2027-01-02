@@ -426,6 +426,8 @@ pub(super) struct Inner {
     pub(super) shutting_down: AtomicBool,
     /// Sign-ins in progress, by account.
     pub(super) logins: tokio::sync::Mutex<HashMap<String, LoginHandle>>,
+    /// Serialize status observations for one account from snapshot through publication.
+    pub(super) probes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Threads that may have gone idle with messages queued; the queue runner reads this.
     pub(super) idle: mpsc::UnboundedSender<String>,
     pub(super) git: crate::git::Git,
@@ -518,6 +520,7 @@ impl Engine {
                 approval_waiters: Mutex::default(),
                 shutting_down: AtomicBool::new(false),
                 logins: tokio::sync::Mutex::default(),
+                probes: Mutex::default(),
                 idle,
                 git,
                 before: Mutex::default(),
