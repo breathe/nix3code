@@ -193,6 +193,14 @@ flowchart LR
   reusable token is issued. Linked children use their existing parent notification.
   Editing or withdrawing the queued request, archiving or deleting either thread,
   or setting either thread's permission mode retires the pending notice.
+- **Replies across hosts.** A reviewer can return its result even when only
+  the requesting host can open a connection. Both hosts must authorize the
+  thread pair through a trusted domain mapping. Matching domain names alone
+  establish no trust. Bind the return notice to the original request, both
+  hosts and both threads. Recheck authorization before delivery and discard
+  expired or revoked replies. Retries must never wake the caller twice.
+  Treat the reply as agent input. A new conversation in the other direction
+  requires its own send permission.
 - **Evidence panels & declarative fleets.** `nc-client` exposes data-driven Evidence Panels
   (`PanelView`: status matrix, stage graph, metrics, judgement detail) rendered natively by
   SwiftUI and Iced. Host overviews watch Provable's local `status.json` (`provable.status.v4`)

@@ -19,6 +19,9 @@ These are the remaining gaps in the [design](design.md). Remove each item when i
 - **Admissions.** Progress summaries omit remote workers. After a restart, the
   server can observe an existing attempt but cannot cancel its original child.
   Older Provable attempts expose run IDs only at completion.
+- **Cross-host replies.** Reviewer notices work within one server. Once hosts
+  can verify a shared domain mapping, test one reply over a connection opened
+  by the requester, including reconnects and revocation before delivery.
 - **Providers and previews.** The local Barz adapter and HTML/browser previews
   are still missing.
 
