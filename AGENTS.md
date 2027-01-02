@@ -1,5 +1,7 @@
 # nix3code
 
+Before changing documentation, run `provable guide docs` and follow it.
+
 A coding-agent environment: a Rust server that runs agent CLIs (Claude Code, Codex, ACP agents)
 on your machines, and native clients (SwiftUI on macOS and iOS, Iced on Linux) that talk to it
 over the tailnet.
