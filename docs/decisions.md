@@ -281,19 +281,15 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   build was signed by any other team. Its profile holds every phone registered with that
   team. Its build number is derived from what it is built of, so the home configuration
   that puts it on the phones can tell which build each has.
-- The server is offered on the Mac as a build (`server`): `provable prove --builds` builds the
-  `nix3code` package, pushes it with its closure (the pinned `claude`, its wrapper's tools)
-  to a binary cache and signs it, and the gate admits a commit only when the cache holds it.
-  The cache and the signing key belong to the machine, so each machine's
-  `~/.config/provable/machine.json` names the binary cache and authority routes; the flake
-  declares only the public keys of the machines that build. Linux is not offered yet: provable
-  admits an offer only for the gating machine's system.
-- Built servers live in the tailnet's private binary cache (an S3 store on max-framework).
-  provable reaches it only as the authorities the flake names (`readAuthority`,
-  `writeAuthority`); each machine holds its own credentials file for them, named by the dev
-  shell. The Mac and max-framework each build the server for their own system
-  (`nix develop -c provable prove --builds`) and sign it with their own key; the gate, on the Mac,
-  asks the cache for both.
+- During development, `provable shell -- provable build server` builds the working tree
+  and keeps the result locally without signing or publishing it. Use `--staged` for the
+  index or `--rev HEAD` for the commit. The same command accepts `clis` on either system
+  and `app` on Linux. A failed replacement leaves the previous local result available.
+- For publication, the Mac and max-framework each run `provable prove --builds` for their
+  system. The gate checks both systems' signed outputs in the tailnet's private binary
+  cache on max-framework before admitting a commit. Both systems receive `server` and
+  `clis` through the channel. Linux also receives the Iced `app` build. Each machine's
+  `~/.config/provable/machine.json` names the cache and authority routes.
 - max-framework follows the channel too: its own configuration installs each admitted
   Linux server from the cache and restarts the service once no turn is running
   (`modules/services/nix3code-server.nix` in the home repository).
