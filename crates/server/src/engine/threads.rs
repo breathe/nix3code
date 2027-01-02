@@ -181,16 +181,6 @@ impl Engine {
                 .unwrap()
                 .remove(thread_id)
                 .map(|r| r.session);
-            self.inner
-                .session_devshell_fp
-                .lock()
-                .unwrap()
-                .remove(thread_id);
-            self.inner
-                .session_mcp_renew
-                .lock()
-                .unwrap()
-                .remove(thread_id);
             if let Some(session) = session {
                 session.close().await;
             }
@@ -225,16 +215,6 @@ impl Engine {
             .unwrap()
             .remove(thread_id)
             .map(|r| r.session);
-        self.inner
-            .session_devshell_fp
-            .lock()
-            .unwrap()
-            .remove(thread_id);
-        self.inner
-            .session_mcp_renew
-            .lock()
-            .unwrap()
-            .remove(thread_id);
         if let Some(session) = session {
             session.close().await;
         }
@@ -373,16 +353,6 @@ impl Engine {
             .unwrap()
             .remove(thread_id)
             .map(|r| r.session);
-        self.inner
-            .session_devshell_fp
-            .lock()
-            .unwrap()
-            .remove(thread_id);
-        self.inner
-            .session_mcp_renew
-            .lock()
-            .unwrap()
-            .remove(thread_id);
         if let Some(session) = session {
             session.close().await;
         }

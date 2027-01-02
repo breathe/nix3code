@@ -293,11 +293,9 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
 - max-framework follows the channel too: its own configuration installs each admitted
   Linux server from the cache and restarts the service once no turn is running
   (`modules/services/nix3code-server.nix` in the home repository).
-- The channel is signed. The `main` target lists the keys allowed to move it
-  (`channel.keys`), the gate signs each channel commit as the authority `this-machine`,
-  and a follower pins the same key, so it follows only what this gate admitted. On the Mac
-  that gates, the authority is a key its Secure Enclave holds: it signs and is never read,
-  and what is on disk is a handle no other machine can use.
+- The gate signs each channel commit with both keys listed in `channel.keys`.
+  Followers pin both public keys and require both signatures. The gating Mac
+  keeps the signing keys in its Secure Enclave.
   `nix develop -c provable admit main` checks, builds and gates HEAD in one step.
 - The gate pushes the channel to `origin` (`remote`), a private repository on
   GitHub, so a machine other than the one that gated can follow it. Followers fetch it with

@@ -399,6 +399,9 @@ pub(super) struct LiveRun {
     pub(super) session: Arc<dyn AgentSession>,
     pub(super) turn_id: Option<String>,
     pub(super) domain_id: Option<String>,
+    // Keep session metadata under the same identity check as the process on exit.
+    pub(super) devshell_fp: Option<String>,
+    pub(super) mcp_renew: Option<McpRenewFn>,
 }
 
 pub(super) struct Inner {
@@ -444,10 +447,6 @@ pub(super) struct Inner {
     pub(super) thread_ops: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Host-side Nix devShell resolver and cache (`provable shell-env`).
     pub(super) devshell: crate::devshell::DevShellResolver,
-    /// DevShell declaration fingerprint active on each thread's live provider session.
-    pub(super) session_devshell_fp: Mutex<HashMap<String, Option<String>>>,
-    /// On-demand MCP credential renewal handle for each thread's live provider session.
-    pub(super) session_mcp_renew: Mutex<HashMap<String, McpRenewFn>>,
     /// Optional test override for the host Provable `status.json` path.
     pub(crate) status_path_override: Mutex<Option<PathBuf>>,
     /// Optional server-pinned `bwrap` binary path on Linux for OS confinement.
@@ -528,8 +527,6 @@ impl Engine {
                 in_flight_sends: Arc::new(Mutex::default()),
                 thread_ops: Mutex::default(),
                 devshell: crate::devshell::DevShellResolver::default(),
-                session_devshell_fp: Mutex::default(),
-                session_mcp_renew: Mutex::default(),
                 status_path_override: Mutex::default(),
                 bwrap: Mutex::default(),
                 confinement_mode: Mutex::new(ConfinementMode::Required),
@@ -785,8 +782,6 @@ impl Engine {
             .drain()
             .map(|(_, s)| s)
             .collect();
-        self.inner.session_devshell_fp.lock().unwrap().clear();
-        self.inner.session_mcp_renew.lock().unwrap().clear();
         for r in runs {
             r.session.close().await;
         }

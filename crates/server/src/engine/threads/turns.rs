@@ -760,8 +760,6 @@ async fn interrupt_watchdog(
         }
     };
     if let Some(s) = dead {
-        inner.session_devshell_fp.lock().unwrap().remove(&thread_id);
-        inner.session_mcp_renew.lock().unwrap().remove(&thread_id);
         s.kill().await;
     }
     record(

@@ -75,22 +75,15 @@ impl Engine {
         let current_domain_id = domain.map(|d| d.id.clone());
         let cwd = workdir(&shell, thread)?;
         let devshell = self.inner.devshell.resolve(&cwd, &self.inner.cfg.env).await;
-        let existing = self
-            .inner
-            .runs
-            .lock()
-            .unwrap()
-            .get(&thread.id)
-            .map(|r| (r.session.clone(), r.domain_id.clone()));
-        if let Some((s, session_domain_id)) = existing {
-            let active_fp = self
-                .inner
-                .session_devshell_fp
-                .lock()
-                .unwrap()
-                .get(&thread.id)
-                .cloned()
-                .flatten();
+        let existing = self.inner.runs.lock().unwrap().get(&thread.id).map(|r| {
+            (
+                r.session.clone(),
+                r.domain_id.clone(),
+                r.devshell_fp.clone(),
+                r.mcp_renew.clone(),
+            )
+        });
+        if let Some((s, session_domain_id, active_fp, renew)) = existing {
             let reusable = if session_domain_id != current_domain_id {
                 tracing::info!(
                     thread = %thread.id,
@@ -100,15 +93,7 @@ impl Engine {
                 );
                 false
             } else if active_fp == devshell.fingerprint {
-                // Clone out of the map before invoking `renew()` so the `session_mcp_renew`
-                // lock is never held while renewal queries `store`.
-                let renew = self
-                    .inner
-                    .session_mcp_renew
-                    .lock()
-                    .unwrap()
-                    .get(&thread.id)
-                    .cloned();
+                // Renewal queries the store, so release the runs lock first.
                 match renew {
                     Some(renew) => match renew() {
                         Ok(()) => true,
@@ -143,16 +128,6 @@ impl Engine {
                 }
                 runs.remove(&thread.id).map(|r| r.session)
             };
-            self.inner
-                .session_devshell_fp
-                .lock()
-                .unwrap()
-                .remove(&thread.id);
-            self.inner
-                .session_mcp_renew
-                .lock()
-                .unwrap()
-                .remove(&thread.id);
             if let Some(old) = old {
                 old.close().await;
             }
@@ -349,6 +324,8 @@ impl Engine {
                         session: session.clone(),
                         turn_id: None,
                         domain_id: current_domain_id,
+                        devshell_fp: devshell.fingerprint,
+                        mcp_renew,
                     },
                 );
                 true
@@ -357,24 +334,6 @@ impl Engine {
         if !inserted {
             session.close().await;
             return Err(Error::NotRunning("server is shutting down".into()));
-        }
-        self.inner
-            .session_devshell_fp
-            .lock()
-            .unwrap()
-            .insert(thread.id.clone(), devshell.fingerprint);
-        if let Some(renew) = mcp_renew {
-            self.inner
-                .session_mcp_renew
-                .lock()
-                .unwrap()
-                .insert(thread.id.clone(), renew);
-        } else {
-            self.inner
-                .session_mcp_renew
-                .lock()
-                .unwrap()
-                .remove(&thread.id);
         }
         tokio::spawn(pump(
             Arc::downgrade(&self.inner),

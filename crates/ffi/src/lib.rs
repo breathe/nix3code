@@ -1,7 +1,7 @@
 //! Thin UniFFI surface over [`nc_client::Hub`] and [`nc_client::view`], for Swift.
 //! Kept small and logic-free: every change here rewrites the generated header and recompiles
 //! every Swift file. All multi-host orchestration and view assembly live in `nc-client` so
-//! SwiftUI and GPUI share them directly.
+//! SwiftUI and Iced share them directly.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

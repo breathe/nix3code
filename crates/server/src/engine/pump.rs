@@ -64,18 +64,6 @@ pub(super) async fn pump(
                         (false, None)
                     }
                 };
-                if exited && is_current {
-                    inner
-                        .session_devshell_fp
-                        .lock()
-                        .unwrap()
-                        .remove(&thread_id);
-                    inner
-                        .session_mcp_renew
-                        .lock()
-                        .unwrap()
-                        .remove(&thread_id);
-                }
                 if !is_current {
                     if exited {
                         break;
@@ -643,6 +631,8 @@ mod tests {
                 session: session.clone(),
                 turn_id: None,
                 domain_id: None,
+                devshell_fp: None,
+                mcp_renew: None,
             },
         );
 
@@ -670,6 +660,43 @@ mod tests {
             e.inner.active_turn(&t).is_none(),
             "retired pump must not commit an orphaned TurnStarted"
         );
+
+        // Deliver the old process's exit after a replacement has bound its credentials.
+        let replacement: Arc<dyn AgentSession> = Arc::new(DummySession);
+        let renew: super::super::McpRenewFn = Arc::new(|| Ok(()));
+        e.inner.runs.lock().unwrap().insert(
+            t.clone(),
+            super::super::LiveRun {
+                session: replacement.clone(),
+                turn_id: None,
+                domain_id: None,
+                devshell_fp: Some("replacement".into()),
+                mcp_renew: Some(renew.clone()),
+            },
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(nc_agent::Event::Exited {
+            code: Some(0),
+            stderr_tail: vec![],
+        })
+        .unwrap();
+        drop(tx);
+        pump(
+            Arc::downgrade(&e.inner),
+            t.clone(),
+            session.clone(),
+            rx,
+            vec![],
+            None,
+        )
+        .await;
+        {
+            let runs = e.inner.runs.lock().unwrap();
+            let live = &runs[&t];
+            assert!(Arc::ptr_eq(&live.session, &replacement));
+            assert_eq!(live.devshell_fp.as_deref(), Some("replacement"));
+            assert!(Arc::ptr_eq(live.mcp_renew.as_ref().unwrap(), &renew));
+        }
         e.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -706,14 +733,10 @@ mod tests {
                 session: session.clone(),
                 turn_id: Some("active-turn".into()),
                 domain_id: None,
+                devshell_fp: None,
+                mcp_renew: Some(Arc::new(|| Err("expired".into()))),
             },
         );
-        // Force `!mcp_fresh` via a failing MCP renew handle while `turn_id` is active.
-        e.inner
-            .session_mcp_renew
-            .lock()
-            .unwrap()
-            .insert(t.clone(), Arc::new(|| Err("expired".into())));
         let detail = e.thread(&t).unwrap().unwrap();
         let res = e.ensure_session(&detail, None).await;
         assert!(matches!(res, Err(crate::engine::Error::Busy(_))));
@@ -797,13 +820,10 @@ mod tests {
                 session: stale_session.clone(),
                 turn_id: None,
                 domain_id: Some(dom_a.clone()),
+                devshell_fp: None,
+                mcp_renew: None,
             },
         );
-        e.inner
-            .session_devshell_fp
-            .lock()
-            .unwrap()
-            .insert(t.clone(), None);
         // DummyProvider::start returns Provider("unused"), proving ensure_session refused to
         // reuse `stale_session` and retired it to start a fresh session under dom_b.
         let res = e.ensure_session(&detail, Some(Some(dom_b.as_str()))).await;

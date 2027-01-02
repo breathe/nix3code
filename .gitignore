@@ -8,3 +8,5 @@ apple/build/
 apple/Nix3Code/Generated/
 apple/.team
 .provable/
+
+*.profraw
