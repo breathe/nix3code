@@ -3615,7 +3615,7 @@ dependencies = [
 [[package]]
 name = "provable-trust"
 version = "0.0.0"
-source = "git+https://github.com/breathe/provable?rev=a34bafde71f9ab81e265a196d09566a4463bcccb#a34bafde71f9ab81e265a196d09566a4463bcccb"
+source = "git+https://github.com/breathe/provable?rev=036b3fde05e097ebd41d9cdaa11ab06142175667#036b3fde05e097ebd41d9cdaa11ab06142175667"
 dependencies = [
  "ml-dsa",
  "rustix 1.1.6",
