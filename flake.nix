@@ -260,7 +260,7 @@
           '';
         in
         {
-          core = provable.lib.check {
+          core = {
             command = [ core ];
             inputs = source;
             shell = checkShell pkgs;
@@ -268,7 +268,7 @@
             cacheSlot = "core";
             outputs = "OUT";
           };
-          app = provable.lib.check {
+          app = {
             command = [ app ];
             inputs = appSource;
             host = true;
@@ -280,7 +280,7 @@
           };
           # Optional UI checks have no admission consumers. Run fresh because the
           # host's Xcode and simulator runtime are outside the source key.
-          login-build = provable.lib.check {
+          login-build = {
             inputs = source;
             host = true;
             reuse = false;
@@ -303,7 +303,7 @@
               cp "$TMPDIR/gen/nc_ffiFFI.modulemap" "$OUT/headers/nc_ffiFFI/module.modulemap"
             '') ];
           };
-          ios-logins = provable.lib.check {
+          ios-logins = {
             inputs = nixpkgs.lib.fileset.toSource {
               root = ./.;
               fileset = nixpkgs.lib.fileset.unions [
@@ -326,7 +326,7 @@
               exec ${pkgs.bash}/bin/bash scripts/test-ios logins
             '') ];
           };
-          core-ios = provable.lib.check {
+          core-ios = {
             command = [ coreIos ];
             inputs = source;
             host = true;
@@ -334,7 +334,7 @@
             outputs = "OUT";
             timeout = 1800;
           };
-          ios = provable.lib.check {
+          ios = {
             command = [ ios ];
             inputs = appSource;
             host = true;
@@ -586,42 +586,38 @@
       # Keep Cargo's pin when a Provable update leaves the crate's build inputs unchanged.
       provable.takes.provable.crates = true;
       provable.targets.main = {
-        # The gate signs the channel's commit as this authority and co-signs it with the
-        # post-quantum ML-DSA-65 authority; followers pin both keys, so only what this gate
-        # admitted is followed. Both keys live in the gating Mac's Secure Enclave.
-        channelAuthority = "this-machine";
-        channelCosigner = "this-machine-pq";
-        channelKeys = import ./nix/channel-keys.nix;
         # Linux's check passes come from max-framework, signed with its own key.
-        passAuthority = "this-machine-pq";
         passKeys = import ./nix/pass-keys.nix;
         # Allow enough time for a cold Linux check run on max-framework.
         wait = 900;
-        # The gate pushes the channel there, so another machine can follow it.
-        channelRemote = "origin";
-        # Move the branch alongside the channel in one atomic push once admitted.
-        land = {
-          remote = "origin";
-          branch = "main";
-        };
+        # Once a commit is admitted, the gate pushes the channel and the branch there in one
+        # atomic push, so another machine can follow the channel.
+        remote = "origin";
+        land = "main";
         # Every check of both systems is required, one added later too.
         systems = [
           "aarch64-darwin"
           "x86_64-linux"
         ];
-        # What an admitted commit offers this Mac to install: the Mac app as Xcode built it, the
-        # iPhone app for it to put on the phones, the server, and the pinned agent CLIs.
-        channel.aarch64-darwin = {
-          app = "app";
-          ios = "ios";
-          server.build = "server";
-          clis.build = "clis";
-        };
-        # And a Linux machine the Iced desktop app, the server, and the pinned agent CLIs.
-        channel.x86_64-linux = {
-          app.build = "app";
-          server.build = "server";
-          clis.build = "clis";
+        channel = {
+          # The gate signs the channel's commit with the first key and co-signs it with the
+          # post-quantum ML-DSA-65 one; followers pin both, so only what this gate admitted is
+          # followed. Both keys live in the gating Mac's Secure Enclave.
+          keys = import ./nix/channel-keys.nix;
+          # What an admitted commit offers this Mac to install: the Mac app as Xcode built it,
+          # the iPhone app for it to put on the phones, the server, and the pinned agent CLIs.
+          offers.aarch64-darwin = {
+            app = "app";
+            ios = "ios";
+            server.build = "server";
+            clis.build = "clis";
+          };
+          # And a Linux machine the Iced desktop app, the server, and the pinned agent CLIs.
+          offers.x86_64-linux = {
+            app.build = "app";
+            server.build = "server";
+            clis.build = "clis";
+          };
         };
         # The server, agent CLIs, and Linux app, built and held by the binary cache with all they run.
         # Each system's is built on a machine of that system; the gate only asks the cache for it.

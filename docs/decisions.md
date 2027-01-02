@@ -298,12 +298,12 @@ Settled choices and their reasons. The direction and phasing plan are in the T3 
   Linux server from the cache and restarts the service once no turn is running
   (`modules/services/nix3code-server.nix` in the home repository).
 - The channel is signed. The `main` target lists the keys allowed to move it
-  (`channelKeys`), the gate signs each channel commit as the authority `this-machine`,
+  (`channel.keys`), the gate signs each channel commit as the authority `this-machine`,
   and a follower pins the same key, so it follows only what this gate admitted. On the Mac
   that gates, the authority is a key its Secure Enclave holds: it signs and is never read,
   and what is on disk is a handle no other machine can use.
   `nix develop -c provable admit main` checks, builds and gates HEAD in one step.
-- The gate pushes the channel to `origin` (`channelRemote`), a private repository on
+- The gate pushes the channel to `origin` (`remote`), a private repository on
   GitHub, so a machine other than the one that gated can follow it. Followers fetch it with
   the SSH key they already hold.
 - `nix3code turns` says how many turns are running and exits 75 when any is, reading the
