@@ -283,7 +283,7 @@
           login-build = provable.lib.check {
             inputs = source;
             host = true;
-            always = true;
+            reuse = false;
             on.named = true;
             cache = [ "CARGO_TARGET_DIR" ];
             outputs = "OUT";
@@ -316,7 +316,7 @@
             };
             consumes.LOGIN_BUILD = "login-build";
             host = true;
-            always = true;
+            reuse = false;
             on.named = true;
             exclusive = [ "xcodebuild" ];
             timeout = 900;
